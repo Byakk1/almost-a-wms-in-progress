@@ -3,7 +3,13 @@ import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { Dropdown, Popconfirm, message, Drawer, Descriptions, Table, Spin, Empty, Button, Modal, Form, Select, InputNumber, Input, Space, Divider } from 'antd';
 import { MoreOutlined } from '@ant-design/icons';
-import request from '../../utils/request';
+import request, { isStaleError } from '../../utils/request';
+import { canDoAction, useRole } from '../../router/permissions';
+import PickPanel from './components/PickPanel';
+import PackPanel from './components/PackPanel';
+import ShipModal, { type ShipTarget } from './components/ShipModal';
+import ResolveExceptionModal, { type ResolveTarget } from './components/ResolveExceptionModal';
+import { UI_STALE_NOTE, type OrderDetail } from './components/types';
 import Authorized from '../../components/Authorized';
 
 type OutboundStatus =
@@ -33,49 +39,30 @@ interface OutboundOrderRow {
   fee?: string | null; // Prisma Decimal → string
 }
 
-// Mirrors backend OUTBOUND_TRANSITIONS — list-page actions only.
-// `pack` (scan-based, requires {sku,qty,boxNo?}) belongs to the packing page.
-// `EXCEPTION → PENDING` is allowed by the state machine but has no API endpoint,
-// so only `cancel` is exposed from EXCEPTION rows.
-const ACTIONS: Partial<Record<OutboundStatus, Array<{ key: string; label: string; endpoint: string; danger?: boolean }>>> = {
-  PENDING: [
-    { key: 'allocate', label: '分配库存', endpoint: 'allocate' },
-    { key: 'cancel', label: '取消', endpoint: 'cancel', danger: true },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  ALLOCATED: [
-    { key: 'start-picking', label: '开始拣货', endpoint: 'start-picking' },
-    { key: 'cancel', label: '取消', endpoint: 'cancel', danger: true },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  WAVE_ASSIGNED: [
-    { key: 'start-picking', label: '开始拣货', endpoint: 'start-picking' },
-    { key: 'cancel', label: '取消', endpoint: 'cancel', danger: true },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  PICKING: [
-    { key: 'complete-picking', label: '完成拣货', endpoint: 'complete-picking' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  PICKED: [
-    { key: 'start-packing', label: '开始打包', endpoint: 'start-packing' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  PACKING: [
-    // Per-item scan (POST /pack with {sku,qty,boxNo?}) lives on the packing page.
-    { key: 'complete-packing', label: '完成打包', endpoint: 'complete-packing' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  PACKED: [
-    { key: 'ship', label: '签出发货', endpoint: 'ship' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
-  ],
-  SHIPPED: [
-    { key: 'sign', label: '物流确认', endpoint: 'sign' },
-  ],
-  EXCEPTION: [
-    { key: 'cancel', label: '取消', endpoint: 'cancel', danger: true },
-  ],
+interface RowAction {
+  key: string;
+  label: string;
+  endpoint?: string; // POSTed first; for modal actions, the transition that opens the work
+  modal?: 'pick' | 'pack' | 'ship' | 'resolve';
+  perm?: string; // actionPermissions key; omitted = shown to everyone who sees the row
+  danger?: boolean;
+}
+
+const CANCEL: RowAction = { key: 'cancel', label: '取消', endpoint: 'cancel', perm: 'outbound.cancel', danger: true };
+const EXCEPTION: RowAction = { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true };
+
+// Mirrors backend OUTBOUND_TRANSITIONS — list-page actions only. Scanning, weighing,
+// shipping and exception handling open a modal in place, so the list keeps its filters.
+const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
+  PENDING: [{ key: 'allocate', label: '分配库存', endpoint: 'allocate' }, CANCEL, EXCEPTION],
+  ALLOCATED: [{ key: 'start-picking', label: '开始拣货', endpoint: 'start-picking', modal: 'pick', perm: 'outbound.pick' }, CANCEL, EXCEPTION],
+  WAVE_ASSIGNED: [{ key: 'start-picking', label: '开始拣货', endpoint: 'start-picking', modal: 'pick', perm: 'outbound.pick' }, CANCEL, EXCEPTION],
+  PICKING: [{ key: 'pick', label: '拣货', modal: 'pick', perm: 'outbound.pick' }, EXCEPTION],
+  PICKED: [{ key: 'start-packing', label: '开始打包', endpoint: 'start-packing', modal: 'pack', perm: 'outbound.pack' }, EXCEPTION],
+  PACKING: [{ key: 'pack', label: '打包', modal: 'pack', perm: 'outbound.pack' }, EXCEPTION],
+  PACKED: [{ key: 'ship', label: '签出发货', modal: 'ship', perm: 'outbound.ship' }, EXCEPTION],
+  SHIPPED: [{ key: 'sign', label: '物流确认', endpoint: 'sign', perm: 'outbound.sign' }],
+  EXCEPTION: [{ key: 'resolve', label: '处理', modal: 'resolve', perm: 'outbound.exceptionResolve' }, CANCEL],
 };
 
 // Fulfillment field groups rendered in the detail drawer (mirrors the OutboundOrder schema sections).
@@ -194,6 +181,7 @@ const FULFILLMENT_OPTIONAL_FIELDS: Array<{ name: string; label: string }> = [
   { name: 'recipientCountry', label: '国家' },
   { name: 'recipientProvince', label: '省/州' },
   { name: 'recipientCity', label: '城市' },
+  { name: 'recipientZip', label: '邮编' }, // freight is priced by postcode
   { name: 'recipientAddress1', label: '收件地址' },
   { name: 'carrier', label: '承运商' },
   { name: 'trackingNo', label: '跟踪号' },
@@ -375,6 +363,14 @@ const OutboundList: React.FC = () => {
   const [detailData, setDetailData] = useState<OutboundDetail | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const role = useRole();
+  const [pickFor, setPickFor] = useState<string | null>(null);
+  const [packFor, setPackFor] = useState<string | null>(null);
+  const [shipFor, setShipFor] = useState<ShipTarget | null>(null);
+  const [resolving, setResolving] = useState<ResolveTarget | null>(null);
+  const reload = () => actionRef.current?.reload();
+  const closePanels = () => { setPickFor(null); setPackFor(null); reload(); };
+  const onPanelStale = () => { message.info(UI_STALE_NOTE); closePanels(); };
 
   const openDetail = async (id: string) => {
     setDetailOpen(true);
@@ -415,9 +411,28 @@ const OutboundList: React.FC = () => {
     try {
       await request.post(`/outbound-orders/${id}/${endpoint}`, body);
       message.success('操作成功');
-      actionRef.current?.reload();
-    } catch {
-      // request.ts interceptor already surfaces the error message
+      reload();
+    } catch (err) {
+      if (isStaleError(err)) reload(); // the interceptor already showed the reason
+    }
+  };
+
+  // Modal actions: run the opening transition (if any), then open the work in place.
+  const openWork = async (row: OutboundOrderRow, action: RowAction) => {
+    try {
+      if (action.endpoint) await request.post(`/outbound-orders/${row.id}/${action.endpoint}`);
+      if (action.modal === 'pick') setPickFor(row.id);
+      if (action.modal === 'pack') setPackFor(row.id);
+      if (action.modal === 'ship') setShipFor(row);
+      if (action.modal === 'resolve') {
+        // The list has no exception ids; the detail lists this order's exceptions.
+        const res: any = await request.get(`/outbound-orders/${row.id}`);
+        const open = (res?.data as OrderDetail | undefined)?.exceptions?.find((e) => e.status === 'OPEN');
+        if (open) setResolving({ exceptionId: open.id, orderNo: row.orderNo });
+        else { message.info(UI_STALE_NOTE); reload(); }
+      }
+    } catch (err) {
+      if (isStaleError(err)) reload();
     }
   };
 
@@ -503,20 +518,24 @@ const OutboundList: React.FC = () => {
       width: 260,
       fixed: pinActions ? 'right' : undefined,
       render: (_, row) => {
-        const actions = ACTIONS[row.status] ?? [];
-        const nodes = actions.map((a) => (
-          <Popconfirm
-            key={a.key}
-            title={`确认执行「${a.label}」？`}
-            onConfirm={() => runAction(row.id, a.endpoint)}
-            okText="确认"
-            cancelText="取消"
-          >
-            <a className={a.danger ? 'console-danger-action' : 'console-primary-action'}>
-              {a.label}
-            </a>
-          </Popconfirm>
-        ));
+        const actions = (ACTIONS[row.status] ?? []).filter((a) => !a.perm || canDoAction(a.perm, role));
+        const nodes = actions.map((a) =>
+          a.modal ? (
+            <a key={a.key} className="console-primary-action" onClick={() => openWork(row, a)}>{a.label}</a>
+          ) : (
+            <Popconfirm
+              key={a.key}
+              title={`确认执行「${a.label}」？`}
+              onConfirm={() => runAction(row.id, a.endpoint!)}
+              okText="确认"
+              cancelText="取消"
+            >
+              <a className={a.danger ? 'console-danger-action' : 'console-primary-action'}>
+                {a.label}
+              </a>
+            </Popconfirm>
+          ),
+        );
         nodes.push(
           <a key="view" className="console-primary-action" onClick={() => openDetail(row.id)}>详情</a>,
           <Dropdown
@@ -645,6 +664,28 @@ const OutboundList: React.FC = () => {
 
       <CreateOrderModal open={createOpen} onClose={() => setCreateOpen(false)} onSuccess={() => actionRef.current?.reload()} />
       <BulkImportModal open={importOpen} onClose={() => setImportOpen(false)} onSuccess={() => actionRef.current?.reload()} />
+
+      {/* maskClosable off: a stray click must not close a scan session. */}
+      <Modal title="扫码拣货" open={!!pickFor} onCancel={closePanels} footer={null} width={900} maskClosable={false} destroyOnHidden>
+        {pickFor && (
+          <PickPanel
+            orderId={pickFor}
+            onCompleted={(orderNo) => { message.success(`${orderNo} 拣货完成`); closePanels(); }}
+            onStale={onPanelStale}
+          />
+        )}
+      </Modal>
+      <Modal title="扫码打包" open={!!packFor} onCancel={closePanels} footer={null} width={900} maskClosable={false} destroyOnHidden>
+        {packFor && (
+          <PackPanel
+            orderId={packFor}
+            onCompleted={(orderNo) => { message.success(`${orderNo} 打包完成`); closePanels(); }}
+            onStale={onPanelStale}
+          />
+        )}
+      </Modal>
+      <ShipModal order={shipFor} onClose={() => setShipFor(null)} onChanged={reload} />
+      <ResolveExceptionModal target={resolving} onClose={() => setResolving(null)} onChanged={reload} />
     </PageContainer>
   );
 };
