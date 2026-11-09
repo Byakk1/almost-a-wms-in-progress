@@ -4,6 +4,7 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
 import { InventoryTransactionService } from '../src/common/inventory-transaction.service';
+import { RateCardsService } from '../src/rate-cards/rate-cards.service';
 
 // E2E verification of the pick-registration endpoint and outbound exception closing
 // (report v4.31).
@@ -29,6 +30,8 @@ import { InventoryTransactionService } from '../src/common/inventory-transaction
 const WH_CODE = 'WH-PICK-E2E';
 const CUST_CODE = 'CUST-PICK-E2E';
 const SKU = 'SKU-PICK-A';
+const TAG = 'PICK-E2E';
+const CARRIER = 'PICK-E2E-EXP';
 
 async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) {
   const orders = await prisma.outboundOrder.findMany({
@@ -52,6 +55,10 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
+  const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
+  const cardIds = cards.map((c) => c.id);
+  await prisma.operationLog.deleteMany({ where: { entityId: { in: cardIds } } });
+  await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } }); // cascades items + zones
 }
 
 /** Run fn expecting a throw; returns the message, or null if it wrongly succeeded. */
@@ -94,6 +101,17 @@ async function main() {
     new OperationLogService(prisma),
     new InventoryTransactionService(prisma),
   );
+
+  // A synthetic ACTIVE shipping card, so ship() is called with a body carrier and the
+  // carrier-list check runs here too. Synthetic price; removed by wipeDynamic.
+  const rc = new RateCardsService(prisma, new OperationLogService(prisma));
+  const freight = await rc.create({
+    name: `${TAG} freight`, type: 'SHIPPING', carrier: CARRIER,
+    effectiveAt: new Date(Date.UTC(2026, 0, 1)).toISOString(),
+    items: [{ zone: 'Z1', tierBasis: 'WEIGHT_KG', rangeStart: 0, chargeUnit: 'PER_ORDER', unitPrice: 5 }],
+    zones: [{ destination: 'V6B', zone: 'Z1' }],
+  });
+  await rc.activate(freight.id);
 
   const checks: Array<[string, boolean]> = [];
   const push = (n: string, ok: boolean) => checks.push([n, ok]);
@@ -144,7 +162,15 @@ async function main() {
   await svc.startPacking(order.id);
   await svc.pack(order.id, { sku: SKU, qty: 3 });
   await svc.completePacking(order.id, { actualWeightKg: 1.5 });
-  await svc.ship(order.id);
+  const noTrack = await expectErr(() => svc.ship(order.id, { carrier: CARRIER }));
+  const stillPacked = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
+  push('guard: ship without tracking refused, order still PACKED',
+    noTrack !== null && noTrack.includes('缺少跟踪号') && stillPacked.status === 'PACKED');
+  await svc.ship(order.id, { carrier: CARRIER, trackingNo: 'PICK-E2E-T1' });
+  const shippedRow = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
+  push('ship: weight, carrier, tracking and shippedAt written',
+    Number(shippedRow.packageActualWeight) === 1.5 && shippedRow.carrier === CARRIER
+    && shippedRow.trackingNo === 'PICK-E2E-T1' && shippedRow.shippedAt !== null);
   await svc.sign(order.id);
   const signed = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
   push('LIFECYCLE: reaches SIGNED end-to-end', signed.status === 'SIGNED');

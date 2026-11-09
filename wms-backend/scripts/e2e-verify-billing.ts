@@ -147,14 +147,21 @@ async function main() {
   // No weight at all → neither fee can be computed.
   await mkOrder(`${TAG}-O6`, { packageActualWeight: null, totalWeightKg: null });
 
-  // ─── S0: the REAL ship() endpoint stamps what billing reads ─────────
-  // Created PACKED with NO shippedAt — only ship() can set it.
-  const o7 = await mkOrder(`${TAG}-O7`, { status: 'PACKED', shippedAt: null });
-  await outbound.ship(o7.id);
+  // ─── S0: the REAL pack → ship endpoints write what billing reads ────
+  // Created PACKING with NO weight, carrier or shippedAt — only completePacking()
+  // and ship() can set them. (No items, so the all-packed check is vacuously true.)
+  const o7 = await mkOrder(`${TAG}-O7`, {
+    status: 'PACKING', shippedAt: null, packageActualWeight: null, carrier: null,
+  });
+  await outbound.completePacking(o7.id, { actualWeightKg: 3 });
+  await outbound.ship(o7.id, { carrier: 'E2E-BILL-EXP', trackingNo: `${TAG}-T7` });
   const o7After = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: o7.id } });
   push('S0 ship(): the real endpoint stamps shippedAt with the actual date (was NULL before)',
     o7After.status === 'SHIPPED' && o7After.shippedAt !== null
     && (o7After.shippedAt!.getTime() < Date.UTC(2026, 3, 1) || o7After.shippedAt!.getTime() >= Date.UTC(2026, 4, 1)));
+  push('S0 pack + ship: weight, carrier and tracking come from the real endpoints',
+    Number(o7After.packageActualWeight) === 3 && o7After.carrier === 'E2E-BILL-EXP'
+    && o7After.trackingNo === `${TAG}-T7`);
 
   const recv = await prisma.receivingOrder.create({
     data: {

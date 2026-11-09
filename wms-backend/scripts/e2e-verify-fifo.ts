@@ -4,6 +4,7 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
 import { InventoryTransactionService } from '../src/common/inventory-transaction.service';
+import { RateCardsService } from '../src/rate-cards/rate-cards.service';
 
 // E2E verification of the FIFO allocation lifecycle + inventory conservation
 // (report v4.10 — fills the gap flagged in v4.7 §A / v4.8 §G: "allocate→ship→cancel
@@ -29,13 +30,26 @@ import { InventoryTransactionService } from '../src/common/inventory-transaction
 const WH_CODE = 'WH-FIFO-E2E';
 const CUST_CODE = 'CUST-FIFO-E2E';
 const SKU = 'SKU-FIFO-A';
+const TAG = 'FIFO-E2E';
+const CARRIER = 'FIFO-E2E-EXP';
 
 async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) {
   // Order matters (FK): orders cascade items→allocations; then txns; then inventory; then locations.
+  const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true } });
+  const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
+  const cardIds = cards.map((c) => c.id);
+  // Audit rows have no FK, so nothing else would remove them.
+  await prisma.operationLog.deleteMany({ where: { entityId: { in: [...orders.map((o) => o.id), ...cardIds] } } });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
+  await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } }); // cascades items + zones
+}
+
+/** Run fn expecting a throw; returns the message, or null if it wrongly succeeded. */
+async function expectErr(fn: () => Promise<any>): Promise<string | null> {
+  try { await fn(); return null; } catch (e: any) { return e?.message ?? 'error'; }
 }
 
 async function main() {
@@ -88,6 +102,17 @@ async function main() {
     new OperationLogService(prisma),
     new InventoryTransactionService(prisma),
   );
+
+  // A synthetic ACTIVE shipping card, so ship() is called with a body carrier and the
+  // carrier-list check runs here too. Synthetic price; removed by wipeDynamic.
+  const rc = new RateCardsService(prisma, new OperationLogService(prisma));
+  const freight = await rc.create({
+    name: `${TAG} freight`, type: 'SHIPPING', carrier: CARRIER,
+    effectiveAt: new Date(Date.UTC(2026, 0, 1)).toISOString(),
+    items: [{ zone: 'Z1', tierBasis: 'WEIGHT_KG', rangeStart: 0, chargeUnit: 'PER_ORDER', unitPrice: 5 }],
+    zones: [{ destination: 'V6B', zone: 'Z1' }],
+  });
+  await rc.activate(freight.id);
   const invTx = new InventoryTransactionService(prisma);
   const auditSum = async (orderId: string, type: string) => {
     const txs = await invTx.listByRef('OUTBOUND_ORDER', orderId);
@@ -145,7 +170,15 @@ async function main() {
     (await auditSum(order1.id, 'FREEZE')) === -8]);
 
   await walkToPacked(order1.id);
-  await svc.ship(order1.id);
+  const refused = await expectErr(() => svc.ship(order1.id, { carrier: CARRIER }));
+  const oldAfterRefusal = await reload(old.id);
+  checks.push(['S1 ship guard: no tracking → refused, stock untouched (frozen 6)',
+    refused !== null && refused.includes('缺少跟踪号') && oldAfterRefusal.frozenQty === 6]);
+  await svc.ship(order1.id, { carrier: CARRIER, trackingNo: 'FIFO-E2E-T1' });
+  const o1 = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: order1.id } });
+  checks.push(['S1 ship: weight, carrier, tracking and shippedAt written',
+    Number(o1.packageActualWeight) === 1 && o1.carrier === CARRIER
+    && o1.trackingNo === 'FIFO-E2E-T1' && o1.shippedAt !== null]);
   oldR = await reload(old.id);
   newR = await reload(fresh.id);
 

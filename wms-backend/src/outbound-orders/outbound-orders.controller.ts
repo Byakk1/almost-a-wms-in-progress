@@ -6,6 +6,7 @@ import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { BulkImportOutboundDto } from './dto/bulk-import-outbound.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { CompletePackingDto } from './dto/complete-packing.dto';
+import { ShipOutboundDto } from './dto/ship-outbound.dto';
 
 @Controller()
 export class OutboundOrdersController {
@@ -121,8 +122,8 @@ export class OutboundOrdersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post('outbound-orders/:id/ship')
-  async ship(@Param('id') id: string) {
-    return ok(await this.svc.ship(id));
+  async ship(@Param('id') id: string, @Body() body: ShipOutboundDto) {
+    return ok(await this.svc.ship(id, body ?? {}));
   }
 
   // ─── Action: 物流确认 ───────────────────────────────────────────────

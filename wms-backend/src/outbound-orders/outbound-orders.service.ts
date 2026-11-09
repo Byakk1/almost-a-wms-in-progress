@@ -9,6 +9,7 @@ import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { CompletePackingDto } from './dto/complete-packing.dto';
+import { ShipOutboundDto } from './dto/ship-outbound.dto';
 
 @Injectable()
 export class OutboundOrdersService {
@@ -541,7 +542,11 @@ export class OutboundOrdersService {
 
   // ─── Action: Ship (签出发货) ────────────────────────────────────────
 
-  async ship(id: string) {
+  async ship(id: string, body: ShipOutboundDto) {
+    // Empty or whitespace-only means "not supplied", so the stored value still counts.
+    const bodyCarrier = body?.carrier?.trim() || null;
+    const bodyTracking = body?.trackingNo?.trim() || null;
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
@@ -549,6 +554,17 @@ export class OutboundOrdersService {
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertTransition(order.status, 'SHIPPED', OUTBOUND_TRANSITIONS, '出库单');
+
+      const carrier = bodyCarrier ?? order.carrier;
+      const trackingNo = bodyTracking ?? order.trackingNo;
+      if (!carrier) throw new BadRequestException('缺少承运商：请选择承运商后再发货');
+      if (!trackingNo) throw new BadRequestException('缺少跟踪号：请填写跟踪号后再发货');
+      // Only a carrier chosen at ship time is checked: billing finds the freight card by
+      // exact carrier name, so an off-list name would ship an order that can never be
+      // priced. Stored carriers came from imports and may be legitimate legacy values.
+      if (bodyCarrier && !(await this.listCarriers(tx)).includes(bodyCarrier)) {
+        throw new BadRequestException(`承运商「${bodyCarrier}」不在可选列表中，请从下拉列表选择`);
+      }
 
       // Reserved stock physically leaves: frozen → gone (frozenQty & totalQty both decrease).
       for (const item of order.items) {
@@ -590,14 +606,15 @@ export class OutboundOrdersService {
         // shippedAt is stamped HERE because billing's window filter reads this
         // column (BillsService, E4): before this fix nothing in production code
         // ever wrote it, so every real month would have billed empty.
-        data: { status: 'SHIPPED', shippedAt: new Date() },
+        data: { status: 'SHIPPED', shippedAt: new Date(), carrier, trackingNo },
       });
 
       await this.opLog.log(
         {
           entityType: 'OUTBOUND_ORDER', entityId: id, action: 'SHIP',
-          beforeData: { status: order.status }, afterData: { status: 'SHIPPED' },
-          description: `出库单 ${order.orderNo} 签出发货`,
+          beforeData: { status: order.status, carrier: order.carrier, trackingNo: order.trackingNo },
+          afterData: { status: 'SHIPPED', carrier, trackingNo },
+          description: `出库单 ${order.orderNo} 签出发货（${carrier} ${trackingNo}）`,
         },
         tx,
       );

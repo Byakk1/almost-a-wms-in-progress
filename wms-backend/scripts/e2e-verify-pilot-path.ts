@@ -195,6 +195,59 @@ async function main() {
   push('§4.4 no duplicates', new Set(carriers).size === carriers.length);
   sample.carrierCount = carriers.length; // count only — real carrier names stay out of the log
 
+  // ── §4.3 ship requires carrier + tracking; a body carrier must be on the list ──
+  const walkToPacked = async (orderId: string, qty: number) => {
+    await walkToPacking(orderId, qty);
+    await svc.completePacking(orderId, { actualWeightKg: 1 });
+  };
+  const stockRow = () => prisma.inventory.findFirstOrThrow({ where: { warehouseId: wh.id } });
+
+  const shipOrder = await mkOrder(1);
+  await walkToPacked(shipOrder.id, 1);
+  const stockBeforeRefusals = await stockRow();
+  const noTracking = await expectFail(() => svc.ship(shipOrder.id, { carrier: CARRIER }));
+  push('§4.3 no tracking → 400 缺少跟踪号', noTracking?.status === 400 && noTracking.message.includes('缺少跟踪号'));
+  const noCarrier = await expectFail(() => svc.ship(shipOrder.id, { trackingNo: 'PP-T1' }));
+  push('§4.3 no carrier → 400 缺少承运商', noCarrier?.status === 400 && noCarrier.message.includes('缺少承运商'));
+  const blanks = await expectFail(() => svc.ship(shipOrder.id, { carrier: '  ', trackingNo: '' }));
+  push('§4.3 blank strings count as not supplied → 400', blanks?.status === 400);
+  const unknownCarrier = await expectFail(() =>
+    svc.ship(shipOrder.id, { carrier: 'NO-SUCH-CARRIER', trackingNo: 'PP-T1' }));
+  push('§4.3 unknown body carrier → 400', unknownCarrier?.status === 400 && unknownCarrier.message.includes('承运商'));
+  const draftCarrier = await expectFail(() =>
+    svc.ship(shipOrder.id, { carrier: DRAFT_CARRIER, trackingNo: 'PP-T1' }));
+  push('§4.3 carrier of a DRAFT card → 400', draftCarrier?.status === 400);
+  const unshipped = await reload(shipOrder.id);
+  const stockAfterRefusals = await stockRow();
+  push('§4.3 refusals changed nothing (PACKED, no carrier/tracking/shippedAt, stock untouched)',
+    unshipped.status === 'PACKED' && unshipped.carrier === null && unshipped.trackingNo === null
+    && unshipped.shippedAt === null
+    && stockAfterRefusals.totalQty === stockBeforeRefusals.totalQty
+    && stockAfterRefusals.frozenQty === stockBeforeRefusals.frozenQty);
+
+  await svc.ship(shipOrder.id, { carrier: ` ${CARRIER} `, trackingNo: ' PP-T1 ' });
+  const shipped = await reload(shipOrder.id);
+  push('§4.3 valid body → SHIPPED with trimmed carrier + tracking and shippedAt',
+    shipped.status === 'SHIPPED' && shipped.carrier === CARRIER && shipped.trackingNo === 'PP-T1'
+    && shipped.shippedAt !== null);
+  push('§4.3 stock left the building (total −1)', (await stockRow()).totalQty === stockBeforeRefusals.totalQty - 1);
+  const shipLog = await prisma.operationLog.findFirst({ where: { entityId: shipOrder.id, action: 'SHIP' } });
+  push('§4.3 audit row records carrier and tracking',
+    !!shipLog && (shipLog.afterData ?? '').includes(CARRIER) && (shipLog.afterData ?? '').includes('PP-T1'));
+
+  // Stored values (e.g. from the xlsx import) are accepted as they are; a body value overrides.
+  const storedOrder = await mkOrder(1, { carrier: 'LEGACY-IMPORT-CARRIER', trackingNo: 'PP-T-STORED' });
+  await walkToPacked(storedOrder.id, 1);
+  await svc.ship(storedOrder.id, {});
+  const stored = await reload(storedOrder.id);
+  push('§4.3 stored-only carrier + tracking accepted (stored carrier not re-validated)',
+    stored.status === 'SHIPPED' && stored.carrier === 'LEGACY-IMPORT-CARRIER' && stored.trackingNo === 'PP-T-STORED');
+  const overrideOrder = await mkOrder(1, { carrier: 'LEGACY-IMPORT-CARRIER', trackingNo: 'PP-T-OLD' });
+  await walkToPacked(overrideOrder.id, 1);
+  await svc.ship(overrideOrder.id, { carrier: CARRIER, trackingNo: 'PP-T-NEW' });
+  const overridden = await reload(overrideOrder.id);
+  push('§4.3 body values override the stored ones', overridden.carrier === CARRIER && overridden.trackingNo === 'PP-T-NEW');
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');
