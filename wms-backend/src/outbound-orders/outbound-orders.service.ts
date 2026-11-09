@@ -8,6 +8,7 @@ import { InventoryTransactionService } from '../common/inventory-transaction.ser
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
+import { CompletePackingDto } from './dto/complete-packing.dto';
 
 @Injectable()
 export class OutboundOrdersService {
@@ -481,7 +482,23 @@ export class OutboundOrdersService {
 
   // ─── Action: Complete Packing (打包完成) ────────────────────────────
 
-  async completePacking(id: string) {
+  async completePacking(id: string, body: CompletePackingDto) {
+    const weight = Number(body?.actualWeightKg);
+    if (!Number.isFinite(weight) || weight <= 0) {
+      throw new BadRequestException('请填写包裹实际重量（kg，大于 0）');
+    }
+    const dims = [body.lengthCm, body.widthCm, body.heightCm].map((v) =>
+      v === undefined || v === null ? null : Number(v),
+    );
+    const given = dims.filter((v): v is number => v !== null);
+    if (given.length !== 0 && given.length !== 3) {
+      throw new BadRequestException('长、宽、高需同时填写或同时留空');
+    }
+    if (given.some((v) => !Number.isFinite(v) || v <= 0)) {
+      throw new BadRequestException('长、宽、高必须大于 0（cm）');
+    }
+    const [lengthCm, widthCm, heightCm] = dims;
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
@@ -495,10 +512,30 @@ export class OutboundOrdersService {
         throw new BadRequestException('尚有未打包完成的 SKU');
       }
 
-      return tx.outboundOrder.update({
+      // packageBillingWeight stays NULL on purpose: billing applies its own
+      // max(actual, volumetric) rule to what was measured here.
+      const updated = await tx.outboundOrder.update({
         where: { id },
-        data: { status: 'PACKED' },
+        data: {
+          status: 'PACKED',
+          packageActualWeight: weight,
+          ...(lengthCm !== null
+            ? { packageLength: lengthCm, packageWidth: widthCm, packageHeight: heightCm }
+            : {}),
+        },
       });
+
+      await this.opLog.log(
+        {
+          entityType: 'OUTBOUND_ORDER', entityId: id, action: 'COMPLETE_PACKING',
+          beforeData: { status: order.status },
+          afterData: { status: 'PACKED', actualWeightKg: weight, lengthCm, widthCm, heightCm },
+          description: `出库单 ${order.orderNo} 打包完成，重量 ${weight} kg`,
+        },
+        tx,
+      );
+
+      return updated;
     });
   }
 

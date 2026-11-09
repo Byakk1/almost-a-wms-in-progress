@@ -154,6 +154,38 @@ async function main() {
   push('§4.1 allocation shows its batch', detItem?.allocations?.[0]?.batchNo === 'PP-B1');
   sample.detailItem = detItem;
 
+  // ── §4.2 complete-packing requires a weight; dimensions all-or-none ──
+  const walkToPacking = async (orderId: string, qty: number) => {
+    await svc.allocate(orderId);
+    await svc.startPicking(orderId);
+    await svc.pick(orderId, { sku: SKU, qty });
+    await svc.completePicking(orderId);
+    await svc.startPacking(orderId);
+    await svc.pack(orderId, { sku: SKU, qty });
+  };
+  const packOrder = await mkOrder(2);
+  await walkToPacking(packOrder.id, 2);
+  const noWeight = await expectFail(() => svc.completePacking(packOrder.id, {} as any));
+  push('§4.2 no weight → 400 naming the weight', noWeight?.status === 400 && noWeight.message.includes('重量'));
+  const zeroWeight = await expectFail(() => svc.completePacking(packOrder.id, { actualWeightKg: 0 }));
+  push('§4.2 weight 0 → 400', zeroWeight?.status === 400);
+  const partialDims = await expectFail(() =>
+    svc.completePacking(packOrder.id, { actualWeightKg: 1.2, lengthCm: 30 }));
+  push('§4.2 one dimension without the others → 400',
+    partialDims?.status === 400 && partialDims.message.includes('长、宽、高'));
+  push('§4.2 refusals left the order in PACKING', (await reload(packOrder.id)).status === 'PACKING');
+  await svc.completePacking(packOrder.id, { actualWeightKg: 1.234, lengthCm: 30, widthCm: 20, heightCm: 10 });
+  const packed = await reload(packOrder.id);
+  push('§4.2 valid body → PACKED', packed.status === 'PACKED');
+  push('§4.2 weight and dimensions written',
+    Number(packed.packageActualWeight) === 1.234 && Number(packed.packageLength) === 30
+    && Number(packed.packageWidth) === 20 && Number(packed.packageHeight) === 10);
+  push('§4.2 billing weight left for billing to derive', packed.packageBillingWeight === null);
+  const packLog = await prisma.operationLog.findFirst({
+    where: { entityId: packOrder.id, action: 'COMPLETE_PACKING' },
+  });
+  push('§4.2 audit row records the weight', !!packLog && (packLog.afterData ?? '').includes('1.234'));
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');

@@ -5,6 +5,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { BulkImportOutboundDto } from './dto/bulk-import-outbound.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
+import { CompletePackingDto } from './dto/complete-packing.dto';
 
 @Controller()
 export class OutboundOrdersController {
@@ -103,8 +104,8 @@ export class OutboundOrdersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post('outbound-orders/:id/complete-packing')
-  async completePacking(@Param('id') id: string) {
-    return ok(await this.svc.completePacking(id));
+  async completePacking(@Param('id') id: string, @Body() body: CompletePackingDto) {
+    return ok(await this.svc.completePacking(id, body));
   }
 
   // ─── Action: 签出发货 ───────────────────────────────────────────────

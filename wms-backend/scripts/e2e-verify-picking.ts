@@ -143,7 +143,7 @@ async function main() {
 
   await svc.startPacking(order.id);
   await svc.pack(order.id, { sku: SKU, qty: 3 });
-  await svc.completePacking(order.id);
+  await svc.completePacking(order.id, { actualWeightKg: 1.5 });
   await svc.ship(order.id);
   await svc.sign(order.id);
   const signed = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });

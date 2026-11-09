@@ -111,7 +111,7 @@ async function main() {
     for (const it of items) {
       await svc.pack(orderId, { sku: it.product.sku, qty: it.requiredQty });
     }
-    await svc.completePacking(orderId);
+    await svc.completePacking(orderId, { actualWeightKg: 1 });
   };
 
   const checks: Array<[string, boolean]> = [];
