@@ -36,6 +36,16 @@ request.interceptors.request.use(
   }
 );
 
+/** The server's own explanation of a refused request; ValidationPipe sends an array. */
+export const serverMessage = (error: any): string | undefined => {
+  const m = error?.response?.data?.message;
+  if (Array.isArray(m)) return m[0];
+  return typeof m === 'string' && m ? m : undefined;
+};
+
+/** 409: the record changed after this screen loaded it. Close the modal and reload. */
+export const isStaleError = (error: any): boolean => error?.response?.status === 409;
+
 // Response Interceptor
 request.interceptors.response.use(
   (response) => {
@@ -57,13 +67,18 @@ request.interceptors.response.use(
           // TODO: handle redirect to login
           break;
         case 403:
-          message.error('Access denied. Insufficient permissions.');
+          message.error(serverMessage(error) ?? 'Access denied. Insufficient permissions.');
           break;
         case 404:
           message.error('Resource not found.');
           break;
         case 500:
           message.error('Internal Server Error. Please contact support.');
+          break;
+        case 400:
+        case 409:
+        case 422:
+          message.error(serverMessage(error) ?? `Request Failed: ${error.message}`);
           break;
         default:
           message.error(`Request Failed: ${error.message}`);
