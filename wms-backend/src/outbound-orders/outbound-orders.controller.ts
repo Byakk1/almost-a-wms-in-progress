@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { OutboundOrdersService } from './outbound-orders.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -7,6 +7,8 @@ import { BulkImportOutboundDto } from './dto/bulk-import-outbound.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { CompletePackingDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
+import { ResolveExceptionDto } from './dto/resolve-exception.dto';
+import type { Actor } from '../users/users.service';
 
 @Controller()
 export class OutboundOrdersController {
@@ -171,8 +173,10 @@ export class OutboundOrdersController {
   @Post('outbound-exceptions/:id/resolve')
   async resolveException(
     @Param('id') id: string,
-    @Body() body: { resolution?: string },
+    @Body() body: ResolveExceptionDto,
+    @Req() req: { user: Actor },
   ) {
-    return ok(await this.svc.resolveException(id, body ?? {}));
+    // CANCEL is narrowed to admins inside the service; OPERATOR may only RETRY.
+    return ok(await this.svc.resolveException(id, body, req.user));
   }
 }

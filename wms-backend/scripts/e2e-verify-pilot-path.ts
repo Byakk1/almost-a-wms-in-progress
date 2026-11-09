@@ -248,6 +248,85 @@ async function main() {
   const overridden = await reload(overrideOrder.id);
   push('§4.3 body values override the stored ones', overridden.carrier === CARRIER && overridden.trackingNo === 'PP-T-NEW');
 
+  // ── §4.5 exception resolve: RETRY (→ PENDING, progress reset) or CANCEL (admin only) ──
+  const openExceptionOf = async (orderId: string) =>
+    (await prisma.outboundException.findFirstOrThrow({ where: { outboundOrderId: orderId, status: 'OPEN' } })).id;
+  const exceptionStatus = async (exId: string) =>
+    (await prisma.outboundException.findUniqueOrThrow({ where: { id: exId } })).status;
+
+  // RETRY from deep in the flow: packed with weight + dimensions, in a wave, then parked.
+  const retryOrder = await mkOrder(2, { carrier: CARRIER, trackingNo: 'PP-T-RETRY' });
+  await walkToPacking(retryOrder.id, 2);
+  await svc.completePacking(retryOrder.id, { actualWeightKg: 2, lengthCm: 10, widthCm: 10, heightCm: 10 });
+  const wave = await prisma.wave.create({
+    data: { waveNo: 'WV-PILOT-PATH-E2E', warehouseId: wh.id, status: 'PENDING', orderCount: 1 },
+  });
+  await prisma.waveOrder.create({ data: { waveId: wave.id, outboundOrderId: retryOrder.id } });
+  await svc.markException(retryOrder.id, { type: 'DAMAGE', reason: 'E2E retry' });
+  const retryEx = await openExceptionOf(retryOrder.id);
+
+  const noAction = await expectFail(() => svc.resolveException(retryEx, {} as any, OPERATOR));
+  push('§4.5 action is required → 400', noAction?.status === 400);
+  const retried: any = await svc.resolveException(retryEx, { action: 'RETRY', resolution: '重新拣货' }, OPERATOR);
+  const afterRetry = await reload(retryOrder.id);
+  push('§4.5 RETRY by OPERATOR: exception RESOLVED, order PENDING',
+    retried.status === 'RESOLVED' && afterRetry.status === 'PENDING');
+  push('§4.5 RETRY: picked/packed counts reset',
+    afterRetry.items.every((i) => i.pickedQty === 0 && i.packedQty === 0));
+  push('§4.5 RETRY: package measurements cleared',
+    [afterRetry.packageActualWeight, afterRetry.packageLength, afterRetry.packageWidth,
+      afterRetry.packageHeight, afterRetry.packageBillingWeight].every((v) => v === null));
+  push('§4.5 RETRY: carrier and tracking kept',
+    afterRetry.carrier === CARRIER && afterRetry.trackingNo === 'PP-T-RETRY');
+  const waveAfter = await prisma.wave.findUniqueOrThrow({ where: { id: wave.id }, include: { waveOrders: true } });
+  push('§4.5 resolve takes the order out of its wave', waveAfter.waveOrders.length === 0 && waveAfter.orderCount === 0);
+  await svc.allocate(retryOrder.id);
+  push('§4.5 RETRY: order re-allocates', (await reload(retryOrder.id)).status === 'ALLOCATED');
+  const retryLogs = await prisma.operationLog.findMany({
+    where: { entityId: { in: [retryEx, retryOrder.id] }, action: { in: ['RESOLVE', 'EXCEPTION_RETRY'] } },
+  });
+  push('§4.5 audit: exception + order rows record the action and the note',
+    retryLogs.length === 2
+    && retryLogs.every((l) => (l.afterData ?? '').includes('RETRY') && (l.afterData ?? '').includes('重新拣货')));
+
+  // CANCEL: admin only.
+  const cancelOrder = await mkOrder(1);
+  await svc.markException(cancelOrder.id, { type: 'OTHER' });
+  const cancelEx = await openExceptionOf(cancelOrder.id);
+  const opCancel = await expectFail(() => svc.resolveException(cancelEx, { action: 'CANCEL' }, OPERATOR));
+  push('§4.5 CANCEL by OPERATOR → 403, nothing changed',
+    opCancel?.status === 403 && (await reload(cancelOrder.id)).status === 'EXCEPTION'
+    && (await exceptionStatus(cancelEx)) === 'OPEN');
+  await svc.resolveException(cancelEx, { action: 'CANCEL', resolution: '客户撤单' }, ADMIN);
+  push('§4.5 CANCEL by admin → order CANCELLED, exception RESOLVED',
+    (await reload(cancelOrder.id)).status === 'CANCELLED' && (await exceptionStatus(cancelEx)) === 'RESOLVED');
+  const handled = await expectFail(() => svc.resolveException(cancelEx, { action: 'RETRY' }, ADMIN));
+  push('§4.5 already-handled exception → 409 STALE_STATE',
+    handled?.status === 409 && handled.code === 'STALE_STATE' && handled.message.includes('已被处理'));
+
+  // Order cancelled from the list while its exception was still OPEN.
+  const listCancelled = await mkOrder(1);
+  await svc.markException(listCancelled.id, { type: 'OTHER' });
+  await svc.cancel(listCancelled.id);
+  const lcEx = await openExceptionOf(listCancelled.id);
+  const lcRetry = await expectFail(() => svc.resolveException(lcEx, { action: 'RETRY' }, OPERATOR));
+  push('§4.5 RETRY on a cancelled order → 409 with the friendly message',
+    lcRetry?.status === 409 && lcRetry.code === 'STALE_STATE' && lcRetry.message.includes('该订单已被取消'));
+  await svc.resolveException(lcEx, { action: 'CANCEL' }, ADMIN);
+  push('§4.5 CANCEL on a cancelled order just closes the exception',
+    (await exceptionStatus(lcEx)) === 'RESOLVED' && (await reload(listCancelled.id)).status === 'CANCELLED');
+
+  // Exception still OPEN but the order moved on. Only reachable through data drift,
+  // so the drift is written directly — the one direct status write in this suite.
+  const drift = await mkOrder(1);
+  await svc.markException(drift.id, { type: 'OTHER' });
+  const driftEx = await openExceptionOf(drift.id);
+  await prisma.outboundOrder.update({ where: { id: drift.id }, data: { status: 'PENDING' } });
+  const driftRes = await expectFail(() => svc.resolveException(driftEx, { action: 'RETRY' }, ADMIN));
+  push('§4.5 order no longer in EXCEPTION → 409 naming its status',
+    driftRes?.status === 409 && driftRes.code === 'STALE_STATE' && driftRes.message.includes('「待分配」'));
+  sample.resolveMessages = { handled: handled?.message, cancelledRetry: lcRetry?.message, drift: driftRes?.message };
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');

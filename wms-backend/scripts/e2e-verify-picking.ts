@@ -180,7 +180,7 @@ async function main() {
   });
   push('audit: one PICK row per successful pick (2)', pickLogs === 2);
 
-  // ─── Outbound exception: OPEN → RESOLVED ─────────────────────────────
+  // ─── Outbound exception: OPEN → RESOLVED, order retried ──────────────
   const exOrder: any = await mkOrder();
   await svc.markException(exOrder.id, { type: 'SHORT_PICK', reason: 'E2E 异常关闭验证' });
 
@@ -188,14 +188,19 @@ async function main() {
   const mine = list.find((e) => e.orderNo === exOrder.orderNo);
   push('exception: created as OPEN', !!mine && mine.status === 'OPEN');
 
-  const resolved: any = await svc.resolveException(mine.id, { resolution: '补货后重新拣货' });
+  const resolved: any = await svc.resolveException(
+    mine.id, { action: 'RETRY', resolution: '补货后重新拣货' }, { role: 'OPERATOR' });
   push('exception: OPEN → RESOLVED', resolved.status === 'RESOLVED');
 
-  const reResolve = await expectErr(() => svc.resolveException(mine.id, {}));
-  push('guard: re-resolve rejected', reResolve !== null && reResolve.includes('RESOLVED'));
+  const reResolve = await expectErr(() =>
+    svc.resolveException(mine.id, { action: 'RETRY' }, { role: 'OPERATOR' }));
+  push('guard: re-resolve rejected', reResolve !== null && reResolve.includes('已被处理'));
 
-  const parent = await prisma.outboundOrder.findUniqueOrThrow({ where: { id: exOrder.id } });
-  push('exception: parent order deliberately untouched (still EXCEPTION)', parent.status === 'EXCEPTION');
+  const parent = await prisma.outboundOrder.findUniqueOrThrow({
+    where: { id: exOrder.id }, include: { items: true },
+  });
+  push('exception: RETRY sent the order back to PENDING with counts reset',
+    parent.status === 'PENDING' && parent.items.every((i) => i.pickedQty === 0 && i.packedQty === 0));
 
   const exLogs = await prisma.operationLog.count({
     where: { entityType: 'OUTBOUND_EXCEPTION', entityId: mine.id, action: 'RESOLVE' },

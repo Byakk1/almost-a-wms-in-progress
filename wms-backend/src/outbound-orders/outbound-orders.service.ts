@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OutboundOrderStatus } from '@prisma/client';
 import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
@@ -10,6 +10,10 @@ import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { CompletePackingDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
+import { ResolveExceptionDto } from './dto/resolve-exception.dto';
+
+/** Same roles as POST /outbound-orders/:id/cancel. */
+const ORDER_CANCEL_ROLES = ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'];
 
 @Injectable()
 export class OutboundOrdersService {
@@ -778,31 +782,78 @@ export class OutboundOrdersService {
   }
 
   /**
-   * Close an outbound exception record (OPEN → RESOLVED).
+   * Handle an outbound exception: close it AND decide the order's fate in one step.
    *
-   * Before this existed, `status` was written as 'OPEN' at creation and no code path
-   * anywhere could change it — the column was effectively write-once, which is why
-   * the 出货异常 page could only ever be a read-only list.
+   * RETRY → order back to PENDING with pick/pack progress and package measurements
+   * reset, so it re-runs the whole flow (carrier/tracking kept: they describe the
+   * shipment, not the attempt). CANCEL → order CANCELLED. Stock is not touched by
+   * either: markException already released the reservations.
    *
-   * Deliberately does NOT touch the parent order. An order parked in EXCEPTION can go
-   * to either PENDING (retry) or CANCELLED (abandon) per OUTBOUND_TRANSITIONS, and
-   * choosing between those is an operator decision; auto-moving the order here would
-   * silently make it for them. The two actions stay independent.
+   * Either way the order leaves its wave — a member stuck in the wrong status would
+   * make the wave's release/cancel fail.
    *
-   * The optional `resolution` note is recorded in the OperationLog rather than a new
-   * column — OutboundException has no resolution/resolvedBy/resolvedAt fields, and the
-   * audit row already carries the actor and timestamp, so no schema change is needed.
+   * The note is recorded in the OperationLog (OutboundException has no resolution
+   * column); the audit row carries the actor and timestamp.
    */
-  async resolveException(exceptionId: string, body: { resolution?: string }) {
+  async resolveException(
+    exceptionId: string,
+    body: ResolveExceptionDto,
+    actor: { role: string; sub?: string },
+  ) {
+    const action = body?.action;
+    if (action !== 'RETRY' && action !== 'CANCEL') {
+      throw new BadRequestException('请选择处理方式：重试或取消订单');
+    }
+    if (action === 'CANCEL' && !ORDER_CANCEL_ROLES.includes(actor.role)) {
+      throw new ForbiddenException('只有仓库管理员可以取消订单，请选择重试或联系管理员');
+    }
+    const resolution = body.resolution?.trim() || null;
+
     return this.prisma.$transaction(async (tx) => {
       const ex = await tx.outboundException.findUnique({
         where: { id: exceptionId },
-        include: { outboundOrder: { select: { orderNo: true } } },
+        include: { outboundOrder: true },
       });
       if (!ex) throw new NotFoundException('异常记录不存在');
+      if (ex.status !== 'OPEN') throw new StaleStateException('该异常已被处理，请刷新页面。');
 
-      if (ex.status !== 'OPEN') {
-        throw new BadRequestException(`异常记录状态 [${ex.status}] 不允许处理，仅 OPEN 可关闭`);
+      const order = ex.outboundOrder;
+      let orderStatus = order.status;
+      if (order.status === 'CANCELLED') {
+        // Cancelled from the list while the exception stayed OPEN: CANCEL just closes it.
+        if (action === 'RETRY') throw new StaleStateException('该订单已被取消，无法重试。请刷新页面。');
+      } else if (order.status !== 'EXCEPTION') {
+        throw new StaleStateException(
+          `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，不在异常中。请刷新页面。`,
+        );
+      } else {
+        orderStatus = action === 'RETRY' ? 'PENDING' : 'CANCELLED';
+        assertTransition(order.status, orderStatus, OUTBOUND_TRANSITIONS, '出库单');
+        if (action === 'RETRY') {
+          await tx.outboundItem.updateMany({
+            where: { outboundOrderId: order.id },
+            data: { pickedQty: 0, packedQty: 0 },
+          });
+        }
+        await tx.outboundOrder.update({
+          where: { id: order.id },
+          data: action === 'RETRY'
+            ? {
+                status: 'PENDING',
+                packageActualWeight: null, packageLength: null, packageWidth: null,
+                packageHeight: null, packageBillingWeight: null,
+              }
+            : { status: 'CANCELLED' },
+        });
+      }
+
+      const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: order.id } });
+      if (memberships.length) {
+        await tx.waveOrder.deleteMany({ where: { outboundOrderId: order.id } });
+        await tx.wave.updateMany({
+          where: { id: { in: memberships.map((m: { waveId: string }) => m.waveId) } },
+          data: { orderCount: { decrement: 1 } },
+        });
       }
 
       const updated = await tx.outboundException.update({
@@ -810,23 +861,39 @@ export class OutboundOrdersService {
         data: { status: 'RESOLVED' },
       });
 
+      const actionLabel = action === 'RETRY' ? '重试' : '取消订单';
       await this.opLog.log(
         {
           entityType: 'OUTBOUND_EXCEPTION', entityId: exceptionId, action: 'RESOLVE',
           beforeData: { status: 'OPEN' },
-          afterData: { status: 'RESOLVED', resolution: body.resolution ?? null },
-          description: `异常 ${ex.exceptionNo}（出库单 ${ex.outboundOrder?.orderNo ?? '—'}）已关闭${body.resolution ? `：${body.resolution}` : ''}`,
+          afterData: { status: 'RESOLVED', action, resolution },
+          description: `异常 ${ex.exceptionNo}（出库单 ${order.orderNo}）已处理：${actionLabel}${resolution ? `，${resolution}` : ''}`,
+          operatorId: actor.sub,
         },
         tx,
       );
+      if (orderStatus !== order.status) {
+        await this.opLog.log(
+          {
+            entityType: 'OUTBOUND_ORDER', entityId: order.id,
+            action: action === 'RETRY' ? 'EXCEPTION_RETRY' : 'CANCEL',
+            beforeData: { status: order.status },
+            afterData: { status: orderStatus, action, resolution, exceptionNo: ex.exceptionNo },
+            description: `出库单 ${order.orderNo} 异常处理：${actionLabel}`,
+            operatorId: actor.sub,
+          },
+          tx,
+        );
+      }
 
       return {
         id: updated.id,
         exceptionNo: updated.exceptionNo,
-        orderNo: ex.outboundOrder?.orderNo ?? null,
+        orderNo: order.orderNo,
         type: updated.type,
         reason: updated.reason,
         status: updated.status,
+        orderStatus,
         createdAt: updated.createdAt,
       };
     });
