@@ -146,7 +146,7 @@ async function main() {
   );
   checks.push([
     'guard: measure a SIGNED_OUT box → state-machine error',
-    measureSignedOut !== null && measureSignedOut.includes('SIGNED_OUT'),
+    measureSignedOut !== null && measureSignedOut.includes('已签出'),
   ]);
 
   const reSignOut = await expectErr(() => svc.signOut({ boxNos: [b1.boxNo], trackingNo: 'SF-AGAIN' }));

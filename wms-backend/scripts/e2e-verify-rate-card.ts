@@ -237,11 +237,11 @@ async function main() {
   push('frozen: cannot delete an item from an ACTIVE card', has(eDelActive, '不可删除'));
 
   const eReactivate = await expectErr(() => svc.activate(good.id));
-  push('frozen: ACTIVE → ACTIVE is refused by the state machine', has(eReactivate, '不允许转为'));
+  push('frozen: ACTIVE → ACTIVE is refused by the state machine', has(eReactivate, '请刷新页面'));
 
   await svc.archive(qorCard.id);
   const eUnarchive = await expectErr(() => svc.activate(qorCard.id));
-  push('frozen: ARCHIVED is terminal', has(eUnarchive, '不允许转为'));
+  push('frozen: ARCHIVED is terminal', has(eUnarchive, '请刷新页面'));
 
   const eAssignArchived = await expectErr(() =>
     svc.assign({ customerId: cust.id, rateCardId: qorCard.id }),

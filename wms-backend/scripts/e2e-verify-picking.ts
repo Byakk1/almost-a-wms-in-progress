@@ -110,7 +110,7 @@ async function main() {
 
   // Picking before the order is in PICKING must be refused.
   const tooEarly = await expectErr(() => svc.pick(order.id, { sku: SKU, qty: 1 }));
-  push('guard: pick before start-picking rejected', tooEarly !== null && tooEarly.includes('ALLOCATED'));
+  push('guard: pick before start-picking rejected', tooEarly !== null && tooEarly.includes('已分配'));
 
   await svc.startPicking(order.id);
 

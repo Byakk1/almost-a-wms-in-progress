@@ -130,6 +130,18 @@ async function main() {
   push('fixture: synthetic SHIPPING card is ACTIVE',
     (await prisma.rateCard.findUniqueOrThrow({ where: { id: shipping.id } })).status === 'ACTIVE');
 
+  // ── §4.7 stale state → 409 STALE_STATE with a refresh instruction ──
+  const staleOrder = await mkOrder(1);
+  const staleTransition = await expectFail(() => svc.startPicking(staleOrder.id)); // PENDING → PICKING is illegal
+  push('§4.7 refused transition → 409', staleTransition?.status === 409);
+  push('§4.7 refused transition carries code STALE_STATE', staleTransition?.code === 'STALE_STATE');
+  push('§4.7 message names the status in Chinese and says to refresh',
+    !!staleTransition && staleTransition.message.includes('「待分配」') && staleTransition.message.includes('请刷新页面'));
+  const stalePick = await expectFail(() => svc.pick(staleOrder.id, { sku: SKU, qty: 1 }));
+  push('§4.7 pick on an order that is not PICKING → 409 STALE_STATE',
+    stalePick?.status === 409 && stalePick?.code === 'STALE_STATE');
+  sample.staleMessage = staleTransition?.message;
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');

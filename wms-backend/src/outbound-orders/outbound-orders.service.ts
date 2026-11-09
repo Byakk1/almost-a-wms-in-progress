@@ -1,7 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OutboundOrderStatus } from '@prisma/client';
-import { assertTransition, OUTBOUND_TRANSITIONS } from '../common/state-machine';
+import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
+import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
@@ -322,10 +323,11 @@ export class OutboundOrdersService {
       });
       if (!order) throw new NotFoundException('出库单不存在');
 
-      // Picking is only meaningful once the order is actually being picked.
+      // Picking is only meaningful once the order is actually being picked; any other
+      // status means the picker's screen is out of date.
       if (order.status !== 'PICKING') {
-        throw new BadRequestException(
-          `当前状态 [${order.status}] 不允许拣货登记，需先开始拣货`,
+        throw new StaleStateException(
+          `出库单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，无法拣货登记。请刷新页面。`,
         );
       }
 
@@ -435,9 +437,10 @@ export class OutboundOrdersService {
 
       if (!order) throw new NotFoundException('出库单不存在');
 
-      // Must be in PACKING status
       if (order.status !== 'PACKING') {
-        throw new BadRequestException(`当前状态 [${order.status}] 不允许打包操作，需先进入打包状态`);
+        throw new StaleStateException(
+          `出库单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，无法打包扫码。请刷新页面。`,
+        );
       }
 
       const item = order.items.find((i) => i.product.sku === body.sku);
