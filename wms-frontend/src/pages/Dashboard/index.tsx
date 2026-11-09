@@ -67,6 +67,7 @@ const Dashboard: React.FC = () => {
     { path: '/inbound/receiving/add', label: '收货操作台', icon: <ScanOutlined /> },
     { path: '/inbound/putaway', label: '上架管理', icon: <InboxOutlined /> },
     { path: '/outbound/picking', label: '拣货管理', icon: <RocketOutlined /> },
+    { path: '/outbound/pick-workbench', label: '拣货操作台', icon: <ScanOutlined /> },
     { path: '/outbound/packing', label: '按单打包台', icon: <ScanOutlined /> },
     { path: '/warehouse/inventory', label: '库存查询', icon: <DatabaseOutlined /> },
     { path: '/fee/calculator', label: '运费试算', icon: <CalculatorOutlined /> },

@@ -21,6 +21,7 @@ import ReceivingList from '../pages/Inbound';
 import ReceivingWorkbench from '../pages/Inbound/Receiving';
 import PickingList from '../pages/Outbound';
 import PackingWorkbench from '../pages/Outbound/Packing';
+import PickWorkbench from '../pages/Outbound/PickWorkbench';
 import PutawayWorkbench from '../pages/Inbound/Putaway';
 import InventoryQuery from '../pages/Warehouse';
 import LocationMap from '../pages/Warehouse/Location';
@@ -81,6 +82,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/inbound/claim': <ClaimManage />,
   '/outbound/picking': <PickingList />,
   '/outbound/wave': <WaveManagement />,
+  '/outbound/pick-workbench': <PickWorkbench />,
   '/outbound/packing': <PackingWorkbench />,
   '/outbound/shipment/main': <ShipmentMain />,
   '/outbound/signout': <OrderSignout />,
@@ -170,6 +172,7 @@ export const menuRoutes: RouteConfig[] = [
         routes: [
           { path: '/outbound/picking', name: '拣货管理' },
           { path: '/outbound/wave', name: '波次管理' },
+          { path: '/outbound/pick-workbench', name: '拣货操作台', hideInMenu: true },
           { path: '/outbound/packing', name: '按单打包台', hideInMenu: true },
           { path: '/outbound/shipment/main', name: '出货总单' },
           { path: '/outbound/signout', name: '订单签出' },
