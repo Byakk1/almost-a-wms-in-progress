@@ -44,6 +44,7 @@ export const routePermissions: Record<string, Role[]> = {
   '/outbound/picking': OPS_CS, // outbound-orders.controller (list)
   '/outbound/wave': OPS_CS, // waves.controller (list)
   '/outbound/packing': OPS,
+  '/outbound/pick-workbench': OPS, // picking-lists, outbound-orders/:id/pick
   '/outbound/shipment/main': OPS_CS,
   '/outbound/signout': OPS,
   '/outbound/exception': OPS_CS, // outbound-exceptions
@@ -94,6 +95,10 @@ export const actionPermissions: Record<string, Role[]> = {
   'outbound.bulkImport': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // bulk-import POST
   'outbound.sign': ADMIN, // outbound-orders/:id/sign POST
   'outbound.pack': OPS, // outbound-orders/:id/start-packing · /pack · /complete-packing POST
+  'outbound.pick': OPS, // outbound-orders/:id/start-picking · /pick · /complete-picking POST
+  'outbound.ship': OPS, // outbound-orders/:id/ship POST
+  'outbound.cancel': ADMIN, // outbound-orders/:id/cancel POST; exception resolve with action CANCEL
+  'outbound.exceptionResolve': OPS, // outbound-exceptions/:id/resolve POST
   'dictionary.write': ADMIN, // dictionary create/update/delete
   'bill.generate': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'], // bills/generate
   'location.write': ADMIN, // locations create/update/delete
@@ -105,6 +110,7 @@ export const actionPermissions: Record<string, Role[]> = {
   'transit.receive': OPS, // transit-orders/:id/receive PUT
   'transit.ship': OPS, // transit-orders/:id/ship PUT
   'inventory.adjust': OPS, // inventory/adjust
+  'receiving.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // receiving-orders POST
   'receiving.receive': OPS, // receiving-orders/:id/check|receive|complete
   'customer.write': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'],
   'customer.transaction': ['SUPER_ADMIN', 'FINANCE'], // customer-transactions POST
