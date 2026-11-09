@@ -4,6 +4,8 @@ import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { Button, Tag, Space, Alert, theme } from 'antd';
 import { ExportOutlined, WarningOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
+import { useCan } from '../../../router/permissions';
+import ResolveExceptionModal, { type ResolveTarget } from '../components/ResolveExceptionModal';
 
 // Mirrors the projection returned by OutboundOrdersService.exceptions().
 // NOTE: `type` is a free-form String column (the schema comment suggests
@@ -24,6 +26,8 @@ const OutboundException: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
   const { token } = theme.useToken();
   const [openCount, setOpenCount] = useState(0);
+  const canResolve = useCan('outbound.exceptionResolve');
+  const [resolving, setResolving] = useState<ResolveTarget | null>(null);
 
   // GET /outbound-exceptions returns the full set — no pagination, no filters.
   // So the list is fetched whole and narrowed client-side; the search bar is
@@ -104,6 +108,15 @@ const OutboundException: React.FC = () => {
       search: false,
       valueType: 'dateTime',
     },
+    {
+      title: '操作',
+      valueType: 'option',
+      width: 90,
+      render: (_, r) =>
+        r.status === 'OPEN' && canResolve
+          ? [<a key="resolve" className="console-primary-action" onClick={() => setResolving({ exceptionId: r.id, orderNo: r.orderNo })}>处理</a>]
+          : [],
+    },
   ];
 
   return (
@@ -129,7 +142,7 @@ const OutboundException: React.FC = () => {
         cardBordered
         request={fetchExceptions}
         rowKey="id"
-        scroll={{ x: 1000 }}
+        scroll={{ x: 1100 }}
         search={{ labelWidth: 'auto', collapsed: false }}
         pagination={{ pageSize: 10 }}
         dateFormatter="string"
@@ -143,6 +156,11 @@ const OutboundException: React.FC = () => {
           <Button key="export" icon={<ExportOutlined />}>导出报告</Button>,
         ]}
         rowClassName={(r) => (r.status === 'OPEN' ? 'bg-red-50' : '')}
+      />
+      <ResolveExceptionModal
+        target={resolving}
+        onClose={() => setResolving(null)}
+        onChanged={() => actionRef.current?.reload()}
       />
     </PageContainer>
   );
