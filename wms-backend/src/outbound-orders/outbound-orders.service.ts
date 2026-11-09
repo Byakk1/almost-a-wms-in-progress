@@ -163,7 +163,13 @@ export class OutboundOrdersService {
       include: {
         customer: true,
         warehouse: true,
-        items: { include: { product: true } },
+        items: {
+          include: {
+            product: true,
+            // Where to pick: each reservation's bin and batch.
+            allocations: { include: { inventory: { include: { location: true } } } },
+          },
+        },
         exceptions: true,
       },
     });
@@ -180,9 +186,15 @@ export class OutboundOrdersService {
       items: items.map((item) => ({
         sku: item.product?.sku,
         productName: item.product?.name,
+        barcode: item.product?.barcode ?? null,
         requiredQty: item.requiredQty,
         pickedQty: item.pickedQty,
         packedQty: item.packedQty,
+        allocations: item.allocations.map((a) => ({
+          locationCode: a.inventory?.location?.code ?? null,
+          batchNo: a.inventory?.batchNo ?? null,
+          qty: a.qty,
+        })),
       })),
       exceptions,
     };

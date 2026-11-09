@@ -142,6 +142,18 @@ async function main() {
     stalePick?.status === 409 && stalePick?.code === 'STALE_STATE');
   sample.staleMessage = staleTransition?.message;
 
+  // ── §4.1 detail returns pick locations and barcode ──
+  const detOrder = await mkOrder(2);
+  await svc.allocate(detOrder.id);
+  const det: any = await svc.detail(detOrder.id);
+  const detItem = det.items[0];
+  push('§4.1 detail item carries the product barcode', detItem?.barcode === BARCODE);
+  push('§4.1 detail item lists where to pick (location × qty)',
+    Array.isArray(detItem?.allocations) && detItem.allocations.length === 1
+    && detItem.allocations[0].locationCode === LOC_CODE && detItem.allocations[0].qty === 2);
+  push('§4.1 allocation shows its batch', detItem?.allocations?.[0]?.batchNo === 'PP-B1');
+  sample.detailItem = detItem;
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');
