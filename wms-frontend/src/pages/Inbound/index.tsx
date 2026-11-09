@@ -1,10 +1,12 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { Button, Dropdown, Popconfirm, message } from 'antd';
 import { PlusOutlined, ScanOutlined, MoreOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import request from '../../utils/request';
+import request, { isStaleError } from '../../utils/request';
+import Authorized from '../../components/Authorized';
+import CreateReceivingModal from './components/CreateReceivingModal';
 
 type ReceivingStatus =
   | 'PENDING'
@@ -59,6 +61,7 @@ const ACTIONS: Partial<Record<ReceivingStatus, Array<{ key: string; label: strin
 const ReceivingList: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
   const navigate = useNavigate();
+  const [createOpen, setCreateOpen] = useState(false);
 
   const fetchReceivings = async (params: any) => {
     const { current, pageSize, ...rest } = params || {};
@@ -83,8 +86,8 @@ const ReceivingList: React.FC = () => {
       await request.post(`/receiving-orders/${id}/${endpoint}`, body);
       message.success('操作成功');
       actionRef.current?.reload();
-    } catch {
-      // request.ts interceptor already surfaces the error message
+    } catch (err) {
+      if (isStaleError(err)) actionRef.current?.reload(); // the interceptor already showed the reason
     }
   };
 
@@ -205,11 +208,14 @@ const ReceivingList: React.FC = () => {
           <Button key="scan" icon={<ScanOutlined />} onClick={() => navigate('/inbound/receiving/add')} style={{ borderColor: '#D23148', color: '#D23148' }}>
             快速扫码收货
           </Button>,
-          <Button key="button" icon={<PlusOutlined />} type="primary" onClick={() => message.info('新建收货单')}>
-            新建收货单
-          </Button>,
+          <Authorized key="create" action="receiving.create">
+            <Button icon={<PlusOutlined />} type="primary" onClick={() => setCreateOpen(true)}>
+              新建收货单
+            </Button>
+          </Authorized>,
         ]}
       />
+      <CreateReceivingModal open={createOpen} onClose={() => setCreateOpen(false)} onSuccess={() => actionRef.current?.reload()} />
     </PageContainer>
   );
 };
