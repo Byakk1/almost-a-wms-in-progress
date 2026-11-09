@@ -25,6 +25,15 @@ export class OutboundOrdersController {
     return ok(result.data, result.pagination);
   }
 
+  // ─── Carriers (承运商列表 — names only) ─────────────────────────────
+  // Declared before outbound-orders/:id so "carriers" is not captured as an id.
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('outbound-orders/carriers')
+  async carriers() {
+    return ok(await this.svc.listCarriers());
+  }
+
   // ─── Detail ─────────────────────────────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')

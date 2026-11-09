@@ -708,6 +708,23 @@ export class OutboundOrdersService {
 
   // ─── Queries ────────────────────────────────────────────────────────
 
+  /**
+   * Carrier names an operator may choose at ship time: the carriers of ACTIVE
+   * SHIPPING rate cards. Names only — prices, zones and customer assignments are
+   * finance data and never leave this method. Billing matches OutboundOrder.carrier
+   * to a card by exact name, so offering only these names keeps shipped orders
+   * priceable. `db` lets ship() run the same lookup inside its transaction.
+   */
+  async listCarriers(db: any = this.prisma): Promise<string[]> {
+    const rows: Array<{ carrier: string | null }> = await db.rateCard.findMany({
+      where: { type: 'SHIPPING', status: 'ACTIVE', carrier: { not: null } },
+      select: { carrier: true },
+      distinct: ['carrier'],
+      orderBy: { carrier: 'asc' },
+    });
+    return rows.map((r) => r.carrier).filter((c): c is string => !!c);
+  }
+
   async pickingLists() {
     const orders = await this.prisma.outboundOrder.findMany({
       where: { status: { in: ['ALLOCATED', 'WAVE_ASSIGNED', 'PICKING'] } },

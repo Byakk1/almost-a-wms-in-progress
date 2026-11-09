@@ -186,6 +186,15 @@ async function main() {
   });
   push('§4.2 audit row records the weight', !!packLog && (packLog.afterData ?? '').includes('1.234'));
 
+  // ── §4.4 carrier list: names of ACTIVE SHIPPING cards only ──
+  const carriers = await svc.listCarriers();
+  push('§4.4 list is plain strings (no ids, prices or zones)',
+    Array.isArray(carriers) && carriers.every((c) => typeof c === 'string'));
+  push('§4.4 ACTIVE shipping carrier offered', carriers.includes(CARRIER));
+  push('§4.4 DRAFT shipping carrier not offered', !carriers.includes(DRAFT_CARRIER));
+  push('§4.4 no duplicates', new Set(carriers).size === carriers.length);
+  sample.carrierCount = carriers.length; // count only — real carrier names stay out of the log
+
   // ══ Tasks 2–7 append their check blocks directly above this line ══
 
   console.log('=== sample ===');
