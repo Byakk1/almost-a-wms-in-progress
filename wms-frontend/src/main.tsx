@@ -1,9 +1,24 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { ConfigProvider } from 'antd';
+import { ConfigProvider, unstableSetRender } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import App from './App.tsx';
 import './index.css';
+
+// antd 5's static APIs (message.*, Modal.confirm, notification.*) mount their own
+// React tree through the legacy ReactDOM.render, which React 19 removed — without
+// this they render nothing at all (every toast in the app was silent). Same code
+// as @ant-design/v5-patch-for-react-19.
+type ContainerWithRoot = (Element | DocumentFragment) & { _reactRoot?: ReactDOM.Root };
+unstableSetRender((node, container: ContainerWithRoot) => {
+  container._reactRoot ||= ReactDOM.createRoot(container);
+  const root = container._reactRoot;
+  root.render(node);
+  return async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    root.unmount();
+  };
+});
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
