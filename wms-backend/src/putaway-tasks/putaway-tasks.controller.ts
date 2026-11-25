@@ -1,7 +1,9 @@
-import { Body, Controller, Get, Param, Put, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { PutawayTasksService } from './putaway-tasks.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import { PutawayDto } from './dto/putaway.dto';
+import type { Actor } from '../users/users.service';
 
 @Controller('putaway-tasks')
 export class PutawayTasksController {
@@ -22,12 +24,9 @@ export class PutawayTasksController {
   @Put(':id/putaway')
   async putaway(
     @Param('id') id: string,
-    @Body()
-    body: {
-      locationId: string;
-      qty: number;
-    },
+    @Body() body: PutawayDto,
+    @Req() req: { user: Actor },
   ) {
-    return ok(await this.putawayTasksService.putaway(id, body));
+    return ok(await this.putawayTasksService.putaway(id, body, req.user));
   }
 }

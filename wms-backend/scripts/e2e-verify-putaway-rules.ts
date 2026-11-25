@@ -3,6 +3,8 @@ import 'dotenv/config';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { PutawayRulesService } from '../src/putaway-rules/putaway-rules.service';
 import { PutawayTasksService } from '../src/putaway-tasks/putaway-tasks.service';
+import { InventoryTransactionService } from '../src/common/inventory-transaction.service';
+import { OperationLogService } from '../src/common/operation-log.service';
 
 // E2E verification of the Putaway Strategy Engine (PutawayRule).
 // Seeds an ISOLATED, idempotent fixture (own warehouse WH-PUTRULE-E2E), then drives the
@@ -92,7 +94,9 @@ async function main() {
 
   // Drive the real service exactly as the controller does.
   const putawayRules = new PutawayRulesService(prisma);
-  const putawayTasks = new PutawayTasksService(prisma, putawayRules);
+  const putawayTasks = new PutawayTasksService(
+    prisma, putawayRules, new InventoryTransactionService(prisma), new OperationLogService(prisma),
+  );
   const res = await putawayTasks.list({ status: 'PENDING', pageSize: 100 });
   const rows = res.data.filter((r: any) => taskNos.includes(r.taskNo));
   const byTask: Record<string, any> = {};
