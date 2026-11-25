@@ -50,7 +50,7 @@ const ReceivingWorkbench: React.FC = () => {
   const [scanValue, setScanValue] = useState('');
   const [lastStatus, setLastStatus] = useState<'idle' | 'ok' | 'error' | 'warn'>('idle');
   const [lastMsg, setLastMsg] = useState('');
-  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [completing, setCompleting] = useState(false);
 
   // The list endpoint filters by a single status, so the scannable queue is the
@@ -90,6 +90,13 @@ const ReceivingWorkbench: React.FC = () => {
     else setOrder(null);
   }, [orderId, loadOrder]);
 
+  // The scan box is disabled until a receipt is loaded, and focus() on a disabled
+  // input does nothing — so the cursor is placed once the box is actually usable.
+  const loadedId = order?.id;
+  useEffect(() => {
+    if (loadedId) scanRef.current?.focus();
+  }, [loadedId]);
+
   const handleScan = async (val: string) => {
     const v = val.trim();
     if (!v) return;
@@ -113,7 +120,17 @@ const ReceivingWorkbench: React.FC = () => {
       return;
     }
 
-    setBusy(true);
+    // The box stays enabled while a request runs (a scanner gun needs the cursor
+    // back after every scan), so a scan that arrives too early is refused out loud
+    // rather than dropped or sent twice.
+    if (busyRef.current) {
+      setLastStatus('error');
+      setLastMsg(`❌ 上一次扫描还在处理，请重新扫描：${v}`);
+      setScanValue('');
+      return;
+    }
+    busyRef.current = true;
+    setScanValue('');
     try {
       await request.post(`/receiving-orders/${order.id}/receive`, { sku: hit.product.sku, qty: 1 });
       setLastStatus('ok');
@@ -124,8 +141,7 @@ const ReceivingWorkbench: React.FC = () => {
       setLastStatus('warn');
       setLastMsg(`⚠️ ${hit.product.sku} 收货未成功，请查看提示`);
     } finally {
-      setBusy(false);
-      setScanValue('');
+      busyRef.current = false;
       scanRef.current?.focus();
     }
   };
@@ -223,7 +239,7 @@ const ReceivingWorkbench: React.FC = () => {
               onPressEnter={() => handleScan(scanValue)}
               placeholder="扫描条码 / SKU 后按 Enter"
               prefix={<ScanOutlined className="text-gray-400" />}
-              disabled={!order || busy || !canReceive}
+              disabled={!order || !canReceive}
               allowClear
               style={{ fontSize: 16 }}
             />

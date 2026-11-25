@@ -93,6 +93,7 @@ export const routePermissions: Record<string, Role[]> = {
 export const actionPermissions: Record<string, Role[]> = {
   'outbound.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // outbound-orders POST
   'outbound.bulkImport': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // bulk-import POST
+  'outbound.allocate': OPS, // outbound-orders/:id/allocate POST
   'outbound.sign': ADMIN, // outbound-orders/:id/sign POST
   'outbound.pack': OPS, // outbound-orders/:id/start-packing · /pack · /complete-packing POST
   'outbound.pick': OPS, // outbound-orders/:id/start-picking · /pick · /complete-picking POST
@@ -111,7 +112,8 @@ export const actionPermissions: Record<string, Role[]> = {
   'transit.ship': OPS, // transit-orders/:id/ship PUT
   'inventory.adjust': OPS, // inventory/adjust
   'receiving.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // receiving-orders POST
-  'receiving.receive': OPS, // receiving-orders/:id/check|receive|complete
+  'receiving.receive': OPS, // receiving-orders/:id/arrive|check|receive|complete
+  'receiving.closeException': ADMIN, // receiving-orders/:id/close-exception
   'customer.write': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'],
   'customer.transaction': ['SUPER_ADMIN', 'FINANCE'], // customer-transactions POST
   // rate-cards create / activate / archive / assign — deliberately tighter than

@@ -6,6 +6,8 @@ import { PlusOutlined, ScanOutlined, MoreOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request, { isStaleError } from '../../utils/request';
 import Authorized from '../../components/Authorized';
+import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
+import { canDoAction, useRole } from '../../router/permissions';
 import CreateReceivingModal from './components/CreateReceivingModal';
 
 type ReceivingStatus =
@@ -31,30 +33,44 @@ interface ReceivingItem {
   createdAt: string;
 }
 
+interface RowAction {
+  key: string;
+  label: string;
+  endpoint: string;
+  perm?: string; // actionPermissions key; omitted = shown to everyone who sees the row
+  danger?: boolean;
+}
+
+// Warehouse steps are OPERATOR work; the server refuses them from CUSTOMER_SERVICE,
+// who can see this list and report an exception but not move the goods.
+const RECEIVE = 'receiving.receive';
+// Asks for a reason in a dialog instead of a Popconfirm.
+const EXCEPTION: RowAction = { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true };
+
 // Mirrors backend RECEIVING_TRANSITIONS — the subset of actions invokable from the list page.
 // Putaway transitions are owned by the putaway page and intentionally excluded here.
-const ACTIONS: Partial<Record<ReceivingStatus, Array<{ key: string; label: string; endpoint: string; danger?: boolean }>>> = {
+const ACTIONS: Partial<Record<ReceivingStatus, RowAction[]>> = {
   PENDING: [
-    { key: 'arrive', label: '到货', endpoint: 'arrive' },
-    { key: 'check', label: '直接验货', endpoint: 'check' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
+    { key: 'arrive', label: '到货', endpoint: 'arrive', perm: RECEIVE },
+    { key: 'check', label: '直接验货', endpoint: 'check', perm: RECEIVE },
+    EXCEPTION,
   ],
   ARRIVED: [
-    { key: 'check', label: '开始验货', endpoint: 'check' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
+    { key: 'check', label: '开始验货', endpoint: 'check', perm: RECEIVE },
+    EXCEPTION,
   ],
   CHECKING: [
     // Scanning (POST /receive with {sku,qty}) belongs to the scan page at /inbound/receiving/add.
     // From the list we only expose the exception escape.
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
+    EXCEPTION,
   ],
   RECEIVING: [
-    { key: 'complete', label: '完成入库', endpoint: 'complete' },
-    { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true },
+    { key: 'complete', label: '完成入库', endpoint: 'complete', perm: RECEIVE },
+    EXCEPTION,
   ],
   EXCEPTION: [
-    { key: 'check', label: '重新验货', endpoint: 'check' },
-    { key: 'close-exception', label: '关闭异常', endpoint: 'close-exception' },
+    { key: 'check', label: '重新验货', endpoint: 'check', perm: RECEIVE },
+    { key: 'close-exception', label: '关闭异常', endpoint: 'close-exception', perm: 'receiving.closeException' },
   ],
 };
 
@@ -62,6 +78,8 @@ const ReceivingList: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
   const navigate = useNavigate();
   const [createOpen, setCreateOpen] = useState(false);
+  const [exceptionFor, setExceptionFor] = useState<ReceivingItem | null>(null);
+  const role = useRole();
 
   const fetchReceivings = async (params: any) => {
     const { current, pageSize, ...rest } = params || {};
@@ -76,18 +94,26 @@ const ReceivingList: React.FC = () => {
   };
 
   const runAction = async (id: string, endpoint: string) => {
-    let body: Record<string, unknown> | undefined;
-    if (endpoint === 'exception') {
-      const reason = window.prompt('请输入异常原因');
-      if (!reason) return;
-      body = { reason };
-    }
     try {
-      await request.post(`/receiving-orders/${id}/${endpoint}`, body);
+      await request.post(`/receiving-orders/${id}/${endpoint}`);
       message.success('操作成功');
       actionRef.current?.reload();
     } catch (err) {
       if (isStaleError(err)) actionRef.current?.reload(); // the interceptor already showed the reason
+    }
+  };
+
+  const submitException = async ({ text }: ReasonValues) => {
+    if (!exceptionFor) return true;
+    try {
+      await request.post(`/receiving-orders/${exceptionFor.id}/exception`, { reason: text });
+      message.success(`${exceptionFor.receivingNo} 已标记异常`);
+      actionRef.current?.reload();
+      return true;
+    } catch (err) {
+      if (!isStaleError(err)) return false; // keep what was typed; the interceptor showed why
+      actionRef.current?.reload();
+      return true;
     }
   };
 
@@ -149,8 +175,12 @@ const ReceivingList: React.FC = () => {
       valueType: 'option',
       width: 220,
       render: (_, row) => {
-        const actions = ACTIONS[row.status] ?? [];
-        const nodes = actions.map((a) => (
+        const actions = (ACTIONS[row.status] ?? []).filter((a) => !a.perm || canDoAction(a.perm, role));
+        const nodes = actions.map((a) => a === EXCEPTION ? (
+          <a key={a.key} className="text-red-500 hover:text-red-400 font-medium" onClick={() => setExceptionFor(row)}>
+            {a.label}
+          </a>
+        ) : (
           <Popconfirm
             key={a.key}
             title={`确认执行「${a.label}」？`}
@@ -205,9 +235,11 @@ const ReceivingList: React.FC = () => {
         dateFormatter="string"
         headerTitle="收货单列表"
         toolBarRender={() => [
-          <Button key="scan" icon={<ScanOutlined />} onClick={() => navigate('/inbound/receiving/add')} style={{ borderColor: '#D23148', color: '#D23148' }}>
-            快速扫码收货
-          </Button>,
+          <Authorized key="scan" action="receiving.receive">
+            <Button icon={<ScanOutlined />} onClick={() => navigate('/inbound/receiving/add')} style={{ borderColor: '#D23148', color: '#D23148' }}>
+              快速扫码收货
+            </Button>
+          </Authorized>,
           <Authorized key="create" action="receiving.create">
             <Button icon={<PlusOutlined />} type="primary" onClick={() => setCreateOpen(true)}>
               新建收货单
@@ -216,6 +248,14 @@ const ReceivingList: React.FC = () => {
         ]}
       />
       <CreateReceivingModal open={createOpen} onClose={() => setCreateOpen(false)} onSuccess={() => actionRef.current?.reload()} />
+      <ReasonModal
+        open={!!exceptionFor}
+        title={exceptionFor ? `标记异常 ${exceptionFor.receivingNo}` : '标记异常'}
+        label="异常原因"
+        required
+        onSubmit={submitException}
+        onClose={() => setExceptionFor(null)}
+      />
     </PageContainer>
   );
 };

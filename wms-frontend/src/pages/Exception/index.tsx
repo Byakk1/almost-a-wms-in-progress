@@ -3,6 +3,7 @@ import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import { Popconfirm, message, Drawer, Descriptions, Tag } from 'antd';
 import request from '../../utils/request';
+import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
 
 type ExceptionStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED' | 'CANCELLED';
 
@@ -60,6 +61,7 @@ const SEVERITY_COLOR: Record<string, string> = {
 const ExceptionCenter: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
   const [detail, setDetail] = useState<ExceptionCase | null>(null);
+  const [resolving, setResolving] = useState<ExceptionCase | null>(null);
 
   const fetchList = async (params: any) => {
     const { current, pageSize, ...rest } = params || {};
@@ -73,21 +75,20 @@ const ExceptionCenter: React.FC = () => {
     };
   };
 
-  const runAction = async (row: ExceptionCase, key: string, needsResolution?: boolean) => {
-    let body: Record<string, unknown> | undefined;
-    if (needsResolution) {
-      const resolution = window.prompt('请输入解决方案 / 处理结果');
-      if (!resolution) return;
-      body = { resolution };
-    }
+  const runAction = async (row: ExceptionCase, key: string, body?: Record<string, unknown>) => {
     try {
       await request.post(`/exceptions/${row.id}/${key}`, body);
       message.success('操作成功');
       actionRef.current?.reload();
+      return true;
     } catch {
       // request.ts interceptor already surfaces the error message
+      return false;
     }
   };
+
+  const submitResolution = async ({ text }: ReasonValues) =>
+    resolving ? runAction(resolving, 'resolve', { resolution: text }) : true;
 
   const columns: ProColumns<ExceptionCase>[] = [
     { title: '工单号', dataIndex: 'caseNo', copyable: true, width: 160, search: false },
@@ -130,11 +131,15 @@ const ExceptionCenter: React.FC = () => {
       width: 200,
       render: (_, row) => {
         const acts = ACTIONS[row.status] ?? [];
-        const nodes = acts.map((a) => (
+        const nodes = acts.map((a) => a.needsResolution ? (
+          <a key={a.key} className="text-primary hover:text-primary-light font-medium" onClick={() => setResolving(row)}>
+            {a.label}
+          </a>
+        ) : (
           <Popconfirm
             key={a.key}
             title={`确认执行「${a.label}」？`}
-            onConfirm={() => runAction(row, a.key, a.needsResolution)}
+            onConfirm={() => runAction(row, a.key)}
             okText="确认"
             cancelText="取消"
           >
@@ -171,6 +176,14 @@ const ExceptionCenter: React.FC = () => {
         pagination={{ pageSize: 10, showSizeChanger: true }}
         dateFormatter="string"
         headerTitle="异常工单列表"
+      />
+      <ReasonModal
+        open={!!resolving}
+        title={resolving ? `解决异常工单 ${resolving.caseNo}` : '解决异常工单'}
+        label="解决方案 / 处理结果"
+        required
+        onSubmit={submitResolution}
+        onClose={() => setResolving(null)}
       />
       <Drawer width={540} open={!!detail} onClose={() => setDetail(null)} title={detail?.caseNo}>
         {detail && (

@@ -20,6 +20,7 @@ const check = (name, ok) => { checks.push([name, !!ok]); console.log(`  · ${nam
 const pageErrors = [];
 const consoleErrors = [];
 const blockedWrites = [];
+const nativeDialogs = [];
 const ownOrders = new Set();
 
 const fixtures = (command) => {
@@ -63,7 +64,9 @@ async function openAs(browser, session) {
   await page.setViewport({ width: 1440, height: 900 });
   page.on('pageerror', (e) => pageErrors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
-  page.on('dialog', (d) => d.accept('破损')); // 标记异常 still uses window.prompt
+  // Nothing on the pilot path may fall back to a browser prompt; any that appears
+  // is answered so the run goes on, and counted against the run at the end.
+  page.on('dialog', (d) => { nativeDialogs.push(d.message()); return d.accept('破损'); });
   await page.setRequestInterception(true);
   page.on('request', (req) => {
     const hit = req.url().match(/\/api\/v1\/outbound-orders\/([^/?]+)\/[a-z-]+/);
@@ -135,6 +138,19 @@ async function selectOption(page, inputSelector, text) {
   await option.evaluate((el) => el.click());
 }
 
+/** Text of the visible toolbar and header buttons. */
+const pageButtons = (page) => page.evaluate(() => [...document.querySelectorAll('.ant-pro-page-container button')]
+  .filter((b) => !!(b.offsetWidth || b.offsetHeight)).map((b) => b.innerText.replace(/\s/g, '')));
+
+/** Fill the 标记异常 / 解决 dialog (components/ReasonModal) and confirm it. */
+async function fillReason(page, { type, text }) {
+  await page.waitForSelector('#reason-form_text');
+  if (type) await selectOption(page, '#reason-form_type', type);
+  if (text) await page.type('#reason-form_text', text);
+  await page.screenshot({ path: path.join(shots, `pilot-reason-dialog-${type ? 'outbound' : 'inbound'}.png`) });
+  await modalOk(page);
+}
+
 const modalOk = async (page) => {
   const ok = await page.waitForSelector('.ant-modal-footer .ant-btn-primary:not([disabled])');
   await ok.evaluate((el) => el.click());
@@ -187,6 +203,12 @@ async function run(browser, fx) {
   }, 'receiving order');
   check('1 CS created an inbound order in the UI (PENDING, 5 expected)',
     receipt.status === 'PENDING' && receipt.expectedQuantity === 5);
+  // The warehouse steps on a receipt belong to OPERATOR; the server refuses them from CS.
+  await poll(async () => (await rowActions(csPage, receipt.receivingNo)).length > 0, 'receipt row');
+  const csReceiptActions = await rowActions(csPage, receipt.receivingNo);
+  check('1 CS is offered 标记异常 on a receipt but not 到货 / 直接验货',
+    csReceiptActions.includes('标记异常') && !csReceiptActions.includes('到货') && !csReceiptActions.includes('直接验货'));
+  check('1 CS is not offered 快速扫码收货', !(await pageButtons(csPage)).includes('快速扫码收货'));
 
   await goto(csPage, '/outbound/picking');
   await clickLabel(csPage, '新建出库单');
@@ -203,6 +225,10 @@ async function run(browser, fx) {
   const orderNo = created.orderNo;
   check('1 CS created an outbound order with no weight or tracking',
     created.status === 'PENDING' && created.packageActualWeight === null && created.trackingNo === null);
+  await poll(async () => (await rowActions(csPage, orderNo)).length > 0, 'order row');
+  const csOrderActions = await rowActions(csPage, orderNo);
+  check('1 CS is offered 标记异常 on an order but not 分配库存',
+    csOrderActions.includes('标记异常') && !csOrderActions.includes('分配库存'));
 
   // ── 2. OPERATOR: receive → putaway → allocate → pick → pack → ship ──
   const opPage = await openAs(browser, operator);
@@ -215,14 +241,25 @@ async function run(browser, fx) {
 
   await goto(opPage, '/inbound/receiving/add');
   await selectOption(opPage, PAGE_SELECT, receipt.receivingNo);
+  // A scanner gun types into whatever holds focus; it cannot click. So the cursor
+  // must be in the scan box once a receipt is chosen, and back there after every scan.
   const receiveInput = 'input[placeholder^="扫描条码"]';
+  const cursorInScanBox = () => opPage.waitForFunction(
+    () => (document.activeElement?.getAttribute('placeholder') ?? '').startsWith('扫描条码') && !document.activeElement.disabled,
+    { timeout: 5000, polling: 100 },
+  ).then(() => true, () => false);
+  let clicksNeeded = 0;
   for (let n = 1; n <= 5; n++) {
-    await opPage.waitForSelector(`${receiveInput}:not([disabled])`);
-    await opPage.click(receiveInput);
+    if (!(await cursorInScanBox())) {
+      clicksNeeded++;
+      await opPage.waitForSelector(`${receiveInput}:not([disabled])`);
+      await opPage.click(receiveInput);
+    }
     await opPage.keyboard.type(fx.barcode);
     await opPage.keyboard.press('Enter');
     await poll(async () => (await operator.api('GET', `/receiving-orders/${receipt.id}`)).data.items[0].receivedQty === n, `received ${n}`);
   }
+  check('2 five receiving scans without touching the mouse', clicksNeeded === 0);
   await clickLabel(opPage, '完成收货');
   await poll(async () => ['COMPLETED', 'PUTAWAY_PENDING'].includes((await operator.api('GET', `/receiving-orders/${receipt.id}`)).data.status), 'receipt complete');
   check('2 operator received 5 units by barcode and completed the receipt', true);
@@ -315,8 +352,12 @@ async function run(browser, fx) {
 
   const retry = await mkOrder();
   await goto(opPage, '/outbound/picking');
-  await confirmRow(opPage, retry.orderNo, '标记异常');
-  await waitOrder(retry.id, 'EXCEPTION');
+  await clickRow(opPage, retry.orderNo, '标记异常');
+  await fillReason(opPage, { type: '破损', text: '外箱压损' });
+  const parked = await waitOrder(retry.id, 'EXCEPTION');
+  const parkedEx = parked.exceptions.find((e) => e.status === 'OPEN');
+  check('5 标记异常 dialog recorded the chosen type and the typed reason',
+    parkedEx?.type === '破损' && parkedEx?.reason === '外箱压损');
   await goto(opPage, '/outbound/exception');
   await clickRow(opPage, retry.orderNo, '处理');
   await opPage.waitForSelector('.ant-modal-content .ant-radio-group');
@@ -357,6 +398,42 @@ async function run(browser, fx) {
   await opPage.waitForFunction(() => document.body.innerText.includes('请刷新页面'), { timeout: 10000, polling: 100 });
   await poll(async () => !(await rowActions(opPage, stale.orderNo)).includes('分配库存'), 'stale row to reload');
   check('§4.7 a stale screen shows the refresh message and reloads itself', true);
+
+  // ── 6. Inbound exception: CS reports, OPERATOR cannot close, ADMIN closes ──
+  const damaged = (await cs.api('POST', '/receiving-orders', {
+    customerId: fx.customerId, warehouseId: fx.warehouseId, expectedQuantity: 1,
+    items: [{ productId, expectedQty: 1 }],
+  })).data;
+  const receiptOf = async (id) => (await operator.api('GET', `/receiving-orders/${id}`)).data;
+  await goto(csPage, '/inbound/receiving');
+  await clickRow(csPage, damaged.receivingNo, '标记异常');
+  await fillReason(csPage, { text: '到货外箱破损' });
+  await poll(async () => (await receiptOf(damaged.id)).status === 'EXCEPTION', 'receipt EXCEPTION');
+  check('6 CS reported a receipt exception through the dialog, reason recorded',
+    (await receiptOf(damaged.id)).remark === '到货外箱破损');
+  await goto(opPage, '/inbound/receiving');
+  await poll(async () => (await rowActions(opPage, damaged.receivingNo)).includes('重新验货'), 'exception receipt row');
+  check('6 OPERATOR is offered 重新验货 but not 关闭异常',
+    !(await rowActions(opPage, damaged.receivingNo)).includes('关闭异常'));
+  await goto(adminPage, '/inbound/receiving');
+  await confirmRow(adminPage, damaged.receivingNo, '关闭异常');
+  await poll(async () => (await receiptOf(damaged.id)).status === 'EXCEPTION_CLOSED', 'receipt EXCEPTION_CLOSED');
+  check('6 WAREHOUSE_ADMIN closed the receipt exception', true);
+
+  // ── 7. Exception centre: the resolution is typed into a dialog ──────
+  const opened = (await operator.api('POST', '/exceptions', {
+    entityType: 'OUTBOUND_ORDER', entityId: created.id, entityNo: orderNo,
+    type: 'OTHER', title: 'Pilot flow case', customerId: fx.customerId,
+  })).data;
+  await goto(opPage, '/exception/center');
+  await clickRow(opPage, opened.caseNo, '解决');
+  await fillReason(opPage, { text: '已补发' });
+  const closed = await poll(async () => {
+    const c = (await operator.api('GET', `/exceptions/${opened.id}`)).data;
+    return c.status === 'RESOLVED' ? c : null;
+  }, 'case RESOLVED');
+  check('7 a case was resolved through the dialog, by the logged-in operator',
+    closed.resolution === '已补发' && closed.resolvedBy === fx.users.operator.email);
 }
 
 (async () => {
@@ -383,8 +460,16 @@ async function run(browser, fx) {
   const changed = Object.keys({ ...before, ...after }).filter((t) => before[t] !== after[t]);
   check(`DB back at baseline in all ${Object.keys(before).length} tables${changed.length ? `, differs: ${changed.join(', ')}` : ''}`, changed.length === 0);
   check('zero pageerrors', pageErrors.length === 0);
+  check(`no browser prompt was shown${nativeDialogs.length ? ` (${nativeDialogs.length}: ${nativeDialogs[0]})` : ''}`, nativeDialogs.length === 0);
   if (pageErrors.length) console.log(pageErrors);
   console.log(`  (console errors: ${consoleErrors.length}; writes to other orders blocked: ${blockedWrites.length})`);
+  // Counted, not failed: listed so that a new kind of error is noticed.
+  const kinds = new Map();
+  for (const text of consoleErrors) {
+    const key = text.replace(/\s+/g, ' ').slice(0, 160);
+    kinds.set(key, (kinds.get(key) ?? 0) + 1);
+  }
+  for (const [text, n] of kinds) console.log(`    ${n} × ${text}`);
 
   const ok = !failure && checks.every(([, pass]) => pass);
   console.log(`\n${ok ? 'ALL CHECKS PASSED' : 'SOME CHECKS FAILED'} (${checks.length} checks)`);

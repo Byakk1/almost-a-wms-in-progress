@@ -11,6 +11,7 @@ import ShipModal, { type ShipTarget } from './components/ShipModal';
 import ResolveExceptionModal, { type ResolveTarget } from './components/ResolveExceptionModal';
 import { UI_STALE_NOTE, type OrderDetail } from './components/types';
 import Authorized from '../../components/Authorized';
+import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
 
 type OutboundStatus =
   | 'PENDING'
@@ -43,18 +44,23 @@ interface RowAction {
   key: string;
   label: string;
   endpoint?: string; // POSTed first; for modal actions, the transition that opens the work
-  modal?: 'pick' | 'pack' | 'ship' | 'resolve';
+  modal?: 'pick' | 'pack' | 'ship' | 'resolve' | 'exception';
   perm?: string; // actionPermissions key; omitted = shown to everyone who sees the row
   danger?: boolean;
 }
 
 const CANCEL: RowAction = { key: 'cancel', label: '取消', endpoint: 'cancel', perm: 'outbound.cancel', danger: true };
-const EXCEPTION: RowAction = { key: 'exception', label: '标记异常', endpoint: 'exception', danger: true };
+// Open to everyone who sees the list (the endpoint admits CUSTOMER_SERVICE too).
+const EXCEPTION: RowAction = { key: 'exception', label: '标记异常', modal: 'exception', danger: true };
+
+// OutboundException.type is free text and is shown as stored, so these are the
+// words staff already use rather than codes.
+const EXCEPTION_TYPES = ['缺货', '破损', '地址错误', '其他'];
 
 // Mirrors backend OUTBOUND_TRANSITIONS — list-page actions only. Scanning, weighing,
 // shipping and exception handling open a modal in place, so the list keeps its filters.
 const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
-  PENDING: [{ key: 'allocate', label: '分配库存', endpoint: 'allocate' }, CANCEL, EXCEPTION],
+  PENDING: [{ key: 'allocate', label: '分配库存', endpoint: 'allocate', perm: 'outbound.allocate' }, CANCEL, EXCEPTION],
   ALLOCATED: [{ key: 'start-picking', label: '开始拣货', endpoint: 'start-picking', modal: 'pick', perm: 'outbound.pick' }, CANCEL, EXCEPTION],
   WAVE_ASSIGNED: [{ key: 'start-picking', label: '开始拣货', endpoint: 'start-picking', modal: 'pick', perm: 'outbound.pick' }, CANCEL, EXCEPTION],
   PICKING: [{ key: 'pick', label: '拣货', modal: 'pick', perm: 'outbound.pick' }, EXCEPTION],
@@ -368,6 +374,7 @@ const OutboundList: React.FC = () => {
   const [packFor, setPackFor] = useState<string | null>(null);
   const [shipFor, setShipFor] = useState<ShipTarget | null>(null);
   const [resolving, setResolving] = useState<ResolveTarget | null>(null);
+  const [exceptionFor, setExceptionFor] = useState<OutboundOrderRow | null>(null);
   const reload = () => actionRef.current?.reload();
   const closePanels = () => { setPickFor(null); setPackFor(null); reload(); };
   const onPanelStale = () => { message.info(UI_STALE_NOTE); closePanels(); };
@@ -400,20 +407,26 @@ const OutboundList: React.FC = () => {
   };
 
   const runAction = async (id: string, endpoint: string) => {
-    let body: Record<string, unknown> | undefined;
-    if (endpoint === 'exception') {
-      // Backend requires {type, reason?}. Sprint 6 exception center page will replace with proper Modal.
-      const type = window.prompt('请输入异常类型 (如：缺货/破损/地址错误)');
-      if (!type) return;
-      const reason = window.prompt('请输入异常说明 (可留空)') || undefined;
-      body = { type, reason };
-    }
     try {
-      await request.post(`/outbound-orders/${id}/${endpoint}`, body);
+      await request.post(`/outbound-orders/${id}/${endpoint}`);
       message.success('操作成功');
       reload();
     } catch (err) {
       if (isStaleError(err)) reload(); // the interceptor already showed the reason
+    }
+  };
+
+  const submitException = async ({ type, text }: ReasonValues) => {
+    if (!exceptionFor) return true;
+    try {
+      await request.post(`/outbound-orders/${exceptionFor.id}/exception`, { type, reason: text });
+      message.success(`${exceptionFor.orderNo} 已标记异常`);
+      reload();
+      return true;
+    } catch (err) {
+      if (!isStaleError(err)) return false; // keep what was typed; the interceptor showed why
+      reload();
+      return true;
     }
   };
 
@@ -424,6 +437,7 @@ const OutboundList: React.FC = () => {
       if (action.modal === 'pick') setPickFor(row.id);
       if (action.modal === 'pack') setPackFor(row.id);
       if (action.modal === 'ship') setShipFor(row);
+      if (action.modal === 'exception') setExceptionFor(row);
       if (action.modal === 'resolve') {
         // The list has no exception ids; the detail lists this order's exceptions.
         const res: any = await request.get(`/outbound-orders/${row.id}`);
@@ -521,7 +535,7 @@ const OutboundList: React.FC = () => {
         const actions = (ACTIONS[row.status] ?? []).filter((a) => !a.perm || canDoAction(a.perm, role));
         const nodes = actions.map((a) =>
           a.modal ? (
-            <a key={a.key} className="console-primary-action" onClick={() => openWork(row, a)}>{a.label}</a>
+            <a key={a.key} className={a.danger ? 'console-danger-action' : 'console-primary-action'} onClick={() => openWork(row, a)}>{a.label}</a>
           ) : (
             <Popconfirm
               key={a.key}
@@ -686,6 +700,15 @@ const OutboundList: React.FC = () => {
       </Modal>
       <ShipModal order={shipFor} onClose={() => setShipFor(null)} onChanged={reload} />
       <ResolveExceptionModal target={resolving} onClose={() => setResolving(null)} onChanged={reload} />
+      <ReasonModal
+        open={!!exceptionFor}
+        title={exceptionFor ? `标记异常 ${exceptionFor.orderNo}` : '标记异常'}
+        types={EXCEPTION_TYPES}
+        typeLabel="异常类型"
+        label="异常说明（选填）"
+        onSubmit={submitException}
+        onClose={() => setExceptionFor(null)}
+      />
     </PageContainer>
   );
 };

@@ -100,7 +100,8 @@ async function cleanup(prisma: PrismaService) {
     await tx.warehouse.deleteMany({ where: { id: { in: whIds }, code: WH_CODE } });
     // 6. Audit and users
     await tx.operationLog.deleteMany({ where: { OR: [{ entityId: { in: auditedIds } }, { operatorId: { in: userIds } }] } });
-    await tx.exceptionCase.deleteMany({ where: { createdBy: { in: userIds } } });
+    // createdBy holds the reporter's e-mail (set from the login, never from the request).
+    await tx.exceptionCase.deleteMany({ where: { createdBy: { endsWith: EMAIL_SUFFIX } } });
     await tx.user.deleteMany({ where: { id: { in: userIds }, email: { endsWith: EMAIL_SUFFIX } } });
   }, { timeout: 60000 });
 
