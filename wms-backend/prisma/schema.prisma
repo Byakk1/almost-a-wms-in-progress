@@ -450,6 +450,10 @@ model CustomerBill {
   updatedAt  DateTime  @updatedAt
 
   items BillItem[]
+
+  // One bill per customer-month. generate() checks first, but two concurrent
+  // calls both pass that check; only the database can refuse the second.
+  @@unique([customerId, period])
 }
 
 model BillItem {

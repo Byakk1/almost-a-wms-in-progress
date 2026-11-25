@@ -95,6 +95,8 @@ export class CustomersService {
     return this.toApiRow(row);
   }
 
+  // `balance` is deliberately not editable here: it changes only through
+  // createTransaction() and billing, which write the matching ledger row.
   async update(
     id: string,
     body: Partial<{
@@ -103,7 +105,6 @@ export class CustomersService {
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
       creditLimit: number;
-      balance: number;
     }>,
   ) {
     const exists = await this.prisma.customer.findUnique({ where: { id } });
@@ -118,7 +119,6 @@ export class CustomersService {
         ...(body.contactName !== undefined ? { contactName: body.contactName } : {}),
         ...(body.phone !== undefined ? { phone: body.phone } : {}),
         ...(body.creditLimit !== undefined ? { creditLimit: Number(body.creditLimit) } : {}),
-        ...(body.balance !== undefined ? { balance: Number(body.balance) } : {}),
       },
     });
 
@@ -225,8 +225,10 @@ export class CustomersService {
    * Record an account movement and apply it to the customer's balance atomically.
    *
    * `amount` is the signed delta, so a deduction is negative; `type` only classifies
-   * the movement. Balance is read and written inside the transaction so concurrent
-   * movements cannot interleave and lose one another.
+   * the movement. The delta is applied by the database (balance = balance + amount),
+   * never as a total computed from an earlier read: a transaction alone does not
+   * stop two concurrent movements from each writing their own total and losing the
+   * other. The UPDATE's row lock is what queues them.
    *
    * No credit-limit check — see CreateCustomerTransactionDto for why.
    */
@@ -234,9 +236,6 @@ export class CustomersService {
     return this.prisma.$transaction(async (tx) => {
       const customer = await tx.customer.findUnique({ where: { id: dto.customerId } });
       if (!customer) throw new NotFoundException('客户不存在');
-
-      const before = Number(customer.balance);
-      const after = before + dto.amount;
 
       const created = await tx.customerTransaction.create({
         data: {
@@ -249,8 +248,10 @@ export class CustomersService {
 
       const updated = await tx.customer.update({
         where: { id: dto.customerId },
-        data: { balance: after },
+        data: { balance: { increment: dto.amount } },
       });
+      const after = Number(updated.balance);
+      const before = Number(updated.balance.minus(dto.amount));
 
       // balanceBefore/After are not columns on CustomerTransaction, so the audit row
       // is what preserves the before/after pair for reconciliation.

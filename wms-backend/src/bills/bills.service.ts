@@ -131,10 +131,13 @@ export class BillsService {
     const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw new NotFoundException('客户不存在');
 
-    const existing = await this.prisma.customerBill.findFirst({ where: { customerId, period } });
-    if (existing) {
-      throw new ConflictException(`客户 ${customer.name} 的 ${period} 账单已存在（${existing.billNo}）`);
-    }
+    const refuseIfBilled = async () => {
+      const existing = await this.prisma.customerBill.findFirst({ where: { customerId, period } });
+      if (existing) {
+        throw new ConflictException(`客户 ${customer.name} 的 ${period} 账单已存在（${existing.billNo}）`);
+      }
+    };
+    await refuseIfBilled();
 
     const c = await this.compute(customerId, period, actuals, confirmations);
     const { to } = this.window(period);
@@ -161,8 +164,6 @@ export class BillsService {
           // The balance is the point of a bill. Posting it here — in the same
           // transaction — is what makes the customer's account reflect what they
           // owe; previously a "generated" bill moved no money at all.
-          const before = Number(customer.balance);
-          const after = round2(before - c.total);
           if (c.total > 0) {
             await tx.customerTransaction.create({
               data: {
@@ -170,13 +171,13 @@ export class BillsService {
                 description: `${period} 月度账单 ${billNo}`,
               },
             });
-            await tx.customer.update({ where: { id: customerId }, data: { balance: after } });
           }
+          const { before, after } = await this.moveBalance(tx, customerId, c.total > 0 ? -c.total : 0);
 
           await this.opLog.log({
             entityType: 'CustomerBill', entityId: bill.id, action: 'GENERATE',
             beforeData: { balance: before },
-            afterData: { balance: c.total > 0 ? after : before, amount: c.total, billNo, isProvisional: c.isProvisional },
+            afterData: { balance: after, amount: c.total, billNo, isProvisional: c.isProvisional },
             description:
               `生成 ${period} 账单 ${billNo}，共 ${c.lines.length} 项，合计 ${c.total}` +
               `${c.isProvisional ? '（待确认）' : ''}` +
@@ -186,14 +187,18 @@ export class BillsService {
           return {
             ...bill,
             balanceBefore: before,
-            balanceAfter: c.total > 0 ? after : before,
+            balanceAfter: after,
             sourceEvents: c.sourceEvents,
             warnings: c.warnings,
           };
         });
       } catch (e) {
-        if (isUniqueViolation(e) && attempt < 4) continue;
-        throw e;
+        if (!isUniqueViolation(e)) throw e;
+        // Two unique indexes can refuse the insert. If this customer-month now has
+        // a bill, a concurrent generate won and that is final; otherwise the billNo
+        // collided with another customer's bill for the period, and a retry fixes it.
+        await refuseIfBilled();
+        if (attempt === 4) throw e;
       }
     }
     throw new BadRequestException('账单号生成冲突，请重试');
@@ -212,9 +217,9 @@ export class BillsService {
    */
   async finalize(id: string, actuals: ActualDto[] = [], confirmations: ConfirmationCode[] = []) {
     const bill = await this.getOrThrow(id);
-    if (!bill.isProvisional) {
-      throw new BadRequestException(`账单 ${bill.billNo} 不是待确认状态，无需 finalize`);
-    }
+    const notProvisional = () =>
+      new BadRequestException(`账单 ${bill.billNo} 不是待确认状态，无需 finalize`);
+    if (!bill.isProvisional) throw notProvisional();
 
     const c = await this.compute(bill.customerId, bill.period, actuals, confirmations);
 
@@ -232,10 +237,13 @@ export class BillsService {
       : '已于 finalize 补录实报实销金额';
 
     return this.prisma.$transaction(async (tx) => {
-      const customer = await tx.customer.findUnique({ where: { id: bill.customerId } });
-      if (!customer) throw new NotFoundException('客户不存在');
-      const before = Number(customer.balance);
-      const after = round2(before - delta);
+      // Claim the bill before touching anything: of several concurrent finalizes
+      // only one still finds it provisional, so the delta below is posted once.
+      const claimed = await tx.customerBill.updateMany({
+        where: { id, isProvisional: true },
+        data: { isProvisional: false },
+      });
+      if (claimed.count === 0) throw notProvisional();
 
       await tx.billItem.deleteMany({ where: { billId: id } });
       const updated = await tx.customerBill.update({
@@ -257,20 +265,20 @@ export class BillsService {
             description: `${bill.period} 账单 ${bill.billNo} finalize 调整`,
           },
         });
-        await tx.customer.update({ where: { id: bill.customerId }, data: { balance: after } });
       }
+      const { before, after } = await this.moveBalance(tx, bill.customerId, -delta);
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'FINALIZE',
         beforeData: { amount: oldAmount, isProvisional: true, balance: before },
-        afterData: { amount: c.total, isProvisional: false, balance: delta !== 0 ? after : before, delta },
+        afterData: { amount: c.total, isProvisional: false, balance: after, delta },
         description: `finalize ${bill.period} 账单 ${bill.billNo}：${oldAmount} → ${c.total}（差额 ${delta}）；${confirmedNote}`,
       }, tx);
 
       return {
         ...updated,
         balanceBefore: before,
-        balanceAfter: delta !== 0 ? after : before,
+        balanceAfter: after,
         delta,
         sourceEvents: c.sourceEvents,
         warnings: updated.warnings,
@@ -289,19 +297,24 @@ export class BillsService {
     if (bill.status === 'paid') {
       throw new ConflictException(`账单 ${bill.billNo} 已结清（${bill.paidAt?.toISOString().slice(0, 10) ?? ''}）`);
     }
-    const amount = Number(bill.amount);
 
     return this.prisma.$transaction(async (tx) => {
-      const customer = await tx.customer.findUnique({ where: { id: bill.customerId } });
-      if (!customer) throw new NotFoundException('客户不存在');
-      const before = Number(customer.balance);
-      const after = round2(before + amount);
-
-      const updated = await tx.customerBill.update({
-        where: { id },
+      // The check above read the bill outside this transaction, so two callers can
+      // both pass it. This conditional update is the real guard: a second caller
+      // waits on the row lock, then matches nothing.
+      const claimed = await tx.customerBill.updateMany({
+        where: { id, status: { not: 'paid' } },
         data: { status: 'paid', paidAt: new Date() },
+      });
+      if (claimed.count === 0) throw new ConflictException(`账单 ${bill.billNo} 已结清`);
+
+      const updated = await tx.customerBill.findUniqueOrThrow({
+        where: { id },
         include: { items: true, customer: { select: { code: true, name: true } } },
       });
+      // Read after the claim, not from `bill`: a finalize() that committed in
+      // between has changed the amount, and the payment must match what is owed.
+      const amount = Number(updated.amount);
 
       if (amount !== 0) {
         await tx.customerTransaction.create({
@@ -310,17 +323,17 @@ export class BillsService {
             description: `${bill.period} 账单 ${bill.billNo} 收款`,
           },
         });
-        await tx.customer.update({ where: { id: bill.customerId }, data: { balance: after } });
       }
+      const { before, after } = await this.moveBalance(tx, bill.customerId, amount);
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'MARK_PAID',
         beforeData: { status: 'unpaid', balance: before },
-        afterData: { status: 'paid', balance: amount !== 0 ? after : before, amount, isProvisional: bill.isProvisional },
-        description: `账单 ${bill.billNo} 标记已付 ${amount}${bill.isProvisional ? '（账单仍待确认）' : ''}`,
+        afterData: { status: 'paid', balance: after, amount, isProvisional: updated.isProvisional },
+        description: `账单 ${bill.billNo} 标记已付 ${amount}${updated.isProvisional ? '（账单仍待确认）' : ''}`,
       }, tx);
 
-      return { ...updated, balanceBefore: before, balanceAfter: amount !== 0 ? after : before };
+      return { ...updated, balanceBefore: before, balanceAfter: after };
     });
   }
 
@@ -664,6 +677,25 @@ export class BillsService {
     const from = new Date(Date.UTC(y, m - 1, 1));
     const to = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1));
     return { from, to };
+  }
+
+  /**
+   * Apply `delta` to the customer's balance and report the balance on either side.
+   * The arithmetic runs in the database (balance = balance + delta) so concurrent
+   * movements queue on the row lock; writing a total computed from an earlier read
+   * lets each of them overwrite the others.
+   */
+  private async moveBalance(tx: Prisma.TransactionClient, customerId: string, delta: number) {
+    if (delta === 0) {
+      const customer = await tx.customer.findUniqueOrThrow({ where: { id: customerId } });
+      const balance = Number(customer.balance);
+      return { before: balance, after: balance };
+    }
+    const customer = await tx.customer.update({
+      where: { id: customerId },
+      data: { balance: { increment: delta } },
+    });
+    return { before: Number(customer.balance.minus(delta)), after: Number(customer.balance) };
   }
 
   private async getOrThrow(id: string) {

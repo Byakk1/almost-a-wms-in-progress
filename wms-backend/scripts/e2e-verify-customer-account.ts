@@ -100,6 +100,12 @@ async function main() {
   const balanceAfterFailure = await balance();
   push('guard: failed movement left the balance untouched', balanceAfterFailure === -50.5);
 
+  // The balance moves only through the ledger. update() (PUT /customers/:id, open
+  // to customer service) used to accept `balance` and write it directly — no
+  // ledger row, no audit row. `as any`: the field is no longer part of its type.
+  await svc.update(cust.id, { phone: '000', balance: 999 } as any);
+  push('guard: editing a customer cannot set the balance', (await balance()) === -50.5);
+
   // ─── Report ──────────────────────────────────────────────────────────
   console.log('=== sample ===');
   console.log(JSON.stringify({

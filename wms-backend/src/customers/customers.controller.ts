@@ -52,7 +52,6 @@ export class CustomersController {
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
       creditLimit: number;
-      balance: number;
     }>,
   ) {
     return ok(await this.customersService.update(id, body));
