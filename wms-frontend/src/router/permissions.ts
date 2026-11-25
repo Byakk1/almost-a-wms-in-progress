@@ -69,9 +69,9 @@ export const routePermissions: Record<string, Role[]> = {
   '/fba/transfer/signout': OPS,
   // 异常
   '/exception/center': OPS_CS, // exception-case.controller (list)
-  // 财务（CUSTOMER 可见账单 / 试算）
-  '/fee/calculator': ALL_ROLES, // fee.controller (all roles)
-  '/fee/billing': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE', 'CUSTOMER'], // bills.controller (list)
+  // 财务 — staff only. CUSTOMER sees neither until an account can be tied to one customer.
+  '/fee/calculator': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'], // fee.controller
+  '/fee/billing': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'], // bills.controller (list)
   '/fee/billing/generate': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'], // bills generate
   // 系统设置（管理员）
   '/settings/basic': ADMIN,

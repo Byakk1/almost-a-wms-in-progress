@@ -9,6 +9,9 @@ import { FinalizeBillDto, GenerateBillDto, ListBillsQueryDto } from './dto/bill.
  * function CS may perform; confirming cash receipt (mark-paid) and closing a
  * provisional bill (finalize) are internal-control functions reserved for
  * FINANCE + SUPER_ADMIN. permissions.ts mirrors this as 'bill.pay' / 'bill.finalize'.
+ *
+ * CUSTOMER is admitted to none of it: a user row has no link to a customer yet, so
+ * nothing could limit such an account to its own bills. It returns with that link.
  */
 @Controller('bills')
 export class BillsController {
@@ -23,14 +26,14 @@ export class BillsController {
     return ok(result);
   }
 
-  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE', 'CUSTOMER')
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
   @Get()
   async listBills(@Query() q: ListBillsQueryDto) {
     const { data, pagination } = await this.billsService.listBills(q);
     return ok(data, pagination);
   }
 
-  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE', 'CUSTOMER')
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
   @Get(':id')
   async getBill(@Param('id') id: string) {
     return ok(await this.billsService.getBill(id));

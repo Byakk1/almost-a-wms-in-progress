@@ -10,7 +10,9 @@ import { ok } from '../common/api-response';
 export class FeeController {
   constructor(private readonly feeService: FeeService) {}
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE', 'CUSTOMER')
+  // Staff only. A quote resolves any customer's own rate card when given their
+  // id, and a CUSTOMER account cannot yet be tied to one customer.
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Post('calculate')
   async calculateFee(@Body() body: CalculateFeeBody) {
     const result = await this.feeService.calculateFee(body);

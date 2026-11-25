@@ -45,13 +45,16 @@ export class JwtAuthGuard implements CanActivate {
     // same check also rejects tokens for users that no longer exist.
     const live = await this.prisma.user.findUnique({
       where: { id: payload.sub ?? '' },
-      select: { isActive: true },
+      select: { isActive: true, email: true, role: true, warehouseId: true },
     });
     if (!live?.isActive) {
       throw new UnauthorizedException('账号已停用或不存在');
     }
 
-    req.user = payload;
+    // The token says who is calling; the row says what they are now. The role,
+    // warehouse and e-mail signed into the token are as old as the login, so a
+    // demotion or a reassignment would otherwise wait up to 7 days to apply.
+    req.user = { ...payload, email: live.email, role: live.role, warehouseId: live.warehouseId };
     return true;
   }
 }

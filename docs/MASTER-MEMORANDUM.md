@@ -25,7 +25,7 @@
 | Layer | Decision | Status |
 |---|---|---|
 | Stack | NestJS 11 + Prisma 7 (PG 15, self-hosted Supabase, no PITR) · React 19 / Vite 7 / antd 5 + ProComponents · Tailwind 4 tokens | unchanged |
-| Auth | JWT (7d) + refresh (30d). **Secrets from env only**, `src/common/secrets.ts` fails fast (<32 chars or missing → no boot). Guard re-reads `User.isActive` per request → deactivation is immediate. Login is constant-time and does not disclose account state. | ✅ E1/E3 |
+| Auth | JWT (7d) + refresh (30d). **Secrets from env only**, `src/common/secrets.ts` fails fast (<32 chars or missing → no boot). Guard re-reads the user row per request → deactivation, role, warehouse and e-mail changes apply on the next request. `CUSTOMER` is admitted to no business route until `User.customerId` exists. Login is constant-time and does not disclose account state. | ✅ E1/E3 |
 | RBAC | 6 roles enforced by global `RolesGuard` (backend = truth) and mirrored in `permissions.ts` (UX only). **First verified with a persisted non-admin user on 11-02** (OPERATOR → 403 on admin endpoints). | ✅ |
 | Network | API binds `127.0.0.1:3001` by default; `HOST=0.0.0.0` is an explicit act for a fronted deployment; CORS via `EXTRA_CORS_ORIGINS`; Vite proxy → `127.0.0.1`. | ✅ E1 |
 | Data safety | `scripts/backup-db.sh` → `E:\wms-backups\*.dump` (+sha256, 30-day prune). **Restore rehearsal proven**: 32/32 tables, 24,739 rows identical, content aggregates match. `*.dump` gitignored. | ✅ E2 (scheduling + off-box pending) |
