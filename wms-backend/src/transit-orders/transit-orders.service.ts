@@ -1,9 +1,13 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { OperationLogService } from '../common/operation-log.service';
 
 @Injectable()
 export class TransitOrdersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private opLog: OperationLogService,
+  ) {}
 
   async list(query: { page?: number; pageSize?: number; status?: string }) {
     const page = Number(query.page ?? 1);
@@ -54,19 +58,24 @@ export class TransitOrdersService {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.transitOrder.findUnique({
         where: { id },
-        include: { items: true }
+        include: { items: { include: { product: { select: { sku: true } } } } }
       });
 
       if (!order) throw new NotFoundException('Transit order not found');
       if (order.status !== 'PENDING') throw new BadRequestException(`Cannot receive in status ${order.status}`);
 
+      const counted: Array<{ sku: string; qty: number; actualQty: number; expectedQty: number }> = [];
       for (const inputItem of items) {
         const item = order.items.find(i => i.productId === inputItem.productId);
         if (!item) throw new BadRequestException(`Product ${inputItem.productId} not found in order`);
         
-        await tx.transitItem.update({
+        const updated = await tx.transitItem.update({
           where: { id: item.id },
           data: { actualQty: item.actualQty + inputItem.qty }
+        });
+        counted.push({
+          sku: item.product.sku, qty: inputItem.qty,
+          actualQty: updated.actualQty, expectedQty: item.expectedQty,
         });
       }
 
@@ -75,6 +84,18 @@ export class TransitOrdersService {
         data: { status: 'RECEIVED' },
         include: { items: true }
       });
+
+      // Same transaction as the change, so the two cannot disagree. The operator
+      // is filled in by OperationLogService from the current request.
+      await this.opLog.log(
+        {
+          entityType: 'TRANSIT_ORDER', entityId: id, action: 'RECEIVE',
+          beforeData: { status: order.status },
+          afterData: { status: 'RECEIVED', items: counted },
+          description: `中转单 ${order.orderNo} 收货：${counted.map((c) => `${c.sku} × ${c.qty}`).join('，')}`,
+        },
+        tx,
+      );
 
       return updatedOrder;
     });
@@ -85,12 +106,26 @@ export class TransitOrdersService {
     if (!order) throw new NotFoundException('Transit order not found');
     if (order.status !== 'RECEIVED') throw new BadRequestException('Order must be received before it can be shipped');
 
-    return this.prisma.transitOrder.update({
-      where: { id },
-      data: {
-        status: 'SHIPPED',
-        trackingNo
-      }
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.transitOrder.update({
+        where: { id },
+        data: {
+          status: 'SHIPPED',
+          trackingNo
+        }
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'TRANSIT_ORDER', entityId: id, action: 'SHIP',
+          beforeData: { status: order.status, trackingNo: order.trackingNo },
+          afterData: { status: 'SHIPPED', trackingNo },
+          description: `中转单 ${order.orderNo} 发货（${trackingNo}）`,
+        },
+        tx,
+      );
+
+      return updated;
     });
   }
 }

@@ -28,7 +28,8 @@ import { InventoryService } from '../src/inventory/inventory.service';
 //   A–G  every audit row and every ledger row on the inbound, outbound, wave,
 //        stock-adjust, carton and money paths names the user who made the request.
 //   B/C  packing a line and parking an order as an exception leave an audit row
-//        at all (they wrote none); so does creating a receipt (A).
+//        at all (they wrote none); so do creating a receipt (A) and receiving or
+//        shipping a transit order (F).
 //   H    the exception centre takes the operator from the login, and ignores an
 //        operator id supplied in the request body.
 //   I    six simultaneous requests from two users are each attributed to their
@@ -275,6 +276,24 @@ async function main() {
       items: { create: [{ productId: product.id, expectedQty: 4 }] },
     },
   });
+  // Receiving and shipping a transit order wrote no audit row at all.
+  const T = () => transit.id;
+  await step('F: receive transit order', op, 'put', `/transit-orders/${transit.id}/receive`,
+    { items: [{ productId: product.id, qty: 3 }] }, 'TRANSIT_ORDER', T, 'RECEIVE');
+  const trRecv = (await audit('TRANSIT_ORDER', transit.id, 'RECEIVE'))[0];
+  const trRecvAfter = trRecv?.afterData ? JSON.parse(trRecv.afterData) : {};
+  push('F: the RECEIVE row says what was counted (3 of 4) and the new status',
+    trRecvAfter.status === 'RECEIVED' && trRecvAfter.items?.[0]?.sku === SKU
+    && trRecvAfter.items?.[0]?.qty === 3 && trRecvAfter.items?.[0]?.actualQty === 3 && trRecvAfter.items?.[0]?.expectedQty === 4);
+  await step('F: ship transit order', op2, 'put', `/transit-orders/${transit.id}/ship`,
+    { trackingNo: `${TAG}-TRTRK` }, 'TRANSIT_ORDER', T, 'SHIP');
+  const trShip = (await audit('TRANSIT_ORDER', transit.id, 'SHIP'))[0];
+  const trShipAfter = trShip?.afterData ? JSON.parse(trShip.afterData) : {};
+  push('F: the SHIP row carries the tracking number',
+    trShipAfter.status === 'SHIPPED' && trShipAfter.trackingNo === `${TAG}-TRTRK`);
+  const refusedShip = await send(op, 'put', `/transit-orders/${transit.id}/ship`, { trackingNo: 'again' });
+  push('F: a refused transit action writes no audit row',
+    refusedShip.status === 400 && (await audit('TRANSIT_ORDER', transit.id, 'SHIP')).length === 1);
   const boxed = await send(op, 'post', '/boxes', { transitOrderId: transit.id, count: 1 });
   const box: { id: string; boxNo: string } = boxed.body?.data?.[0] ?? { id: '', boxNo: '' };
   push('F: create carton → CREATE row names the operator', ok(boxed) && by(await audit('BOX', box.id, 'CREATE'), op));
