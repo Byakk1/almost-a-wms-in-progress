@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveOperator } from './actor-context';
 
 export interface CreateOperationLogDto {
   entityType: string;
@@ -20,9 +21,13 @@ export class OperationLogService {
 
   /**
    * Log a business operation. Automatically serializes before/after data to JSON.
+   *
+   * When the caller names no operator, the row is attributed to the user of the
+   * current request (see actor-context.ts).
    */
   async log(dto: CreateOperationLogDto, tx?: any) {
     const db = tx || this.prisma;
+    const { operatorId, operatorName } = resolveOperator(dto);
     return db.operationLog.create({
       data: {
         entityType: dto.entityType,
@@ -31,8 +36,8 @@ export class OperationLogService {
         beforeData: dto.beforeData ? JSON.stringify(dto.beforeData) : null,
         afterData: dto.afterData ? JSON.stringify(dto.afterData) : null,
         description: dto.description,
-        operatorId: dto.operatorId,
-        operatorName: dto.operatorName,
+        operatorId,
+        operatorName,
         ip: dto.ip,
         userAgent: dto.userAgent,
       },

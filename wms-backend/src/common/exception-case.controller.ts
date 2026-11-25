@@ -1,8 +1,11 @@
-import { Controller, Get, Post, Param, Body, Query } from '@nestjs/common';
+import { Controller, Get, Post, Param, Body, Query, Req } from '@nestjs/common';
 import { ExceptionCaseService } from './exception-case.service';
 import { ok } from './api-response';
 import { Roles } from './decorators/roles.decorator';
+import type { Actor } from '../users/users.service';
 
+// Who reported, handled or closed a case is always the logged-in user. The body
+// carries no operator field: a name supplied by the client could be anyone's.
 @Controller('exceptions')
 export class ExceptionCaseController {
   constructor(private readonly exceptionService: ExceptionCaseService) {}
@@ -24,10 +27,10 @@ export class ExceptionCaseController {
       productId?: string;
       locationId?: string;
       attachments?: string[];
-      createdBy?: string;
     },
+    @Req() req: { user: Actor },
   ) {
-    const result = await this.exceptionService.create(body);
+    const result = await this.exceptionService.create(body, req.user);
     return ok(result);
   }
 
@@ -84,11 +87,8 @@ export class ExceptionCaseController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post(':id/start')
-  async startProcessing(
-    @Param('id') id: string,
-    @Body('operatorId') operatorId?: string,
-  ) {
-    const result = await this.exceptionService.startProcessing(id, operatorId);
+  async startProcessing(@Param('id') id: string) {
+    const result = await this.exceptionService.startProcessing(id);
     return ok(result);
   }
 
@@ -96,29 +96,24 @@ export class ExceptionCaseController {
   @Post(':id/resolve')
   async resolve(
     @Param('id') id: string,
-    @Body() body: { resolution: string; resolvedBy?: string },
+    @Body() body: { resolution: string },
+    @Req() req: { user: Actor },
   ) {
-    const result = await this.exceptionService.resolve(id, body);
+    const result = await this.exceptionService.resolve(id, body, req.user);
     return ok(result);
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post(':id/close')
-  async close(
-    @Param('id') id: string,
-    @Body('operatorId') operatorId?: string,
-  ) {
-    const result = await this.exceptionService.close(id, operatorId);
+  async close(@Param('id') id: string) {
+    const result = await this.exceptionService.close(id);
     return ok(result);
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post(':id/cancel')
-  async cancel(
-    @Param('id') id: string,
-    @Body('operatorId') operatorId?: string,
-  ) {
-    const result = await this.exceptionService.cancel(id, operatorId);
+  async cancel(@Param('id') id: string) {
+    const result = await this.exceptionService.cancel(id);
     return ok(result);
   }
 }

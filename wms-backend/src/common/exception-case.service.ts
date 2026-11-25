@@ -3,6 +3,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ExceptionStatus } from '@prisma/client';
 import { OperationLogService } from './operation-log.service';
 
+/** The logged-in user, as far as a case needs to know them. */
+type CaseActor = { email?: string };
+
+// The audit rows written here name no operator: OperationLogService attributes
+// them to the user of the current request. `createdBy` / `resolvedBy` are shown
+// on the case itself, so they take that user's e-mail from the caller.
 @Injectable()
 export class ExceptionCaseService {
   constructor(
@@ -40,8 +46,7 @@ export class ExceptionCaseService {
     productId?: string;
     locationId?: string;
     attachments?: string[];
-    createdBy?: string;
-  }) {
+  }, actor?: CaseActor) {
     const caseNo = await this.generateCaseNo();
 
     const record = await this.prisma.exceptionCase.create({
@@ -59,7 +64,7 @@ export class ExceptionCaseService {
         productId: dto.productId,
         locationId: dto.locationId,
         attachments: dto.attachments ? JSON.stringify(dto.attachments) : null,
-        createdBy: dto.createdBy,
+        createdBy: actor?.email,
       },
     });
 
@@ -110,7 +115,7 @@ export class ExceptionCaseService {
     return record;
   }
 
-  async startProcessing(id: string, operatorId?: string) {
+  async startProcessing(id: string) {
     const record = await this.detail(id);
     if (record.status !== 'OPEN') {
       throw new BadRequestException(`异常工单状态 [${record.status}] 不允许开始处理，仅 OPEN 状态可操作`);
@@ -127,14 +132,13 @@ export class ExceptionCaseService {
       action: 'START_PROCESSING',
       beforeData: { status: record.status },
       afterData: { status: updated.status },
-      operatorId,
       description: `开始处理异常工单 ${record.caseNo}`,
     });
 
     return updated;
   }
 
-  async resolve(id: string, dto: { resolution: string; resolvedBy?: string }) {
+  async resolve(id: string, dto: { resolution: string }, actor?: CaseActor) {
     const record = await this.detail(id);
     if (record.status !== 'OPEN' && record.status !== 'IN_PROGRESS') {
       throw new BadRequestException(`异常工单状态 [${record.status}] 不允许处理，仅 OPEN / IN_PROGRESS 可操作`);
@@ -145,7 +149,7 @@ export class ExceptionCaseService {
       data: {
         status: ExceptionStatus.RESOLVED,
         resolution: dto.resolution,
-        resolvedBy: dto.resolvedBy,
+        resolvedBy: actor?.email,
         resolvedAt: new Date(),
       },
     });
@@ -156,14 +160,13 @@ export class ExceptionCaseService {
       action: 'RESOLVE',
       beforeData: { status: record.status },
       afterData: { status: updated.status, resolution: dto.resolution },
-      operatorId: dto.resolvedBy,
       description: `解决异常工单 ${record.caseNo}`,
     });
 
     return updated;
   }
 
-  async close(id: string, operatorId?: string) {
+  async close(id: string) {
     const record = await this.detail(id);
     if (record.status !== 'RESOLVED') {
       throw new BadRequestException(`异常工单状态 [${record.status}] 不允许关闭，仅 RESOLVED 可关闭`);
@@ -180,14 +183,13 @@ export class ExceptionCaseService {
       action: 'CLOSE',
       beforeData: { status: record.status },
       afterData: { status: updated.status },
-      operatorId,
       description: `关闭异常工单 ${record.caseNo}`,
     });
 
     return updated;
   }
 
-  async cancel(id: string, operatorId?: string) {
+  async cancel(id: string) {
     const record = await this.detail(id);
     if (record.status === 'CLOSED' || record.status === 'CANCELLED') {
       throw new BadRequestException(`异常工单状态 [${record.status}] 不允许取消`);
@@ -204,7 +206,6 @@ export class ExceptionCaseService {
       action: 'CANCEL',
       beforeData: { status: record.status },
       afterData: { status: updated.status },
-      operatorId,
       description: `取消异常工单 ${record.caseNo}`,
     });
 

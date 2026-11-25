@@ -83,7 +83,7 @@ export class ReceivingOrdersService {
       const receivingNo = nextDocNo(prefix, last?.receivingNo ?? null);
 
       try {
-        return await this.prisma.receivingOrder.create({
+        const order = await this.prisma.receivingOrder.create({
           data: {
             receivingNo,
             customerId: body.customerId,
@@ -102,6 +102,18 @@ export class ReceivingOrdersService {
           },
           include: { items: true },
         });
+
+        await this.opLog.log({
+          entityType: 'RECEIVING_ORDER', entityId: order.id, action: 'CREATE',
+          beforeData: {},
+          afterData: {
+            receivingNo, status: 'PENDING',
+            expectedQuantity: order.expectedQuantity, itemCount: order.items.length,
+          },
+          description: `收货单 ${receivingNo} 创建`,
+        });
+
+        return order;
       } catch (e) {
         if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;
         throw e;

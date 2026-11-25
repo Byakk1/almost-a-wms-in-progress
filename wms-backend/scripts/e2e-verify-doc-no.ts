@@ -89,6 +89,8 @@ async function main() {
   // Delete the MIDDLE row — this is what used to poison the next insert.
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: b.id } });
   await prisma.receivingOrder.delete({ where: { id: b.id } });
+  // Its audit rows go with it: wipe() finds them through the receipt, which is now gone.
+  await prisma.operationLog.deleteMany({ where: { entityType: 'RECEIVING_ORDER', entityId: b.id } });
 
   let collided = false;
   let d: any = null;

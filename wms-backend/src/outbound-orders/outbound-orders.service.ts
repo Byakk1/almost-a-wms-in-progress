@@ -473,6 +473,16 @@ export class OutboundOrdersService {
         data: { packedQty: item.packedQty + Number(body.qty) },
       });
 
+      await this.opLog.log(
+        {
+          entityType: 'OUTBOUND_ORDER', entityId: id, action: 'PACK',
+          beforeData: { sku: body.sku, packedQty: item.packedQty },
+          afterData: { sku: body.sku, packedQty: updatedItem.packedQty, requiredQty: item.requiredQty },
+          description: `出库单 ${order.orderNo} 打包 ${body.sku} × ${body.qty}（${updatedItem.packedQty}/${item.requiredQty}）`,
+        },
+        tx,
+      );
+
       return {
         orderId: order.id,
         orderNo: order.orderNo,
@@ -684,10 +694,22 @@ export class OutboundOrdersService {
             },
           });
 
-          return tx.outboundOrder.update({
+          const updated = await tx.outboundOrder.update({
             where: { id },
             data: { status: 'EXCEPTION' },
           });
+
+          await this.opLog.log(
+            {
+              entityType: 'OUTBOUND_ORDER', entityId: id, action: 'EXCEPTION',
+              beforeData: { status: order.status },
+              afterData: { status: 'EXCEPTION', exceptionNo, type: body.type, reason: body.reason ?? null },
+              description: `出库单 ${order.orderNo} 标记异常 ${exceptionNo}（${body.type}${body.reason ? `：${body.reason}` : ''}）`,
+            },
+            tx,
+          );
+
+          return updated;
         });
       } catch (e) {
         if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;

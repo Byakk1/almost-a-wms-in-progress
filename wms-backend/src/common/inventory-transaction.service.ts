@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveOperator } from './actor-context';
 
 export interface CreateInventoryTxDto {
   warehouseId: string;
@@ -26,10 +27,13 @@ export class InventoryTransactionService {
   /**
    * Record an inventory change. Should be called inside the same
    * Prisma transaction that mutates the Inventory row.
+   *
+   * When the caller names no operator, the row is attributed to the user of the
+   * current request (see actor-context.ts).
    */
   async record(data: CreateInventoryTxDto, tx?: any) {
     const db = tx || this.prisma;
-    return db.inventoryTransaction.create({ data });
+    return db.inventoryTransaction.create({ data: { ...data, ...resolveOperator(data) } });
   }
 
   /**
@@ -37,7 +41,9 @@ export class InventoryTransactionService {
    */
   async recordMany(items: CreateInventoryTxDto[], tx?: any) {
     const db = tx || this.prisma;
-    return db.inventoryTransaction.createMany({ data: items });
+    return db.inventoryTransaction.createMany({
+      data: items.map((item) => ({ ...item, ...resolveOperator(item) })),
+    });
   }
 
   /**
