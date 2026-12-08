@@ -7,11 +7,22 @@ import { MAX_DISCOUNT_RATIO, MIN_DISCOUNT_RATIO } from './rate-card.constants';
 import {
   AddRateCardItemsDto, AddShippingZonesDto, AssignRateCardDto, QuoteDto,
 } from './dto/rate-card-ops.dto';
+import {
+  CompiledCardData,
+  compileCardItems,
+  compileZoneIndex,
+  findTierBinary,
+  queryCompiledItems,
+  resolveZoneIndexed,
+} from './rate-card-index';
 
 const ENTITY = 'RateCard';
 
 /** Most items findOne will inline before the caller must page via listItems(). */
 const ITEM_PREVIEW_CAP = 200;
+
+/** Short TTL for in-memory compiled rate card index (invalidated immediately on any write). */
+const CACHE_TTL_MS = 15_000;
 
 /** rangeStart/rangeEnd are nullable Decimals meaning 0 and +∞ respectively. */
 const lo = (v: any): number => (v === null || v === undefined ? 0 : Number(v));
@@ -23,10 +34,26 @@ const round4 = (n: number): number => Math.round((n + Number.EPSILON) * 10000) /
 
 @Injectable()
 export class RateCardsService {
+  private readonly cardDataCache = new Map<string, CompiledCardData<any>>();
+  private readonly candidatesCache = new Map<
+    string,
+    { loadedAt: number; value: Array<{ card: any; source: 'CUSTOMER' | 'DEFAULT'; discountRatio: number }> }
+  >();
+
   constructor(
     private prisma: PrismaService,
     private opLog: OperationLogService,
   ) {}
+
+  /** Clear compiled pricing caches (called automatically on every mutation). */
+  invalidateCache(): void {
+    this.cardDataCache.clear();
+    this.candidatesCache.clear();
+  }
+
+  private cacheEnabled(): boolean {
+    return process.env.RATE_CARD_CACHE !== 'off';
+  }
 
   // ─── Read ───────────────────────────────────────────────────────────
 
@@ -173,6 +200,7 @@ export class RateCardsService {
       return created;
     });
 
+    this.invalidateCache();
     return this.findOne(card.id);
   }
 
@@ -182,10 +210,18 @@ export class RateCardsService {
     const res = await this.prisma.rateCardItem.createMany({
       data: dto.items.map((i) => itemRow(card.id, i)),
     });
+    this.invalidateCache();
     // Returns a summary rather than the whole card: a shipping card is built in
     // chunks of a thousand, and re-serialising thousands of items after every
     // chunk would dominate the import.
     const total = await this.prisma.rateCardItem.count({ where: { rateCardId: card.id } });
+    await this.opLog.log({
+      entityType: 'RateCard',
+      entityId: card.id,
+      action: 'ADD_ITEMS',
+      afterData: { inserted: res.count, total },
+      description: `价卡 ${card.name} 追加明细 ${res.count} 条（累计 ${total}）`,
+    });
     return { rateCardId: card.id, inserted: res.count, total };
   }
 
@@ -200,21 +236,49 @@ export class RateCardsService {
       data: dto.zones.map((z) => zoneRow(card.id, z)),
       skipDuplicates: true,
     });
+    this.invalidateCache();
+    await this.opLog.log({
+      entityType: 'RateCard',
+      entityId: card.id,
+      action: 'ADD_ZONES',
+      afterData: { inserted: res.count, submitted: dto.zones.length },
+      description: `价卡 ${card.name} 追加分区 ${res.count}/${dto.zones.length} 条`,
+    });
     return { rateCardId: card.id, inserted: res.count, submitted: dto.zones.length };
   }
 
   async removeItem(itemId: string) {
-    const item = await this.prisma.rateCardItem.findUnique({
-      where: { id: itemId }, include: { rateCard: true },
-    });
-    if (!item) throw new NotFoundException('价卡明细不存在');
-    if (item.rateCard.status !== 'DRAFT') {
-      throw new BadRequestException(
-        `价卡 [${item.rateCard.status}] 的明细不可删除，改价请新建一张生效日期更晚的价卡`,
+    const out = await this.prisma.$transaction(async (tx) => {
+      const item = await tx.rateCardItem.findUnique({
+        where: { id: itemId }, include: { rateCard: true },
+      });
+      if (!item) throw new NotFoundException('价卡明细不存在');
+      if (item.rateCard.status !== 'DRAFT') {
+        throw new BadRequestException(
+          `价卡 [${item.rateCard.status}] 的明细不可删除，改价请新建一张生效日期更晚的价卡`,
+        );
+      }
+      await tx.rateCardItem.delete({ where: { id: itemId } });
+      await this.opLog.log(
+        {
+          entityType: 'RateCard',
+          entityId: item.rateCardId,
+          action: 'REMOVE_ITEM',
+          beforeData: {
+            itemId: item.id,
+            itemCode: item.itemCode,
+            zone: item.zone,
+            rangeStart: Number(item.rangeStart),
+            unitPrice: item.unitPrice === null ? null : Number(item.unitPrice),
+          },
+          description: `删除价卡 ${item.rateCard.name} 明细 ${item.itemCode}`,
+        },
+        tx,
       );
-    }
-    await this.prisma.rateCardItem.delete({ where: { id: itemId } });
-    return { id: itemId, deleted: true };
+      return { id: itemId, deleted: true };
+    });
+    this.invalidateCache();
+    return out;
   }
 
   /**
@@ -243,6 +307,7 @@ export class RateCardsService {
       }, tx);
       return u;
     });
+    this.invalidateCache();
     return updated;
   }
 
@@ -251,7 +316,7 @@ export class RateCardsService {
     if (!card) throw new NotFoundException('价卡不存在');
     assertTransition(card.status, 'ARCHIVED', RATE_CARD_TRANSITIONS, '价卡');
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const u = await tx.rateCard.update({ where: { id }, data: { status: 'ARCHIVED' } });
       await this.opLog.log({
         entityType: ENTITY, entityId: id, action: 'ARCHIVE',
@@ -260,6 +325,8 @@ export class RateCardsService {
       }, tx);
       return u;
     });
+    this.invalidateCache();
+    return updated;
   }
 
   // ─── Assignment ─────────────────────────────────────────────────────
@@ -292,6 +359,7 @@ export class RateCardsService {
         priority: dto.priority ?? 0, discountRatio: ratio,
       },
     });
+    this.invalidateCache();
     await this.opLog.log({
       entityType: ENTITY, entityId: dto.rateCardId, action: 'ASSIGN',
       afterData: {
@@ -312,6 +380,7 @@ export class RateCardsService {
     });
     if (!link) throw new NotFoundException('该客户未分配此价卡');
     await this.prisma.customerRateCard.delete({ where: { id: link.id } });
+    this.invalidateCache();
     await this.opLog.log({
       entityType: ENTITY, entityId: rateCardId, action: 'UNASSIGN',
       beforeData: { customerId, priority: link.priority },
@@ -336,6 +405,13 @@ export class RateCardsService {
     customerId?: string; type: string; carrier?: string; at?: Date;
   }) {
     const at = params.at ?? new Date();
+    const cacheKey = `${params.customerId ?? ''}|${params.type}|${params.carrier ?? ''}|${at.getTime()}`;
+    const now = Date.now();
+    if (this.cacheEnabled()) {
+      const hit = this.candidatesCache.get(cacheKey);
+      if (hit && now - hit.loadedAt < CACHE_TTL_MS) return hit.value;
+    }
+
     const dated = {
       type: params.type,
       status: 'ACTIVE',
@@ -344,26 +420,27 @@ export class RateCardsService {
       ...(params.carrier ? { carrier: params.carrier } : {}),
     };
 
-    const out: Array<{ card: any; source: 'CUSTOMER' | 'DEFAULT'; discountRatio: number }> = [];
+    const [assigned, defaults] = await Promise.all([
+      params.customerId
+        ? this.prisma.customerRateCard.findMany({
+            where: { customerId: params.customerId, rateCard: dated },
+            include: { rateCard: true },
+            orderBy: [{ priority: 'desc' }, { createdAt: 'desc' }],
+          })
+        : Promise.resolve([]),
+      this.prisma.rateCard.findMany({
+        where: { ...dated, isDefault: true },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+      }),
+    ]);
 
-    if (params.customerId) {
-      const assigned = await this.prisma.customerRateCard.findMany({
-        where: { customerId: params.customerId, rateCard: dated },
-        include: { rateCard: true },
-        orderBy: [{ priority: 'desc' }, { createdAt: 'desc' }],
-      });
-      out.push(...assigned.map((a) => ({
-        card: a.rateCard,
-        source: 'CUSTOMER' as const,
-        discountRatio: Number(a.discountRatio),
-      })));
-    }
+    const out: Array<{ card: any; source: 'CUSTOMER' | 'DEFAULT'; discountRatio: number }> = assigned.map((a) => ({
+      card: a.rateCard,
+      source: 'CUSTOMER' as const,
+      discountRatio: Number(a.discountRatio),
+    }));
 
     const seen = new Set(out.map((o) => o.card.id));
-    const defaults = await this.prisma.rateCard.findMany({
-      where: { ...dated, isDefault: true },
-      orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
-    });
     // A default card is the published list price — there is no assignment to carry
     // a negotiated multiplier, so it is always billed at 1.0.
     out.push(
@@ -371,7 +448,45 @@ export class RateCardsService {
         .map((d) => ({ card: d, source: 'DEFAULT' as const, discountRatio: 1 })),
     );
 
+    if (this.cacheEnabled()) {
+      if (this.candidatesCache.size > 500) this.candidatesCache.clear();
+      this.candidatesCache.set(cacheKey, { loadedAt: now, value: out });
+    }
     return out;
+  }
+
+  /** Load and compile a card's zones + items once per TTL window for O(1)/O(log K) quoting. */
+  private async getCompiledCard(cardId: string, isShipping: boolean): Promise<CompiledCardData<any>> {
+    const now = Date.now();
+    if (this.cacheEnabled()) {
+      const hit = this.cardDataCache.get(cardId);
+      if (hit && now - hit.loadedAt < CACHE_TTL_MS) return hit;
+    }
+
+    const [items, zoneRows] = await Promise.all([
+      this.prisma.rateCardItem.findMany({
+        where: { rateCardId: cardId },
+        orderBy: { rangeStart: 'asc' },
+      }),
+      isShipping
+        ? this.prisma.shippingZone.findMany({
+            where: { rateCardId: cardId },
+            select: { origin: true, destination: true, zone: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const compiled: CompiledCardData<any> = {
+      loadedAt: now,
+      zones: zoneRows ? compileZoneIndex(zoneRows) : null,
+      items,
+      byExactFilter: compileCardItems(items),
+    };
+    if (this.cacheEnabled()) {
+      if (this.cardDataCache.size > 200) this.cardDataCache.clear();
+      this.cardDataCache.set(cardId, compiled);
+    }
+    return compiled;
   }
 
   /**
@@ -420,11 +535,15 @@ export class RateCardsService {
     }> = [];
 
     for (const { card, source, discountRatio } of candidates) {
-      // SHIPPING: postcode → zone is the first of two lookups.
+      const compiled = await this.getCompiledCard(card.id, card.type === 'SHIPPING');
+
+      // SHIPPING: postcode → zone is an O(L) in-memory prefix lookup over the compiled index.
       let zone: string | null = null;
       if (card.type === 'SHIPPING') {
         if (!dto.destination) throw new BadRequestException('运费询价必须提供目的地（destination）');
-        zone = await this.resolveZone(card.id, dto.destination, dto.origin ?? '');
+        zone = compiled.zones
+          ? resolveZoneIndexed(compiled.zones, dto.destination, dto.origin ?? '')
+          : null;
         if (!zone) {
           zoneMiss =
             `目的地 ${dto.destination} 不在价卡 ${card.name} 的分区表中` +
@@ -433,12 +552,11 @@ export class RateCardsService {
         }
       }
 
-      const where: any = { rateCardId: card.id };
-      if (dto.itemCode) where.itemCode = dto.itemCode;
-      if (zone) where.zone = zone;
-      if (dto.tierBasis) where.tierBasis = dto.tierBasis;
-
-      const items = await this.prisma.rateCardItem.findMany({ where, orderBy: { rangeStart: 'asc' } });
+      const items = queryCompiledItems(compiled.byExactFilter, {
+        itemCode: dto.itemCode,
+        zone,
+        tierBasis: dto.tierBasis,
+      });
       if (!items.length) {
         // This card simply doesn't carry the requested item — try the next one.
         triedCards.push(card.name);
@@ -505,7 +623,7 @@ export class RateCardsService {
         );
       }
       const v = Number(dto.value);
-      item = tiered.find((c) => v >= lo(c.rangeStart) && v < hi(c.rangeEnd));
+      item = findTierBinary(tiered, v);
       if (!item) {
         throw new NotFoundException(`计费数值 ${v} 未落入价卡 ${card.name} 的任何梯度区间`);
       }
@@ -519,6 +637,9 @@ export class RateCardsService {
     }
 
     const quantity = dto.quantity === undefined ? 1 : Number(dto.quantity);
+    if (!Number.isFinite(quantity) || quantity < 0) {
+      throw new BadRequestException(`计费数量不能为负数或无效值: ${dto.quantity}`);
+    }
     const head = {
       rateCardId: card.id, rateCardName: card.name, source, currency: card.currency,
       zone, itemId: item.id, itemCode: item.itemCode, itemName: item.itemName,
@@ -553,7 +674,8 @@ export class RateCardsService {
     // Consequence worth knowing: below the floor, a discounted customer pays the
     // same as everyone else — minFeeApplied makes that visible on the response.
     const minFee = item.minFee === null ? null : Number(item.minFee);
-    const amount = minFee !== null && raw < minFee ? minFee : raw;
+    const minFeeApplied = quantity > 0 && minFee !== null && raw < minFee;
+    const amount = minFeeApplied ? minFee : raw;
 
     return {
       ...head,
@@ -561,27 +683,9 @@ export class RateCardsService {
       unitPrice,
       listAmount: money(listAmount),
       amount: money(amount),
-      minFeeApplied: minFee !== null && raw < minFee,
+      minFeeApplied,
       quoteOnRequest: false,
     };
-  }
-
-  /** Longest-prefix match within one origin: V6B beats V6 beats V. */
-  private async resolveZone(
-    rateCardId: string,
-    destination: string,
-    origin = '',
-  ): Promise<string | null> {
-    const key = destination.replace(/\s+/g, '').toUpperCase();
-    const prefixes: string[] = [];
-    for (let n = key.length; n > 0; n--) prefixes.push(key.slice(0, n));
-
-    const rows = await this.prisma.shippingZone.findMany({
-      where: { rateCardId, origin, destination: { in: prefixes } },
-    });
-    if (!rows.length) return null;
-    rows.sort((a, b) => b.destination.length - a.destination.length);
-    return rows[0].zone;
   }
 
   // ─── helpers ────────────────────────────────────────────────────────
@@ -691,7 +795,7 @@ function zoneRow(rateCardId: string, z: ShippingZoneDto) {
  * expensive in production — a gap throws at billing time for one unlucky parcel,
  * an overlap bills two different prices for the same weight depending on row order.
  */
-function assertTiersAreSound(items: Array<{
+export function assertTiersAreSound(items: Array<{
   itemCode: string | null; zone: string | null; tierBasis: string;
   rangeStart: any; rangeEnd: any;
 }>) {
@@ -708,9 +812,11 @@ function assertTiersAreSound(items: Array<{
     const bands = [...group].sort((a, b) => lo(a.rangeStart) - lo(b.rangeStart));
 
     for (const b of bands) {
-      if (hi(b.rangeEnd) <= lo(b.rangeStart)) {
+      const start = lo(b.rangeStart);
+      const end = hi(b.rangeEnd);
+      if (!Number.isFinite(start) || (end !== Infinity && !Number.isFinite(end)) || end <= start) {
         throw new BadRequestException(
-          `[${label}] 梯度区间无效：起点 ${lo(b.rangeStart)} 不小于终点 ${hi(b.rangeEnd)}`,
+          `[${label}] 梯度区间无效：起点 ${start} 不小于终点 ${end}`,
         );
       }
     }

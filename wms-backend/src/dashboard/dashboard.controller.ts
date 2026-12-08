@@ -30,4 +30,10 @@ export class DashboardController {
   async warehouseUtilization() {
     return ok(await this.dashboardService.warehouseUtilization());
   }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
+  @Get('kpi')
+  async kpi(@Query('days') days?: number) {
+    return ok(await this.dashboardService.kpi(days ?? 30));
+  }
 }
