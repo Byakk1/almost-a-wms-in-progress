@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-policy:
+    name: Repo Policy & Architecture Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Repo Policy Check
+        run: node scripts/check-repo-policy.mjs
+
+  formal-verification:
+    name: Formal Invariant Verification (Z3 SMT)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Z3 Solver
+        run: pip install --no-cache-dir z3-solver
+      - name: Run Formal Invariant Proofs
+        run: python scripts/formal-verify-invariants.py
+
+  backend-build:
+    name: Backend Typecheck, Unit Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: wms-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wms-backend/package-lock.json
+      - run: npm ci
+      - name: Prisma Generate
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
+        run: npx prisma generate
+      - name: TypeScript Check
+        run: npx tsc --noEmit
+      - name: Unit Tests
+        run: npm test
+      - name: Nest Build
+        run: npm run build
+
+  frontend-build:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: wms-frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wms-frontend/package-lock.json
+      - run: npm ci
+      - name: TypeScript & Vite Build
+        run: npm run build
