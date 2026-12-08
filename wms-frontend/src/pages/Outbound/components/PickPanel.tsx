@@ -69,8 +69,8 @@ const PickPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
             width: 220,
             render: (_, r) => (r.allocations ?? []).map((a, idx) => (
               <div key={idx}>
-                <code className="code">{a.locationCode ?? '—'}</code> × {a.qty}
-                {a.batchNo ? <span className="text-xs text-gray-400"> · {a.batchNo}</span> : null}
+                <code className="code">{a.locationCode ?? '—'}</code> × <span className="wms-mono">{a.qty}</span>
+                {a.batchNo ? <span className="text-xs text-wms-ink-muted wms-mono"> · {a.batchNo}</span> : null}
               </div>
             )),
           },

@@ -1,12 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card, Row, Col, Tag, Tooltip, Select, Badge, Space, Statistic, Button,
-  Modal, Empty, Spin, message, theme, Descriptions,
+  Card,
+  Row,
+  Col,
+  Tag,
+  Tooltip,
+  Select,
+  Badge,
+  Space,
+  Statistic,
+  Button,
+  Modal,
+  Empty,
+  Spin,
+  theme,
+  Descriptions,
 } from 'antd';
 import { EnvironmentOutlined, ReloadOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
+import { message } from '../../../utils/feedback';
 
 type LocationStatus = 'EMPTY' | 'OCCUPIED' | 'RESERVED' | 'DISABLED';
 
@@ -176,9 +190,9 @@ const LocationMap: React.FC = () => {
         ))}
       </Row>
 
-      <Card className="mb-4 shadow-sm" size="small">
+      <Card className="mb-4" size="small">
         <Space wrap>
-          <span className="font-medium text-slate-600">仓库：</span>
+          <span className="font-medium text-wms-ink-secondary">仓库：</span>
           <Select
             allowClear
             placeholder="全部仓库"
@@ -190,7 +204,7 @@ const LocationMap: React.FC = () => {
               label: `${w.code}${w.name ? ` · ${w.name}` : ''}`,
             }))}
           />
-          <span className="ml-4 font-medium text-slate-600">状态：</span>
+          <span className="ml-4 font-medium text-wms-ink-secondary">状态：</span>
           <Select
             value={status}
             onChange={setStatus}
@@ -245,20 +259,20 @@ const LocationMap: React.FC = () => {
                   >
                     <div
                       onClick={() => openDetail(loc)}
+                      className="wms-mono"
                       style={{
                         minWidth: 92,
                         height: 46,
                         padding: '0 10px',
                         borderRadius: token.borderRadius,
                         backgroundColor: STATUS_COLOR[loc.status],
-                        color: loc.status === 'EMPTY' ? token.colorTextSecondary : '#fff',
+                        color: loc.status === 'EMPTY' ? token.colorTextSecondary : 'var(--color-on-primary)',
                         cursor: 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         fontSize: 12,
-                        fontWeight: 500,
-                        boxShadow: token.boxShadowTertiary,
+                        fontWeight: 600,
                       }}
                     >
                       {loc.code}
@@ -315,7 +329,7 @@ const LocationMap: React.FC = () => {
                   label: STATUS_TEXT[s],
                 }))}
               />
-              {!canWrite && <span className="ml-3 text-xs text-slate-400">仅管理员可修改</span>}
+              {!canWrite && <span className="ml-3 text-xs text-wms-ink-muted">仅管理员可修改</span>}
             </Descriptions.Item>
           </Descriptions>
         )}

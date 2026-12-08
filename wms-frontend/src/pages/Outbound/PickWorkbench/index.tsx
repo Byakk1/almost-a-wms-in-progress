@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
-import { Button, Card, Empty, List, Tag, message } from 'antd';
+import { Button, Card, Empty, List, Tag } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request, { isStaleError } from '../../../utils/request';
 import PickPanel from '../components/PickPanel';
 import { UI_STALE_NOTE } from '../components/types';
+import { message } from '../../../utils/feedback';
 
 interface QueueRow {
   orderId: string;
@@ -80,7 +81,7 @@ const PickWorkbench: React.FC = () => {
             locale={{ emptyText: '当前没有待拣订单' }}
             renderItem={(row) => (
               <List.Item
-                className={row.orderId === activeId ? 'bg-slate-100' : ''}
+                className={row.orderId === activeId ? 'bg-wms-accent-tint px-2 rounded-[4px]' : 'px-2'}
                 actions={[
                   <a key="open" aria-label={`Open ${row.orderNo}`} onClick={() => open(row)}>
                     {row.orderId === activeId ? '拣货中' : '拣货'}

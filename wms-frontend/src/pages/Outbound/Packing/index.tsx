@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
-import { Button, Card, Empty, Result, Select, Space, message, theme } from 'antd';
+import { Button, Card, Empty, Result, Select, Space, theme } from 'antd';
 import { ArrowLeftOutlined, ScanOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request, { isStaleError } from '../../../utils/request';
 import PackPanel from '../components/PackPanel';
 import { UI_STALE_NOTE } from '../components/types';
+import { message } from '../../../utils/feedback';
 
 interface OrderSummary {
   id: string;

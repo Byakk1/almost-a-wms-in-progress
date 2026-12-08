@@ -2,13 +2,22 @@ import React, { useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Button, Tag, Modal, Form, Input, Select, DatePicker, Switch, message, Alert,
+  Button,
+  Tag,
+  Modal,
+  Form,
+  Input,
+  Select,
+  DatePicker,
+  Switch,
+  Alert,
 } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import RateCardDetail from './Detail';
 import { STATUS_COLOR, STATUS_LABEL, TYPE_COLOR, TYPE_LABEL } from './constants';
+import { message } from '../../../utils/feedback';
 
 interface RateCardRow {
   id: string;
@@ -96,7 +105,7 @@ const RateCardManage: React.FC = () => {
         <span>
           {String(r.effectiveAt).slice(0, 10)}
           {' → '}
-          {r.expiredAt ? String(r.expiredAt).slice(0, 10) : <span className="text-gray-400">长期</span>}
+          {r.expiredAt ? String(r.expiredAt).slice(0, 10) : <span className="text-wms-ink-muted">长期</span>}
         </span>
       ),
     },

@@ -1,13 +1,25 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card, Row, Col, Input, Button, Table, Tag, Alert,
-  Space, Statistic, Divider, message, Badge, Select
+  Card,
+  Row,
+  Col,
+  Input,
+  Button,
+  Table,
+  Tag,
+  Alert,
+  Space,
+  Statistic,
+  Divider,
+  Badge,
+  Select,
 } from 'antd';
 import { ScanOutlined, SendOutlined, CheckCircleOutlined, ArrowLeftOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
+import { message } from '../../../utils/feedback';
 
 const { Option } = Select;
 
@@ -45,19 +57,27 @@ const TransitSignout: React.FC = () => {
   const [lastMsg, setLastMsg] = useState('');
   const [logisticsNo, setLogisticsNo] = useState('');
   const [courier, setCourier] = useState('');
+  const [carriers, setCarriers] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => { scanRef.current?.focus(); }, []);
+  useEffect(() => {
+    scanRef.current?.focus();
+    request.get('/outbound-orders/carriers')
+      .then((res: any) => setCarriers(res?.data ?? []))
+      .catch(() => { /* request.ts interceptor surfaces errors */ });
+  }, []);
 
   const handleScan = async (val: string) => {
     const v = val.trim();
     if (!v) return;
     try {
-      const res: any = await request.get('/boxes', { params: { boxNo: v, status: 'MEASURED' } });
+      const res: any = await request.get('/boxes', {
+        params: { boxNo: v, status: 'MEASURED', ownerType: 'TRANSIT' },
+      });
       const box: BackendBox | undefined = res?.data?.[0];
       if (!box) {
         setLastStatus('error');
-        setLastMsg(`❌ 未知箱号：${v}`);
+        setLastMsg(`❌ 无法签出 ${v}：箱号不存在、未测量，或该箱属于出库单（请在出库发货时签出）`);
         setScanValue('');
         return;
       }
@@ -112,52 +132,59 @@ const TransitSignout: React.FC = () => {
   const totalWt = boxes.reduce((s, b) => s + b.weight, 0);
 
   const columns = [
-    { title: '箱号', dataIndex: 'boxNo', width: 150, render: (v: string) => <code className="text-xs bg-slate-100 px-1 rounded">{v}</code> },
-    { title: '关联订单', dataIndex: 'orderNo', width: 140 },
+    { title: '箱号', dataIndex: 'boxNo', width: 150, render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code> },
+    { title: '关联订单', dataIndex: 'orderNo', width: 145, render: (v: string) => <span className="wms-mono">{v}</span> },
     { title: '客户', dataIndex: 'customerName', ellipsis: true },
-    { title: '件数', dataIndex: 'pieces', width: 65 },
-    { title: '重量(kg)', dataIndex: 'weight', width: 90 },
+    { title: '件数', dataIndex: 'pieces', width: 65, render: (v: number) => <span className="wms-mono">{v}</span> },
+    { title: '重量(kg)', dataIndex: 'weight', width: 90, render: (v: number) => <span className="wms-mono">{v}</span> },
     { title: '目的地', dataIndex: 'destination', width: 80, render: (v: string) => <Tag color="blue">{v}</Tag> },
-    { title: '扫描时间', dataIndex: 'scannedAt', width: 85 },
-    { title: '状态', width: 80, render: () => <Tag color="success" icon={<CheckCircleOutlined />}>已签出</Tag> },
+    { title: '扫描时间', dataIndex: 'scannedAt', width: 90, render: (v: string) => <span className="wms-mono text-xs text-wms-ink-muted">{v}</span> },
+    { title: '状态', width: 80, render: () => <Tag color="processing" icon={<CheckCircleOutlined />}>待签出</Tag> },
   ];
 
   return (
     <PageContainer header={{ title: '中转按单签出', subTitle: '扫描中转箱，绑定物流单号，确认签出', extra: [<Button key="back" icon={<ArrowLeftOutlined />} onClick={() => navigate('/transit/list')}>返回列表</Button>] }}>
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={8}>
-          <Card title={<Space><ScanOutlined style={{ color: '#D23148' }} /><span>扫码签出</span></Space>} className="shadow-sm" style={{ position: 'sticky', top: 80 }}>
+          <Card title={<Space><ScanOutlined className="text-wms-accent" /><span>扫码签出</span></Space>} style={{ position: 'sticky', top: 16 }}>
             <Input
               ref={scanRef} size="large" value={scanValue}
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
               placeholder="扫描箱子条码 / Enter 确认"
-              prefix={<ScanOutlined className="text-gray-400" />}
-              autoFocus allowClear style={{ fontSize: 15 }}
+              prefix={<ScanOutlined className="text-wms-accent" />}
+              autoFocus allowClear className="wms-mono" style={{ fontSize: 15 }}
             />
             {lastStatus !== 'idle' && <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />}
             <Divider>物流信息</Divider>
             <div className="space-y-3">
-              <Select style={{ width: '100%' }} placeholder="选择物流渠道" value={courier || undefined} onChange={setCourier}>
-                {['FedEx', 'DHL', 'UPS', 'EMS', 'YTO'].map((c) => <Option key={c} value={c}>{c}</Option>)}
+              <Select
+                allowClear
+                showSearch
+                style={{ width: '100%' }}
+                placeholder="选择承运商（可选）"
+                value={courier || undefined}
+                onChange={(v) => setCourier(v ?? '')}
+              >
+                {carriers.map((c) => <Option key={c} value={c}>{c}</Option>)}
               </Select>
-              <Input placeholder="物流单号（必填）" value={logisticsNo} onChange={(e) => setLogisticsNo(e.target.value)} size="large" />
+              <Input placeholder="物流单号（必填）" value={logisticsNo} onChange={(e) => setLogisticsNo(e.target.value)} size="large" className="wms-mono" />
             </div>
             <Divider />
             <Row gutter={12} className="text-center mb-4">
-              <Col span={8}><Statistic title="箱数" value={boxes.length} valueStyle={{ color: '#D23148', fontSize: 22 }} /></Col>
+              <Col span={8}><Statistic title="箱数" value={boxes.length} valueStyle={{ color: 'var(--wms-accent)', fontSize: 22 }} /></Col>
               <Col span={8}><Statistic title="件数" value={totalPcs} valueStyle={{ fontSize: 22 }} /></Col>
               <Col span={8}><Statistic title="kg" value={totalWt.toFixed(1)} valueStyle={{ fontSize: 22 }} /></Col>
             </Row>
-            <Button type="primary" block size="large" icon={<SendOutlined />} loading={submitting} disabled={boxes.length === 0 || !canSignOut} onClick={handleSubmit} style={{ backgroundColor: '#D23148', height: 48 }}>
+            <Button type="primary" block size="large" icon={<SendOutlined />} loading={submitting} disabled={boxes.length === 0 || !canSignOut} onClick={handleSubmit} style={{ height: 46 }}>
               确认签出 ({boxes.length} 箱)
             </Button>
           </Card>
         </Col>
         <Col xs={24} lg={16}>
-          <Card title={<Space><span>本批签出箱子</span><Badge count={boxes.length} style={{ backgroundColor: '#10b981' }} /></Space>} extra={boxes.length > 0 && <Button type="text" danger size="small" onClick={() => { setBoxes([]); setLastStatus('idle'); }}>清空</Button>} className="shadow-sm">
+          <Card title={<Space><span>本批签出箱子</span><Badge count={boxes.length} color="var(--wms-status-outbound)" /></Space>} extra={boxes.length > 0 && <Button type="text" danger size="small" onClick={() => { setBoxes([]); setLastStatus('idle'); }}>清空</Button>}>
             {boxes.length === 0 ? (
-              <div className="text-center py-16 text-gray-400">
+              <div className="text-center py-16 text-wms-ink-muted">
                 <SendOutlined style={{ fontSize: 48, opacity: 0.25 }} />
                 <p className="mt-3">请扫描箱子条码</p>
               </div>

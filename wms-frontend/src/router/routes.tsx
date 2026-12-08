@@ -1,12 +1,11 @@
-import React from 'react';
-import { 
+import React, { lazy } from 'react';
+import {
   UserOutlined,
   UploadOutlined,
   RocketOutlined,
   DashboardOutlined,
   DatabaseOutlined,
   CalculatorOutlined,
-  AmazonOutlined,
   SwapOutlined,
   SettingOutlined,
   ShoppingOutlined,
@@ -14,51 +13,45 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 
-// Pages
-import Dashboard from '../pages/Dashboard';
-import CustomerList from '../pages/Customer';
-import ReceivingList from '../pages/Inbound';
-import ReceivingWorkbench from '../pages/Inbound/Receiving';
-import PickingList from '../pages/Outbound';
-import PackingWorkbench from '../pages/Outbound/Packing';
-import PickWorkbench from '../pages/Outbound/PickWorkbench';
-import PutawayWorkbench from '../pages/Inbound/Putaway';
-import InventoryQuery from '../pages/Warehouse';
-import LocationMap from '../pages/Warehouse/Location';
-import FeeCalculator from '../pages/Fee';
-import FBAList from '../pages/FBA';
-import BillingDashboard from '../pages/Billing';
-import TransitList from '../pages/Transit';
-import OutboundException from '../pages/Outbound/Exception';
-import SystemSettings from '../pages/Settings';
-import OrderSignout from '../pages/Outbound/Signout';
-import ShipmentMain from '../pages/Outbound/Shipment';
-import WaveManagement from '../pages/Outbound/Wave';
-import OrderQuery from '../pages/Document';
-import ProductManage from '../pages/Product';
-import AccountFlow from '../pages/Customer/AccountFlow';
-import CreditApply from '../pages/Customer/CreditApply';
-import ClaimManage from '../pages/Inbound/Claim';
-import TransitSignout from '../pages/Transit/Signout';
-import BoxMeasure from '../pages/Transit/BoxMeasure';
-
-import MaterialPackaging from '../pages/Warehouse/Material';
-import InterceptManage from '../pages/Document/Intercept';
-import ReturnManage from '../pages/Document/Return';
-import FirstMileReceiving from '../pages/FBA/Transfer/FirstMileReceiving';
-import FirstMileSignout from '../pages/FBA/Transfer/FirstMileSignout';
-import BarcodeGenerator from '../pages/Warehouse/Barcode';
-import PutawayDiff from '../pages/Inbound/PutawayDiff';
-import InventoryCheck from '../pages/Warehouse/InventoryCheck';
-import BillingGeneration from '../pages/Fee/BillingGen';
-import ExceptionCenter from '../pages/Exception';
-import AuditLog from '../pages/Settings/AuditLog';
-import InventoryFlow from '../pages/Warehouse/InventoryFlow';
-import DictionaryManage from '../pages/Settings/Dictionary';
-import RateCardManage from '../pages/Settings/RateCard';
-import UserManage from '../pages/Settings/Users';
-import TaxRateManage from '../pages/Settings/TaxRates';
-import SurchargeManage from '../pages/Settings/Surcharges';
+// Route-level lazy loading: each operational screen loads on demand instead of bloating the initial bundle.
+const Dashboard = lazy(() => import('../pages/Dashboard'));
+const CustomerList = lazy(() => import('../pages/Customer'));
+const AccountFlow = lazy(() => import('../pages/Customer/AccountFlow'));
+const ProductManage = lazy(() => import('../pages/Product'));
+const ReceivingList = lazy(() => import('../pages/Inbound'));
+const ReceivingWorkbench = lazy(() => import('../pages/Inbound/Receiving'));
+const PutawayWorkbench = lazy(() => import('../pages/Inbound/Putaway'));
+const PutawayDiff = lazy(() => import('../pages/Inbound/PutawayDiff'));
+const PickingList = lazy(() => import('../pages/Outbound'));
+const WaveManagement = lazy(() => import('../pages/Outbound/Wave'));
+const PickWorkbench = lazy(() => import('../pages/Outbound/PickWorkbench'));
+const PackingWorkbench = lazy(() => import('../pages/Outbound/Packing'));
+const ShipmentMain = lazy(() => import('../pages/Outbound/Shipment'));
+const OrderSignout = lazy(() => import('../pages/Outbound/Signout'));
+const OutboundException = lazy(() => import('../pages/Outbound/Exception'));
+const InventoryQuery = lazy(() => import('../pages/Warehouse'));
+const InventoryCheck = lazy(() => import('../pages/Warehouse/InventoryCheck'));
+const InventoryFlow = lazy(() => import('../pages/Warehouse/InventoryFlow'));
+const ReplenishmentPage = lazy(() => import('../pages/Warehouse/Replenishment'));
+const LocationMap = lazy(() => import('../pages/Warehouse/Location'));
+const TransitList = lazy(() => import('../pages/Transit'));
+const TransitSignout = lazy(() => import('../pages/Transit/Signout'));
+const BoxMeasure = lazy(() => import('../pages/Transit/BoxMeasure'));
+const ReturnManage = lazy(() => import('../pages/Document/Return'));
+const ExceptionCenter = lazy(() => import('../pages/Exception'));
+const FeeCalculator = lazy(() => import('../pages/Fee'));
+const BillingDashboard = lazy(() => import('../pages/Billing'));
+const BillingGeneration = lazy(() => import('../pages/Fee/BillingGen'));
+const AuditLog = lazy(() => import('../pages/Settings/AuditLog'));
+const DictionaryManage = lazy(() => import('../pages/Settings/Dictionary'));
+const RateCardManage = lazy(() => import('../pages/Settings/RateCard'));
+const UserManage = lazy(() => import('../pages/Settings/Users'));
+const TaxRateManage = lazy(() => import('../pages/Settings/TaxRates'));
+const SurchargeManage = lazy(() => import('../pages/Settings/Surcharges'));
+const ApiKeysManage = lazy(() => import('../pages/Settings/ApiKeys'));
+const IntegrationsPage = lazy(() => import('../pages/Settings/Integrations'));
+const CustomerPortal = lazy(() => import('../pages/Portal'));
+const PdaWorkbench = lazy(() => import('../pages/PDA'));
 
 export interface RouteConfig {
   path: string;
@@ -66,20 +59,17 @@ export interface RouteConfig {
   element?: React.ReactNode;
   icon?: React.ReactNode;
   hideInMenu?: boolean;
-  routes?: RouteConfig[]; // Used to construct ProLayout menu
+  routes?: RouteConfig[];
 }
 
-// Map literal routes to components for rendering in Tabs
 export const routeElements: Record<string, React.ReactNode> = {
   '/dashboard': <Dashboard />,
   '/customer/list': <CustomerList />,
   '/customer/account-flow': <AccountFlow />,
-  '/customer/credit-apply': <CreditApply />,
   '/inbound/receiving': <ReceivingList />,
   '/inbound/receiving/add': <ReceivingWorkbench />,
   '/inbound/putaway': <PutawayWorkbench />,
   '/inbound/putaway/diff': <PutawayDiff />,
-  '/inbound/claim': <ClaimManage />,
   '/outbound/picking': <PickingList />,
   '/outbound/wave': <WaveManagement />,
   '/outbound/pick-workbench': <PickWorkbench />,
@@ -90,39 +80,33 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/warehouse/inventory': <InventoryQuery />,
   '/warehouse/inventory/check': <InventoryCheck />,
   '/warehouse/location': <LocationMap />,
-  '/warehouse/barcode': <BarcodeGenerator />,
-  '/warehouse/material': <MaterialPackaging />,
   '/transit/list': <TransitList />,
   '/transit/signout': <TransitSignout />,
   '/transit/box-measure': <BoxMeasure />,
-  '/document/order/query': <OrderQuery />,
-  '/document/intercept': <InterceptManage />,
   '/document/return': <ReturnManage />,
-  '/fba/orders': <FBAList />,
-  '/fba/transfer/receiving': <FirstMileReceiving />,
-  '/fba/transfer/signout': <FirstMileSignout />,
   '/product/manage': <ProductManage />,
   '/fee/calculator': <FeeCalculator />,
   '/fee/billing': <BillingDashboard />,
   '/fee/billing/generate': <BillingGeneration />,
-  '/settings/basic': <SystemSettings />,
   '/settings/audit-log': <AuditLog />,
   '/settings/dictionary': <DictionaryManage />,
   '/settings/rate-cards': <RateCardManage />,
   '/settings/users': <UserManage />,
   '/settings/tax-rates': <TaxRateManage />,
   '/settings/surcharges': <SurchargeManage />,
+  '/settings/api-keys': <ApiKeysManage />,
+  '/settings/integrations': <IntegrationsPage />,
+  '/portal': <CustomerPortal />,
+  '/pda': <PdaWorkbench />,
+  '/warehouse/replenishment': <ReplenishmentPage />,
   '/exception/center': <ExceptionCenter />,
   '/warehouse/inventory/transactions': <InventoryFlow />,
 };
 
-// Menu structure definition (3 levels)
 export const menuRoutes: RouteConfig[] = [
-  {
-    path: '/dashboard',
-    name: '仪表盘',
-    icon: <DashboardOutlined />,
-  },
+  { path: '/dashboard', name: '仪表盘', icon: <DashboardOutlined /> },
+  { path: '/portal', name: '客户门户', icon: <UserOutlined /> },
+  { path: '/pda', name: 'PDA 扫码台', icon: <RocketOutlined /> },
   {
     path: '/base',
     name: '基础档案',
@@ -135,16 +119,13 @@ export const menuRoutes: RouteConfig[] = [
         routes: [
           { path: '/customer/list', name: '客户列表' },
           { path: '/customer/account-flow', name: '账户流水' },
-          { path: '/customer/credit-apply', name: '额度申请' },
         ],
       },
       {
         path: '/base/product',
         name: '产品管理',
         icon: <ShoppingOutlined />,
-        routes: [
-          { path: '/product/manage', name: '产品管理' },
-        ],
+        routes: [{ path: '/product/manage', name: '产品管理' }],
       },
     ],
   },
@@ -162,7 +143,6 @@ export const menuRoutes: RouteConfig[] = [
           { path: '/inbound/receiving/add', name: '收货操作台', hideInMenu: true },
           { path: '/inbound/putaway', name: '上架管理' },
           { path: '/inbound/putaway/diff', name: '上架差异' },
-          { path: '/inbound/claim', name: '认领管理' },
         ],
       },
       {
@@ -174,7 +154,7 @@ export const menuRoutes: RouteConfig[] = [
           { path: '/outbound/wave', name: '波次管理' },
           { path: '/outbound/pick-workbench', name: '拣货操作台', hideInMenu: true },
           { path: '/outbound/packing', name: '按单打包台', hideInMenu: true },
-          { path: '/outbound/shipment/main', name: '出货总单' },
+          { path: '/outbound/shipment/main', name: '承运商交接单' },
           { path: '/outbound/signout', name: '订单签出' },
           { path: '/outbound/exception', name: '出货问题件' },
         ],
@@ -187,9 +167,8 @@ export const menuRoutes: RouteConfig[] = [
           { path: '/warehouse/inventory', name: '库存查询' },
           { path: '/warehouse/inventory/check', name: '盘点作业' },
           { path: '/warehouse/inventory/transactions', name: '库存流水' },
+          { path: '/warehouse/replenishment', name: '动态补货' },
           { path: '/warehouse/location', name: '库位大屏' },
-          { path: '/warehouse/barcode', name: '条码生成' },
-          { path: '/warehouse/material', name: '包材管理' },
         ],
       },
       {
@@ -206,29 +185,13 @@ export const menuRoutes: RouteConfig[] = [
         path: '/biz/document',
         name: '单据管理',
         icon: <FileTextOutlined />,
-        routes: [
-          { path: '/document/order/query', name: '订单查询' },
-          { path: '/document/intercept', name: '拦截管理' },
-          { path: '/document/return', name: '退仓管理' },
-        ],
-      },
-      {
-        path: '/biz/fba',
-        name: 'FBA中转',
-        icon: <AmazonOutlined />,
-        routes: [
-          { path: '/fba/orders', name: 'FBA补单明细' },
-          { path: '/fba/transfer/receiving', name: '头程收货台' },
-          { path: '/fba/transfer/signout', name: '头程签出台' },
-        ],
+        routes: [{ path: '/document/return', name: '退货管理' }],
       },
       {
         path: '/biz/exception',
         name: '异常管理',
         icon: <WarningOutlined />,
-        routes: [
-          { path: '/exception/center', name: '异常中心' },
-        ],
+        routes: [{ path: '/exception/center', name: '异常中心' }],
       },
     ],
   },
@@ -259,20 +222,20 @@ export const menuRoutes: RouteConfig[] = [
         name: '系统管理',
         icon: <SettingOutlined />,
         routes: [
-          { path: '/settings/basic', name: '基础配置' },
           { path: '/settings/audit-log', name: '操作日志' },
           { path: '/settings/dictionary', name: '数据字典' },
           { path: '/settings/rate-cards', name: '价卡管理' },
           { path: '/settings/users', name: '用户管理' },
           { path: '/settings/tax-rates', name: '税率管理' },
           { path: '/settings/surcharges', name: '附加费管理' },
+          { path: '/settings/api-keys', name: 'API 密钥管理' },
+          { path: '/settings/integrations', name: '集成与设备中台' },
         ],
       },
     ],
   },
 ];
 
-// Helper to find a flat route name by path (used for Tab title)
 export const findRouteNameByPath = (path: string, routes: RouteConfig[] = menuRoutes): string => {
   for (const route of routes) {
     if (route.path === path) return route.name;

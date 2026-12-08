@@ -1,9 +1,10 @@
 import React, { useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Popconfirm, message, Drawer, Descriptions, Tag } from 'antd';
+import { Popconfirm, Drawer, Descriptions, Tag } from 'antd';
 import request from '../../utils/request';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
+import { message } from '../../utils/feedback';
 
 type ExceptionStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED' | 'CANCELLED';
 

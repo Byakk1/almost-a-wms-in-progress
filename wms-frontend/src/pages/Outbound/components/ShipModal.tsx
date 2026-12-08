@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, Modal, Select, message } from 'antd';
+import { Form, Input, Modal, Select } from 'antd';
 import request, { isStaleError } from '../../../utils/request';
+import { message } from '../../../utils/feedback';
 
 export interface ShipTarget {
   id: string;

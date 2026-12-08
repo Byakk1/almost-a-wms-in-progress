@@ -2,8 +2,24 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ProTable } from '@ant-design/pro-components';
 import type { ProColumns } from '@ant-design/pro-components';
 import {
-  Drawer, Tabs, Descriptions, Tag, Space, Button, Form, Select, InputNumber,
-  Input, Modal, Popconfirm, message, Alert, Empty, Statistic, Row, Col, Card,
+  Drawer,
+  Tabs,
+  Descriptions,
+  Tag,
+  Space,
+  Button,
+  Form,
+  Select,
+  InputNumber,
+  Input,
+  Modal,
+  Popconfirm,
+  Alert,
+  Empty,
+  Statistic,
+  Row,
+  Col,
+  Card,
 } from 'antd';
 import { PlusOutlined, DeleteOutlined, CalculatorOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
@@ -12,6 +28,7 @@ import {
   CHARGE_UNIT_LABEL, MAX_DISCOUNT_RATIO, MIN_DISCOUNT_RATIO, STATUS_COLOR,
   STATUS_LABEL, TIER_BASIS_LABEL, TYPE_COLOR, TYPE_LABEL, bandLabel,
 } from './constants';
+import { message } from '../../../utils/feedback';
 
 interface Props {
   cardId: string | null;
@@ -183,7 +200,7 @@ const RateCardDetail: React.FC<Props> = ({ cardId, onClose, onChanged }) => {
             <Descriptions.Item label="承运商">{card.carrier || '—'}</Descriptions.Item>
             <Descriptions.Item label="生效">{String(card.effectiveAt).slice(0, 10)}</Descriptions.Item>
             <Descriptions.Item label="失效">
-              {card.expiredAt ? String(card.expiredAt).slice(0, 10) : <span className="text-gray-400">长期有效</span>}
+              {card.expiredAt ? String(card.expiredAt).slice(0, 10) : <span className="text-wms-ink-muted">长期有效</span>}
             </Descriptions.Item>
             <Descriptions.Item label="明细条数">{card.itemCount}</Descriptions.Item>
             <Descriptions.Item label="分区行数">{card.zoneCount}</Descriptions.Item>
@@ -230,7 +247,7 @@ const RateCardDetail: React.FC<Props> = ({ cardId, onClose, onChanged }) => {
                     <ProTable
                       columns={[
                         { title: '发货仓', dataIndex: 'origin', width: 140,
-                          render: (_, r) => r.origin || <span className="text-gray-400">（不区分）</span> },
+                          render: (_, r) => r.origin || <span className="text-wms-ink-muted">（不区分）</span> },
                         { title: '目的地邮编/前缀', dataIndex: 'destination', width: 180 },
                         { title: '计费分区', dataIndex: 'zone', width: 140 },
                       ]}
@@ -257,7 +274,7 @@ const RateCardDetail: React.FC<Props> = ({ cardId, onClose, onChanged }) => {
                       >
                         绑定客户
                       </Button>
-                      <span className="text-gray-500 text-xs">
+                      <span className="text-wms-ink-muted text-xs">
                         同一客户匹配到多张卡时，优先级高者胜出；折扣系数按「绑定关系」生效，不影响该客户的其他价卡
                       </span>
                     </Space>
@@ -347,7 +364,7 @@ const RateCardDetail: React.FC<Props> = ({ cardId, onClose, onChanged }) => {
                               <Col span={12}>
                                 <Statistic
                                   title="标准价金额" value={quote.listAmount} precision={2}
-                                  valueStyle={{ color: '#999', textDecoration: Number(quote.discountRatio) === 1 ? 'none' : 'line-through' }}
+                                  valueStyle={{ color: 'var(--wms-ink-muted)', textDecoration: Number(quote.discountRatio) === 1 ? 'none' : 'line-through' }}
                                 />
                               </Col>
                             </Row>
@@ -372,7 +389,7 @@ const RateCardDetail: React.FC<Props> = ({ cardId, onClose, onChanged }) => {
                             {quote.minFeeApplied && (
                               <Descriptions.Item label="提示" span={2}>
                                 <Tag color="gold">已按最低收费计</Tag>
-                                <span className="text-xs text-gray-500">最低收费不参与折扣</span>
+                                <span className="text-xs text-wms-ink-muted">最低收费不参与折扣</span>
                               </Descriptions.Item>
                             )}
                             {quote.note && <Descriptions.Item label="备注" span={2}>{quote.note}</Descriptions.Item>}

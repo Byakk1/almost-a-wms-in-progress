@@ -67,6 +67,7 @@ const order = {
         else if (endpoint === '/dashboard/warehouse-utilization') data = emptyCapacity ? { total: 0, occupied: 0, reserved: 0, empty: 0, utilizationRate: 0 } : fixture.capacity;
         else if (endpoint === '/outbound-orders') data = url.searchParams.get('status') === 'PICKED' ? [] : [order];
         else if (endpoint === '/outbound-orders/ui-fixture-order') data = order;
+        else if (endpoint === '/auth/me') data = { id: 'ui-fixture', name: 'UI fixture', role, warehouseId: null };
         else if (['/customers', '/warehouses', '/products', '/receiving-orders', '/putaway-tasks'].includes(endpoint)) data = [];
         else { unexpected.push(endpoint); data = []; }
         return req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 0, data, pagination: { total: Array.isArray(data) ? data.length : 1 } }) });

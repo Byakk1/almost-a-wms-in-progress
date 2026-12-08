@@ -1,20 +1,34 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Alert, Button, Card, Col, DatePicker, Form, InputNumber, Row, Select, Space, Statistic, Table, Tag,
-  Typography, message, theme,
+  Alert,
+  Button,
+  Card,
+  Col,
+  DatePicker,
+  Form,
+  InputNumber,
+  Row,
+  Select,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+  theme,
 } from 'antd';
-import { FileTextOutlined, PlusOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { FileTextOutlined, PlusOutlined, DeleteOutlined, ThunderboltOutlined, CameraOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { useCan } from '../../../router/permissions';
 import BillDetailDrawer from '../../Billing/BillDetailDrawer';
 import {
   STATUS_COLOR, STATUS_LABEL, errMsg, fmtDay, fmtMoney, generateBill, httpStatus, listBills,
-  listCustomerOptions, toNum,
+  listCustomerOptions, listStorageSnapshots, runStorageSnapshot, toNum,
 } from '../../Billing/api';
-import type { Bill, BillDetail, CustomerOption } from '../../Billing/api';
+import type { Bill, BillDetail, CustomerOption, StorageSnapshotDay } from '../../Billing/api';
+import { message } from '../../../utils/feedback';
 
 // Codes the finance user may enter as pass-through actuals at generation time.
 // FUEL is the only PASS_THROUGH surcharge at launch (PRD §10 decision 5).
@@ -30,12 +44,17 @@ const BillingGeneration: React.FC = () => {
   const { token } = theme.useToken();
   const actionRef = useRef<ActionType>(null);
   const canGenerate = useCan('bill.generate');
+  const canViewSnapshots = useCan(['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE']);
+  const canRunSnapshot = useCan(['SUPER_ADMIN', 'WAREHOUSE_ADMIN']);
   const [form] = Form.useForm<GenForm>();
   const [customers, setCustomers] = useState<CustomerOption[]>([]);
   const [generating, setGenerating] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<{ id: string; initial: BillDetail | null } | null>(null);
   const [loaded, setLoaded] = useState<Bill[]>([]);
+  const [snapshots, setSnapshots] = useState<StorageSnapshotDay[]>([]);
+  const [loadingSnaps, setLoadingSnaps] = useState(false);
+  const [runningSnap, setRunningSnap] = useState(false);
 
   const watchedCustomer = Form.useWatch('customerId', form);
   const watchedPeriod = Form.useWatch('period', form);
@@ -45,11 +64,50 @@ const BillingGeneration: React.FC = () => {
     listCustomerOptions().then(setCustomers).catch(() => {});
   }, []);
 
+  const loadSnapshots = useCallback(async (period: string) => {
+    if (!canViewSnapshots) return;
+    setLoadingSnaps(true);
+    try {
+      const res = await listStorageSnapshots(period);
+      setSnapshots(res?.data ?? []);
+    } catch {
+      setSnapshots([]);
+    } finally {
+      setLoadingSnaps(false);
+    }
+  }, [canViewSnapshots]);
+
   // The list under the form follows the form's customer/period so the user sees
   // the bill they are about to create (or the one that already exists).
   useEffect(() => {
     actionRef.current?.reload();
-  }, [watchedCustomer, periodStr]);
+    if (periodStr) void loadSnapshots(periodStr);
+  }, [watchedCustomer, periodStr, loadSnapshots]);
+
+  const handleRunSnapshot = async () => {
+    setRunningSnap(true);
+    try {
+      const res = await runStorageSnapshot();
+      const d = res?.data;
+      if (d?.taken) {
+        message.success(`今日快照 ${d.snapshotDate} 已采集（${d.rowCount} 行）`);
+      } else {
+        message.info(`今日快照 ${d?.snapshotDate ?? ''} 已存在（${d?.rowCount ?? 0} 行）`);
+      }
+      if (periodStr) await loadSnapshots(periodStr);
+    } catch (e: any) {
+      message.error(errMsg(e));
+    } finally {
+      setRunningSnap(false);
+    }
+  };
+
+  const snapSummary = useMemo(() => {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const taken = snapshots.filter((d) => d.taken).length;
+    const pastMissing = snapshots.filter((d) => !d.taken && d.date < todayUtc).length;
+    return { taken, total: snapshots.length, pastMissing, todayUtc };
+  }, [snapshots]);
 
   const customerOptions = useMemo(
     () => customers.map((c) => ({ value: c.id, label: c.code ? `${c.code} · ${c.name}` : c.name })),
@@ -162,6 +220,47 @@ const BillingGeneration: React.FC = () => {
         </Col>
       </Row>
 
+      {canViewSnapshots && periodStr && (
+        <Card
+          size="small"
+          className="shadow-sm mb-4"
+          loading={loadingSnaps && snapshots.length === 0}
+          title={
+            <Space wrap>
+              <CameraOutlined style={{ color: token.colorPrimary }} />
+              <span>仓储日快照覆盖 · {periodStr}</span>
+              <Tag color="blue" className="num">已拍 {snapSummary.taken} / {snapSummary.total} 天</Tag>
+              {snapSummary.pastMissing > 0 && (
+                <Tag color="error" className="num">过去缺拍 {snapSummary.pastMissing} 天</Tag>
+              )}
+            </Space>
+          }
+          extra={canRunSnapshot && (
+            <Button size="small" icon={<CameraOutlined />} loading={runningSnap} onClick={handleRunSnapshot}>
+              立即补拍今日快照
+            </Button>
+          )}
+        >
+          <div className="flex flex-wrap gap-1">
+            {snapshots.map((d) => {
+              const dayNum = d.date.slice(8, 10);
+              const color = d.taken ? 'success' : d.date < snapSummary.todayUtc ? 'error' : 'default';
+              return (
+                <Tag
+                  key={d.date}
+                  color={color}
+                  title={d.taken ? `${d.date}：已拍 ${d.rowCount ?? 0} 行` : `${d.date}：未拍`}
+                  style={{ marginInlineEnd: 0, minWidth: 34, textAlign: 'center' }}
+                  className="num"
+                >
+                  {dayNum}
+                </Tag>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
       <Card
         size="small"
         className="shadow-sm mb-4"
@@ -209,9 +308,9 @@ const BillingGeneration: React.FC = () => {
             {(fields, { add, remove }) => (
               <>
                 <Space className="mb-2" align="baseline">
-                  <Typography.Text strong>实报实销金额</Typography.Text>
+                  <Typography.Text strong>实报实销金额（每单均摊）</Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    可选。燃油等按承运商账单实报实销的附加费，若已知金额可在此填写；留空则账单生成为「待确认」，之后再补录。
+                    可选。填写每单均摊的实报实销金额（系统将按「单笔均摊金额 × 本月出库笔数」汇总并计税）；留空则账单生成为「待确认」，之后再补录。
                   </Typography.Text>
                 </Space>
                 <Table
@@ -230,7 +329,7 @@ const BillingGeneration: React.FC = () => {
                       ),
                     },
                     {
-                      title: '金额', width: 200,
+                      title: '每单均摊金额', width: 200,
                       render: (_: unknown, f: any) => (
                         <Form.Item
                           name={[f.name, 'amount']} style={{ margin: 0 }}

@@ -1,7 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Dropdown, Popconfirm, message, Drawer, Descriptions, Table, Spin, Empty, Button, Modal, Form, Select, InputNumber, Input, Space, Divider } from 'antd';
+import { Dropdown, Popconfirm, Drawer, Descriptions, Table, Spin, Empty, Button, Modal, Form, Select, InputNumber, Input, Space, Divider } from 'antd';
 import { MoreOutlined } from '@ant-design/icons';
 import request, { isStaleError } from '../../utils/request';
 import { canDoAction, useRole } from '../../router/permissions';
@@ -12,6 +12,7 @@ import ResolveExceptionModal, { type ResolveTarget } from './components/ResolveE
 import { UI_STALE_NOTE, type OrderDetail } from './components/types';
 import Authorized from '../../components/Authorized';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
+import { message } from '../../utils/feedback';
 
 type OutboundStatus =
   | 'PENDING'
@@ -56,6 +57,7 @@ const EXCEPTION: RowAction = { key: 'exception', label: '标记异常', modal: '
 // OutboundException.type is free text and is shown as stored, so these are the
 // words staff already use rather than codes.
 const EXCEPTION_TYPES = ['缺货', '破损', '地址错误', '其他'];
+const POST_SHIP_EXCEPTION_TYPES = ['丢件', '破损', '物流退回', '地址错误', '其他'];
 
 // Mirrors backend OUTBOUND_TRANSITIONS — list-page actions only. Scanning, weighing,
 // shipping and exception handling open a modal in place, so the list keeps its filters.
@@ -67,7 +69,7 @@ const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
   PICKED: [{ key: 'start-packing', label: '开始打包', endpoint: 'start-packing', modal: 'pack', perm: 'outbound.pack' }, EXCEPTION],
   PACKING: [{ key: 'pack', label: '打包', modal: 'pack', perm: 'outbound.pack' }, EXCEPTION],
   PACKED: [{ key: 'ship', label: '签出发货', modal: 'ship', perm: 'outbound.ship' }, EXCEPTION],
-  SHIPPED: [{ key: 'sign', label: '物流确认', endpoint: 'sign', perm: 'outbound.sign' }],
+  SHIPPED: [{ key: 'sign', label: '物流确认', endpoint: 'sign', perm: 'outbound.sign' }, EXCEPTION],
   EXCEPTION: [{ key: 'resolve', label: '处理', modal: 'resolve', perm: 'outbound.exceptionResolve' }, CANCEL],
 };
 
@@ -153,7 +155,13 @@ const DETAIL_GROUPS: Array<{ title: string; fields: Array<{ key: string; label: 
     fields: [
       { key: 'pickingType', label: '拣货类型' },
       { key: 'submittedAt', label: '提交时间' },
+      { key: 'allocatedAt', label: '分配时间' },
+      { key: 'pickingStartedAt', label: '开始拣货' },
+      { key: 'pickedAt', label: '拣货完成' },
+      { key: 'packingStartedAt', label: '开始打包' },
+      { key: 'packedAt', label: '打包完成' },
       { key: 'shippedAt', label: '出库时间' },
+      { key: 'signedAt', label: '物流签收' },
       { key: 'cancelledAt', label: '取消时间' },
       { key: 'exceptionReason', label: '异常原因' },
       { key: 'cancelResult', label: '取消结果' },
@@ -332,22 +340,23 @@ const BulkImportModal: React.FC<{ open: boolean; onClose: () => void; onSuccess:
 
   return (
     <Modal title="批量导入出库单 (JSON)" open={open} onOk={handleOk} confirmLoading={submitting} onCancel={close} width={680} okText="导入" destroyOnHidden>
-      <div className="text-sm mb-2" style={{ color: '#888' }}>
+      <div className="text-sm mb-2 text-wms-ink-secondary">
         粘贴出库单 JSON：数组 [&#123;...&#125;] 或 &#123;"orders":[...]&#125;。每单需含 customerId / warehouseId / items[]（productId + requiredQty）。
       </div>
       <Input.TextArea
         rows={10}
         value={text}
         onChange={(e) => setText(e.target.value)}
+        className="wms-mono"
         placeholder={'[{"customerId":"...","warehouseId":"...","items":[{"productId":"...","requiredQty":1}]}]'}
       />
       {result && (
         <div className="mt-3">
-          <div>
+          <div className="wms-mono text-xs text-wms-ink">
             成功 {result.created} / {result.total}；单号：{result.orderNos?.join(', ') || '-'}
           </div>
           {result.errors?.length > 0 && (
-            <ul className="mt-1" style={{ color: '#cf1322' }}>
+            <ul className="mt-1 text-wms-exception">
               {result.errors.map((e, i) => (
                 <li key={i}>{e}</li>
               ))}
@@ -442,7 +451,7 @@ const OutboundList: React.FC = () => {
         // The list has no exception ids; the detail lists this order's exceptions.
         const res: any = await request.get(`/outbound-orders/${row.id}`);
         const open = (res?.data as OrderDetail | undefined)?.exceptions?.find((e) => e.status === 'OPEN');
-        if (open) setResolving({ exceptionId: open.id, orderNo: row.orderNo });
+        if (open) setResolving({ exceptionId: open.id, orderNo: row.orderNo, stage: open.stage });
         else { message.info(UI_STALE_NOTE); reload(); }
       }
     } catch (err) {
@@ -703,7 +712,7 @@ const OutboundList: React.FC = () => {
       <ReasonModal
         open={!!exceptionFor}
         title={exceptionFor ? `标记异常 ${exceptionFor.orderNo}` : '标记异常'}
-        types={EXCEPTION_TYPES}
+        types={exceptionFor?.status === 'SHIPPED' ? POST_SHIP_EXCEPTION_TYPES : EXCEPTION_TYPES}
         typeLabel="异常类型"
         label="异常说明（选填）"
         onSubmit={submitException}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Modal, Select, Space, message } from 'antd';
+import { Form, Input, InputNumber, Modal, Radio, Select, Space } from 'antd';
 import request from '../../../utils/request';
+import { message } from '../../../utils/feedback';
 
 type Option = { label: string; value: string };
 
@@ -59,12 +60,23 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
 
   return (
     <Modal title="新建收货单" open={open} onOk={submit} confirmLoading={submitting} onCancel={onClose} width={720} destroyOnHidden>
-      <Form form={form} layout="vertical" preserve={false} initialValues={{ items: [{}] }}>
+      <Form form={form} layout="vertical" preserve={false} initialValues={{ items: [{}], storageType: 'DROPSHIP' }}>
         <Form.Item name="customerId" label="客户" rules={[{ required: true, message: '请选择客户' }]}>
           <Select aria-label="Customer" showSearch optionFilterProp="label" options={customers} placeholder="选择客户" onChange={onCustomerChange} />
         </Form.Item>
         <Form.Item name="warehouseId" label="海外仓" rules={[{ required: true, message: '请选择仓库' }]}>
           <Select aria-label="Warehouse" showSearch optionFilterProp="label" options={warehouses} placeholder="选择仓库" />
+        </Form.Item>
+        <Form.Item
+          name="storageType"
+          label="业务线"
+          extra="决定这批货在库期间按哪张仓租价卡计费，建单后不可更改"
+          rules={[{ required: true, message: '请选择业务线' }]}
+        >
+          <Radio.Group
+            aria-label="Storage service line"
+            options={[{ value: 'DROPSHIP', label: '一件代发' }, { value: 'FBA', label: 'FBA转运' }]}
+          />
         </Form.Item>
         <Form.Item name="trackingNo" label="入库物流单号（选填）">
           <Input aria-label="Inbound tracking number" />

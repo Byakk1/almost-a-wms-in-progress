@@ -1,8 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card, Row, Col, Input, Button, Table, Tag, Alert,
-  Space, Statistic, Divider, message, Badge, Result, theme, Spin,
+  Card,
+  Row,
+  Col,
+  Input,
+  Button,
+  Table,
+  Tag,
+  Alert,
+  Space,
+  Statistic,
+  Divider,
+  Badge,
+  Result,
+  theme,
+  Spin,
 } from 'antd';
 import {
   ScanOutlined, CheckCircleOutlined, SendOutlined,
@@ -11,6 +24,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
+import { message } from '../../../utils/feedback';
 
 // Row from GET /outbound-orders — the service spreads the whole OutboundOrder,
 // so the fulfillment fields (trackingNo / carrier / weights) come through.
@@ -83,7 +97,7 @@ const OrderSignout: React.FC = () => {
     scanRef.current?.focus();
   }, [loadQueue]);
 
-  const handleScan = (val: string) => {
+  const handleScan = async (val: string) => {
     const v = val.trim();
     if (!v) return;
 
@@ -94,7 +108,18 @@ const OrderSignout: React.FC = () => {
       return;
     }
 
-    const order = queue.find((o) => o.trackingNo === v);
+    let order = queue.find((o) => o.trackingNo === v);
+    if (!order) {
+      try {
+        const res: any = await request.get('/outbound-orders', {
+          params: { status: 'SHIPPED', trackingNo: v, pageSize: 10 },
+        });
+        const rows: OutboundRow[] = res?.data ?? [];
+        order = rows.find((o) => o.trackingNo === v);
+      } catch {
+        // ignore lookup failure, fall through to not found message
+      }
+    }
     if (!order) {
       setLastStatus('error');
       setLastMsg(`❌ 未匹配到待签出订单：${v}（仅「已发货」状态可签出）`);
@@ -128,22 +153,28 @@ const OrderSignout: React.FC = () => {
       return;
     }
     setSubmitting(true);
-    // The endpoint signs one order at a time, so the batch is submitted
-    // sequentially and the result reports how many actually succeeded.
+    // The endpoint signs one order at a time; submit sequentially and retain any failures.
     let ok = 0;
+    const failedItems: SignoutItem[] = [];
     for (const it of items) {
       try {
         await request.post(`/outbound-orders/${it.id}/sign`);
         ok += 1;
       } catch {
-        // interceptor already surfaced the reason for this order
+        failedItems.push(it);
       }
     }
     setSignedCount(ok);
     setSubmitting(false);
-    if (ok > 0) {
+    if (failedItems.length === 0 && ok > 0) {
       setSubmitted(true);
       loadQueue();
+    } else {
+      setItems(failedItems);
+      if (ok > 0) {
+        message.warning(`部分签出完成：成功 ${ok} 件，失败 ${failedItems.length} 件（失败单据仍保留在列表中）`);
+        loadQueue();
+      }
     }
   };
 
@@ -155,16 +186,16 @@ const OrderSignout: React.FC = () => {
   const columns = [
     {
       title: '面单号', dataIndex: 'trackingNo', width: 190,
-      render: (v: string) => <code className="text-xs bg-slate-100 px-1 rounded">{v}</code>,
+      render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code>,
     },
-    { title: '订单号', dataIndex: 'orderNo', width: 170 },
+    { title: '订单号', dataIndex: 'orderNo', width: 170, render: (v: string) => <span className="wms-mono font-medium">{v}</span> },
     { title: '客户', dataIndex: 'customerName', ellipsis: true },
     { title: '承运商', dataIndex: 'carrier', width: 130 },
     {
       title: '重量(kg)', dataIndex: 'weight', width: 100,
-      render: (v: number) => (v ? v.toFixed(3) : '—'),
+      render: (v: number) => <span className="wms-mono">{v ? v.toFixed(3) : '—'}</span>,
     },
-    { title: '扫描时间', dataIndex: 'scannedAt', width: 100 },
+    { title: '扫描时间', dataIndex: 'scannedAt', width: 100, render: (v: string) => <span className="wms-mono text-xs text-wms-ink-muted">{v}</span> },
     {
       title: '状态', width: 90,
       render: () => <Tag color="processing" icon={<CheckCircleOutlined />}>待提交</Tag>,
@@ -226,10 +257,11 @@ const OrderSignout: React.FC = () => {
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
               placeholder="扫描包裹面单号 / Enter 确认"
-              prefix={<ScanOutlined className="text-gray-400" />}
+              prefix={<ScanOutlined className="text-wms-accent" />}
               autoFocus
               allowClear
-              style={{ fontSize: 16 }}
+              className="wms-mono"
+              style={{ fontSize: 15 }}
             />
             {lastStatus !== 'idle' && (
               <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />
@@ -244,7 +276,7 @@ const OrderSignout: React.FC = () => {
               </Col>
             </Row>
             <Divider />
-            <div className="mb-3 text-center text-xs text-slate-400">
+            <div className="mb-3 text-center text-xs text-wms-ink-muted wms-mono">
               <Spin spinning={loadingQueue} size="small">
                 待签出队列：{queue.length} 单
               </Spin>
@@ -257,12 +289,12 @@ const OrderSignout: React.FC = () => {
               loading={submitting}
               disabled={items.length === 0 || !canSign}
               onClick={handleSubmit}
-              style={{ height: 48 }}
+              style={{ height: 46 }}
             >
               完成签出 ({items.length} 件)
             </Button>
             {!canSign && (
-              <div className="mt-2 text-center text-xs text-slate-400">仅管理员可执行签出</div>
+              <div className="mt-2 text-center text-xs text-wms-ink-muted">仅管理员可执行签出</div>
             )}
           </Card>
         </Col>
@@ -281,10 +313,9 @@ const OrderSignout: React.FC = () => {
                 清空
               </Button>
             )}
-            className="shadow-sm"
           >
             {items.length === 0 ? (
-              <div className="text-center py-16 text-gray-400">
+              <div className="text-center py-16 text-wms-ink-muted">
                 <SendOutlined style={{ fontSize: 48, opacity: 0.25 }} />
                 <p className="mt-3">请扫描包裹面单号开始签出</p>
                 <p className="text-xs mt-1">

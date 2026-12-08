@@ -50,7 +50,7 @@ const InventoryFlow: React.FC = () => {
     }
     setSearching(true);
     try {
-      const res: any = await request.get('/products', { params: { name: kw, pageSize: 20 } });
+      const res: any = await request.get('/products', { params: { keyword: kw, pageSize: 20 } });
       const rows = res?.data ?? [];
       setProductOpts(rows.map((p: any) => ({ value: p.id, label: `${p.sku}${p.name ? ` · ${p.name}` : ''}` })));
     } catch {

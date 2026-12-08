@@ -1,8 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card, Row, Col, Input, Button, Table, Tag, Alert, Select, Empty,
-  Space, Statistic, Divider, message, Progress, theme,
+  Card,
+  Row,
+  Col,
+  Input,
+  Button,
+  Table,
+  Tag,
+  Alert,
+  Select,
+  Empty,
+  Space,
+  Statistic,
+  Divider,
+  Progress,
+  Popconfirm,
+  theme,
 } from 'antd';
 import {
   ScanOutlined, CheckCircleOutlined, SaveOutlined,
@@ -11,6 +25,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
+import { message } from '../../../utils/feedback';
 
 // GET /receiving-orders/:id returns the order with items -> product joined.
 interface ReceivingItem {
@@ -170,12 +185,12 @@ const ReceivingWorkbench: React.FC = () => {
 
   const columns = [
     { title: 'SKU', dataIndex: ['product', 'sku'], width: 150,
-      render: (v: string) => <code className="text-xs bg-slate-100 px-1 rounded">{v}</code> },
+      render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code> },
     { title: '商品名称', dataIndex: ['product', 'name'], ellipsis: true },
-    { title: '条码', dataIndex: ['product', 'barcode'], width: 140, render: (v?: string) => v || '—' },
-    { title: '预期', dataIndex: 'expectedQty', width: 70 },
+    { title: '条码', dataIndex: ['product', 'barcode'], width: 145, render: (v?: string) => <span className="wms-mono text-wms-ink-secondary">{v || '—'}</span> },
+    { title: '预期', dataIndex: 'expectedQty', width: 70, render: (v: number) => <span className="wms-mono">{v}</span> },
     { title: '已收', dataIndex: 'receivedQty', width: 70,
-      render: (v: number) => <span style={{ fontWeight: 600 }}>{v}</span> },
+      render: (v: number) => <span className="wms-mono font-semibold text-wms-accent">{v}</span> },
     {
       title: '进度', width: 150,
       render: (_: any, r: ReceivingItem) => (
@@ -211,11 +226,10 @@ const ReceivingWorkbench: React.FC = () => {
         <Col xs={24} lg={8}>
           <Card
             title={<Space><ScanOutlined style={{ color: token.colorPrimary }} /><span>扫码收货</span></Space>}
-            className="shadow-sm"
-            style={{ position: 'sticky', top: 80 }}
+            style={{ position: 'sticky', top: 16 }}
           >
             <div className="mb-3">
-              <div className="text-xs text-slate-500 mb-1">收货单（仅验收中 / 收货中可扫描）</div>
+              <div className="text-xs text-wms-ink-secondary mb-1.5 font-medium">收货单（仅验收中 / 收货中可扫描）</div>
               <Select
                 allowClear
                 showSearch
@@ -238,10 +252,11 @@ const ReceivingWorkbench: React.FC = () => {
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
               placeholder="扫描条码 / SKU 后按 Enter"
-              prefix={<ScanOutlined className="text-gray-400" />}
+              prefix={<ScanOutlined className="text-wms-accent" />}
               disabled={!order || !canReceive}
               allowClear
-              style={{ fontSize: 16 }}
+              className="wms-mono"
+              style={{ fontSize: 15 }}
             />
             {lastStatus !== 'idle' && (
               <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />
@@ -263,24 +278,47 @@ const ReceivingWorkbench: React.FC = () => {
               </div>
             )}
 
-            <Button
-              type="primary"
-              block
-              size="large"
-              className="mt-4"
-              icon={<SaveOutlined />}
-              loading={completing}
-              disabled={!order || !allReceived || !canReceive || order.status === 'COMPLETED'}
-              onClick={handleComplete}
-              style={{ height: 48 }}
-            >
-              完成收货
-            </Button>
-            {order && !allReceived && (
-              <div className="mt-2 text-center text-xs text-slate-400">全部 SKU 收齐后方可完成</div>
+            {order && totalReceived > 0 && totalReceived < totalExpected && order.status === 'RECEIVING' && canReceive ? (
+              <Popconfirm
+                title="尚有商品未收齐，确定按实收数量完成收货并生成上架任务吗？"
+                okText="确认完成"
+                cancelText="继续收货"
+                onConfirm={handleComplete}
+              >
+                <Button
+                  type="primary"
+                  block
+                  size="large"
+                  className="mt-4"
+                  icon={<SaveOutlined />}
+                  loading={completing}
+                  style={{ height: 46 }}
+                >
+                  完成收货（部分实收）
+                </Button>
+              </Popconfirm>
+            ) : (
+              <Button
+                type="primary"
+                block
+                size="large"
+                className="mt-4"
+                icon={<SaveOutlined />}
+                loading={completing}
+                disabled={!order || totalReceived <= 0 || !canReceive || order.status !== 'RECEIVING'}
+                onClick={handleComplete}
+                style={{ height: 46 }}
+              >
+                完成收货
+              </Button>
+            )}
+            {order && order.status !== 'RECEIVING' && !allReceived && (
+              <div className="mt-2 text-center text-xs text-wms-ink-muted">
+                {order.status === 'CHECKING' ? '请先至少扫码实收 1 件商品' : '当前状态不可重复完成收货'}
+              </div>
             )}
             {!canReceive && (
-              <div className="mt-2 text-center text-xs text-slate-400">当前角色无收货权限</div>
+              <div className="mt-2 text-center text-xs text-wms-ink-muted">当前角色无收货权限</div>
             )}
           </Card>
         </Col>
@@ -290,11 +328,10 @@ const ReceivingWorkbench: React.FC = () => {
             title={
               <Space>
                 <InboxOutlined style={{ color: token.colorPrimary }} />
-                <span>{order ? `${order.receivingNo} 商品明细` : '商品明细'}</span>
+                <span className="wms-mono">{order ? `${order.receivingNo} 商品明细` : '商品明细'}</span>
                 {order && <Tag>{order.items.length} SKU</Tag>}
               </Space>
             }
-            className="shadow-sm"
           >
             {!order ? (
               <div className="py-16">
@@ -308,7 +345,7 @@ const ReceivingWorkbench: React.FC = () => {
                 rowKey="id"
                 pagination={false}
                 scroll={{ y: 520 }}
-                rowClassName={(r) => (r.receivedQty >= r.expectedQty ? 'bg-green-50' : '')}
+                rowClassName={(r) => (r.receivedQty >= r.expectedQty ? 'wms-row-success' : '')}
               />
             )}
           </Card>

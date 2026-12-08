@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import type { MenuProps } from 'antd';
-import { Tabs, Dropdown } from 'antd';
+import { Tabs, Dropdown, Spin } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTabStore } from '../store/tabs';
 import { routeElements, findRouteNameByPath } from '../router/routes';
@@ -194,7 +194,11 @@ const TabLayout: React.FC = () => {
                 {/* Find the corresponding element for the tab's path (RBAC-guarded for direct/typed access) */}
                 {!canAccessPath(tab.path, role)
                   ? <NoPermission />
-                  : routeElements[tab.path] || <div className="p-8 text-center text-gray-500">页面未找到 404</div>}
+                  : (
+                    <Suspense fallback={<div className="p-8 text-center"><Spin /></div>}>
+                      {routeElements[tab.path] || <div className="p-8 text-center text-gray-500">页面未找到 404</div>}
+                    </Suspense>
+                  )}
               </div>
             ),
             closable: true,

@@ -8,7 +8,7 @@
 // server shows up as a tsc error rather than an empty column.
 import request from '../../utils/request';
 
-export type BillStatus = 'unpaid' | 'paid';
+export type BillStatus = 'unpaid' | 'partially_paid' | 'paid';
 
 // kind=null is a pre-E4 row; the UI treats it as BASE (PRD §5.1).
 export type BillItemKind = 'BASE' | 'SURCHARGE' | 'TAX' | 'UNPRICED' | null;
@@ -31,6 +31,7 @@ export interface Bill {
   customer?: { code: string; name: string } | null;
   period: string; // 'YYYY-MM'
   amount: number | string; // Prisma Decimal serialises as a string
+  paidAmount?: number | string; // Exact settled amount persisted on CustomerBill
   status: BillStatus;
   dueDate: string | null;
   paidAt: string | null;
@@ -71,7 +72,7 @@ export interface ListBillsParams {
 
 export interface Actual { code: string; amount: number }
 
-export type ConfirmationCode = 'EXPORT_ZERO_RATED' | 'TAX_REVIEW_ACCEPTED';
+export type ConfirmationCode = 'EXPORT_ZERO_RATED' | 'TAX_REVIEW_ACCEPTED' | 'STORAGE_GAPS_ACCEPTED';
 
 export interface CustomerOption { id: string; code: string; name: string }
 
@@ -81,11 +82,19 @@ export interface CustomerOption { id: string; code: string; name: string }
 export const CONFIRMATION_TRIGGERS: { code: ConfirmationCode; needle: string; label: string }[] = [
   { code: 'EXPORT_ZERO_RATED', needle: '出口零税率', label: '已复核出口零税率（EXPORT_ZERO_RATED）' },
   { code: 'TAX_REVIEW_ACCEPTED', needle: '无法识别', label: '已确认目的地省份无法识别、该单按未计税处理（TAX_REVIEW_ACCEPTED）' },
+  { code: 'STORAGE_GAPS_ACCEPTED', needle: '仓储费缺少库存快照', label: '已确认缺少库存快照的日期不计仓储费（STORAGE_GAPS_ACCEPTED）' },
 ];
 
 export const toNum = (v: number | string | null | undefined): number => {
   const n = Number(v ?? 0);
   return Number.isFinite(n) ? n : 0;
+};
+
+/** Exact unpaid remainder on a bill (full amount if unpaid, amount - paidAmount if partially_paid, 0 if paid). */
+export const remainingAmount = (b: Pick<Bill, 'amount' | 'paidAmount' | 'status'> | null | undefined): number => {
+  if (!b || b.status === 'paid') return 0;
+  const diff = toNum(b.amount) - toNum(b.paidAmount);
+  return Math.max(0, Math.round((diff + Number.EPSILON) * 100) / 100);
 };
 
 // Two-decimal money text with thousands separators; no currency sign — the bill
@@ -97,8 +106,16 @@ export const fmtDay = (v: string | null | undefined): string => (v ? String(v).s
 export const fmtTime = (v: string | null | undefined): string =>
   (v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—');
 
-export const STATUS_LABEL: Record<BillStatus, string> = { unpaid: '待付款', paid: '已结清' };
-export const STATUS_COLOR: Record<BillStatus, string> = { unpaid: 'warning', paid: 'success' };
+export const STATUS_LABEL: Record<BillStatus, string> = {
+  unpaid: '待付款',
+  partially_paid: '部分已付',
+  paid: '已结清',
+};
+export const STATUS_COLOR: Record<BillStatus, string> = {
+  unpaid: 'warning',
+  partially_paid: 'processing',
+  paid: 'success',
+};
 
 export const KIND_LABEL: Record<Exclude<BillItemKind, null>, string> = {
   BASE: '基础费用',
@@ -147,6 +164,26 @@ export async function listCustomerOptions(): Promise<CustomerOption[]> {
   // (CustomersService.toApiRow). Reading `c.code` here rendered every picker
   // option as name-only — caught by the E4 browser verification, not by tsc.
   return (res?.data ?? []).map((c: any) => ({ id: c.id, code: c.customerCode ?? c.code ?? '', name: c.name ?? '' }));
+}
+
+export interface StorageSnapshotDay {
+  date: string;
+  taken: boolean;
+  rowCount: number | null;
+}
+
+export interface StorageSnapshotRunResult {
+  snapshotDate: string;
+  taken: boolean;
+  rowCount: number;
+}
+
+export async function listStorageSnapshots(period: string): Promise<OneEnvelope<StorageSnapshotDay[]>> {
+  return request.get('/storage-snapshots', { params: { period } }) as unknown as Promise<OneEnvelope<StorageSnapshotDay[]>>;
+}
+
+export async function runStorageSnapshot(): Promise<OneEnvelope<StorageSnapshotRunResult>> {
+  return request.post('/storage-snapshots/run', {}) as unknown as Promise<OneEnvelope<StorageSnapshotRunResult>>;
 }
 
 // The axios interceptor already toasts HTTP errors; this extracts the server's

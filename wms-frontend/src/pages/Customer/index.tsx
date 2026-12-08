@@ -1,9 +1,11 @@
 import React, { useRef } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Button, Dropdown, message } from 'antd';
+import { Button, Dropdown } from 'antd';
 import { PlusOutlined, MoreOutlined } from '@ant-design/icons';
 import request from '../../utils/request';
+import { useCan } from '../../router/permissions';
+import { message } from '../../utils/feedback';
 
 // Types definition based on PRD
 interface CustomerItem {
@@ -21,6 +23,7 @@ interface CustomerItem {
 
 const CustomerList: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
+  const canWrite = useCan('customer.write');
 
   const fetchCustomers = async (params: any) => {
     const page = params.current || 1;
@@ -111,7 +114,7 @@ const CustomerList: React.FC = () => {
       valueType: 'option',
       width: 150,
       render: (_, record) => [
-        <a key="edit" className="text-primary hover:text-primary-light">编辑</a>,
+        ...(canWrite ? [<a key="edit" className="text-primary hover:text-primary-light">编辑</a>] : []),
         <a key="view" className="text-secondary hover:text-blue-400">详情</a>,
         <Dropdown
           key="more"
@@ -164,11 +167,15 @@ const CustomerList: React.FC = () => {
         }}
         dateFormatter="string"
         headerTitle="客户信息"
-        toolBarRender={() => [
-          <Button key="button" icon={<PlusOutlined />} type="primary" onClick={() => message.info('打开新增抽屉')}>
-            新增客户
-          </Button>,
-        ]}
+        toolBarRender={() =>
+          canWrite
+            ? [
+                <Button key="button" icon={<PlusOutlined />} type="primary" onClick={() => message.info('打开新增抽屉')}>
+                  新增客户
+                </Button>,
+              ]
+            : []
+        }
       />
     </PageContainer>
   );

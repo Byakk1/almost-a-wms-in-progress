@@ -1,15 +1,29 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card, Row, Col, Input, Button, Table, Tag, Alert,
-  Space, Select, Statistic, Divider, message, Badge, Progress
+  Card,
+  Row,
+  Col,
+  Input,
+  InputNumber,
+  Button,
+  Table,
+  Tag,
+  Alert,
+  Space,
+  Select,
+  Statistic,
+  Divider,
+  Badge,
+  Progress,
 } from 'antd';
 import {
   ScanOutlined, CheckCircleOutlined, ArrowUpOutlined,
-  ArrowLeftOutlined, EnvironmentOutlined, SaveOutlined
+  ArrowLeftOutlined, EnvironmentOutlined, SaveOutlined, ExceptionOutlined
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
+import { message } from '../../../utils/feedback';
 
 const { Option } = Select;
 
@@ -39,6 +53,8 @@ interface PutawayItem {
   sku: string;
   productName: string;
   qty: number;
+  actualQty: number;
+  diffReason: string;
   recommendedLocationId: string | null;
   recommendedLocationCode: string | null;
   actualLocationCode: string | null;
@@ -126,6 +142,8 @@ const PutawayWorkbench: React.FC = () => {
       sku: task.sku,
       productName: task.productName,
       qty: task.qty,
+      actualQty: task.qty,
+      diffReason: '',
       recommendedLocationId: task.recommendedLocationId ?? null,
       recommendedLocationCode: task.recommendedLocationCode ?? null,
       actualLocationCode: assignedLoc?.code ?? null,
@@ -153,30 +171,56 @@ const PutawayWorkbench: React.FC = () => {
     );
   };
 
+  const handleActualQtyChange = (itemKey: string, val: number | null) => {
+    const nextQty = typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.trunc(val)) : 0;
+    setItems((prev) =>
+      prev.map((i) => (i.key === itemKey ? { ...i, actualQty: nextQty } : i)),
+    );
+  };
+
+  const handleDiffReasonChange = (itemKey: string, reason: string) => {
+    setItems((prev) =>
+      prev.map((i) => (i.key === itemKey ? { ...i, diffReason: reason } : i)),
+    );
+  };
+
   const handleSubmit = async () => {
     const pending = items.filter((i) => i.status === 'PENDING');
     if (pending.length > 0) {
       message.warning(`还有 ${pending.length} 件商品未分配库位`);
       return;
     }
+    const missingReason = items.find((i) => i.actualQty !== i.qty && !i.diffReason.trim());
+    if (missingReason) {
+      message.warning(`任务 ${missingReason.taskNo} 存在数量差异，请填写差异原因`);
+      return;
+    }
     setIsSubmitting(true);
     let okCount = 0;
+    let diffCount = 0;
     let errCount = 0;
     for (const it of items) {
       if (!it.actualLocationId) continue;
+      const isDiff = it.actualQty !== it.qty;
       try {
         await request.put(`/putaway-tasks/${it.taskId}/putaway`, {
           locationId: it.actualLocationId,
-          qty: it.qty,
+          qty: it.actualQty,
+          ...(isDiff ? { allowDiff: true, diffReason: it.diffReason.trim() } : {}),
         });
         okCount += 1;
+        if (isDiff) diffCount += 1;
       } catch {
         errCount += 1;
       }
     }
     setIsSubmitting(false);
     if (errCount === 0) {
-      message.success(`上架完成！共 ${okCount} 个任务已归位`);
+      message.success(
+        diffCount > 0
+          ? `上架完成！共 ${okCount} 个任务已归位，其中 ${diffCount} 个已自动生成差异复核单`
+          : `上架完成！共 ${okCount} 个任务已归位`,
+      );
     } else {
       message.warning(`完成 ${okCount} / ${items.length}，失败 ${errCount}`);
     }
@@ -197,23 +241,60 @@ const PutawayWorkbench: React.FC = () => {
     {
       title: '任务号',
       dataIndex: 'taskNo',
-      width: 140,
-      render: (v: string) => <code className="text-xs bg-gray-100 px-1 rounded">{v}</code>,
+      width: 145,
+      render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code>,
     },
-    { title: 'SKU', dataIndex: 'sku', width: 110 },
+    { title: 'SKU', dataIndex: 'sku', width: 120, render: (v: string) => <span className="wms-mono font-medium">{v}</span> },
     { title: '商品名称', dataIndex: 'productName', ellipsis: true },
-    { title: '数量', dataIndex: 'qty', width: 60 },
+    { title: '计划数量', dataIndex: 'qty', width: 78, render: (v: number) => <span className="wms-mono font-semibold">{v}</span> },
+    {
+      title: '实收数量 / 差异原因',
+      dataIndex: 'actualQty',
+      width: 195,
+      render: (_: number, record: PutawayItem) => {
+        const diff = record.actualQty - record.qty;
+        return (
+          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+            <Space size={6}>
+              <InputNumber
+                size="small"
+                min={0}
+                precision={0}
+                value={record.actualQty}
+                onChange={(val) => handleActualQtyChange(record.key, val)}
+                style={{ width: 76 }}
+              />
+              {diff !== 0 && (
+                <Tag color={diff > 0 ? 'blue' : 'red'} className="wms-mono">
+                  {diff > 0 ? `+${diff}` : diff}
+                </Tag>
+              )}
+            </Space>
+            {diff !== 0 && (
+              <Input
+                size="small"
+                placeholder="必填：差异原因"
+                maxLength={200}
+                value={record.diffReason}
+                onChange={(e) => handleDiffReasonChange(record.key, e.target.value)}
+                status={!record.diffReason.trim() ? 'error' : undefined}
+              />
+            )}
+          </Space>
+        );
+      },
+    },
     {
       title: '建议库位',
       dataIndex: 'recommendedLocationCode',
       width: 150,
       render: (v: string | null, record: PutawayItem) => {
-        if (!v) return <span className="text-gray-300">—</span>;
+        if (!v) return <span className="text-wms-ink-muted">—</span>;
         const stillEmpty = locations.some((l) => l.id === record.recommendedLocationId);
         const adopted = record.actualLocationId === record.recommendedLocationId;
         return (
           <Space size={4}>
-            <Tag color="blue">{v}</Tag>
+            <Tag color="blue" className="wms-mono">{v}</Tag>
             {!adopted && stillEmpty && (
               <Button
                 type="link"
@@ -234,7 +315,7 @@ const PutawayWorkbench: React.FC = () => {
       width: 180,
       render: (v: string | null, record: PutawayItem) =>
         v ? (
-          <Tag color="success" icon={<CheckCircleOutlined />}>{v}</Tag>
+          <Tag color="success" icon={<CheckCircleOutlined />} className="wms-mono">{v}</Tag>
         ) : (
           <Select
             size="small"
@@ -259,7 +340,7 @@ const PutawayWorkbench: React.FC = () => {
           ? <Tag color="success">已分配</Tag>
           : <Tag color="warning">待分配</Tag>,
     },
-    { title: '扫描时间', dataIndex: 'scannedAt', width: 85 },
+    { title: '扫描时间', dataIndex: 'scannedAt', width: 90, render: (v: string) => <span className="wms-mono text-[12px] text-wms-ink-muted">{v}</span> },
   ];
 
   return (
@@ -268,6 +349,9 @@ const PutawayWorkbench: React.FC = () => {
         title: '上架管理工作台',
         subTitle: `扫描入库商品 SKU，分配仓库库位完成上架（当前 ${pendingTasks.length} 个待上架任务，${locations.length} 个空库位）`,
         extra: [
+          <Button key="diff" icon={<ExceptionOutlined />} onClick={() => navigate('/inbound/putaway/diff')}>
+            上架差异单
+          </Button>,
           <Button key="back" icon={<ArrowLeftOutlined />} onClick={() => navigate('/inbound/receiving')}>
             返回收货列表
           </Button>,
@@ -278,18 +362,16 @@ const PutawayWorkbench: React.FC = () => {
         {/* Left: Scan + Config */}
         <Col xs={24} lg={8}>
           <Card
-            title={<Space><ScanOutlined style={{ color: '#D23148' }} /><span>扫码上架</span></Space>}
-            className="shadow-sm"
-            style={{ position: 'sticky', top: 80 }}
+            title={<Space><ScanOutlined className="text-wms-accent" /><span>扫码上架</span></Space>}
+            style={{ position: 'sticky', top: 16 }}
           >
-            <div className="mb-4 p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <div className="mb-4 p-3 wms-surface-panel">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-medium text-slate-700">快捷上架模式</span>
+                <span className="text-sm font-semibold text-wms-ink">快捷上架模式</span>
                 <Button
                   size="small"
                   type={quickMode ? 'primary' : 'default'}
                   onClick={() => setQuickMode(!quickMode)}
-                  style={quickMode ? { backgroundColor: '#D23148' } : {}}
                 >
                   {quickMode ? '已开启' : '开启'}
                 </Button>
@@ -310,7 +392,7 @@ const PutawayWorkbench: React.FC = () => {
                   ))}
                 </Select>
               )}
-              <p className="text-xs text-slate-400 mt-2">
+              <p className="text-xs text-wms-ink-muted mt-2 mb-0">
                 {quickMode ? '扫码后将自动分配到所选库位' : '开启后可批量分配同一库位'}
               </p>
             </div>
@@ -322,15 +404,16 @@ const PutawayWorkbench: React.FC = () => {
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
               placeholder="扫描商品 SKU / Enter 确认"
-              prefix={<ScanOutlined className="text-gray-400" />}
+              prefix={<ScanOutlined className="text-wms-accent" />}
               autoFocus
               allowClear
-              style={{ fontSize: 16 }}
+              className="wms-mono"
+              style={{ fontSize: 15 }}
             />
 
             {lastStatus !== 'idle' && (
               <Alert
-                className="mt-3 rounded-lg"
+                className="mt-3"
                 type={alertMap[lastStatus]}
                 message={lastMsg}
                 showIcon
@@ -341,17 +424,17 @@ const PutawayWorkbench: React.FC = () => {
 
             <Row gutter={16} className="text-center mb-4">
               <Col span={12}>
-                <Statistic title="已扫任务" value={items.length} valueStyle={{ color: '#D23148', fontSize: 26 }} />
+                <Statistic title="已扫任务" value={items.length} valueStyle={{ color: 'var(--wms-accent)', fontSize: 26 }} />
               </Col>
               <Col span={12}>
-                <Statistic title="已分配" value={doneCount} valueStyle={{ color: '#10b981', fontSize: 26 }} />
+                <Statistic title="已分配" value={doneCount} valueStyle={{ color: 'var(--wms-status-outbound)', fontSize: 26 }} />
               </Col>
             </Row>
 
             {items.length > 0 && (
               <Progress
                 percent={progress}
-                strokeColor={{ '0%': '#D23148', '100%': '#10b981' }}
+                strokeColor="var(--wms-accent)"
                 className="mb-4"
               />
             )}
@@ -364,7 +447,7 @@ const PutawayWorkbench: React.FC = () => {
               loading={isSubmitting}
               onClick={handleSubmit}
               disabled={items.length === 0 || doneCount < items.length}
-              style={{ backgroundColor: '#D23148', height: 48 }}
+              style={{ height: 46 }}
             >
               {doneCount < items.length && items.length > 0
                 ? `还有 ${items.length - doneCount} 件待分配`
@@ -378,9 +461,9 @@ const PutawayWorkbench: React.FC = () => {
           <Card
             title={
               <Space>
-                <ArrowUpOutlined style={{ color: '#D23148' }} />
+                <ArrowUpOutlined className="text-wms-accent" />
                 <span>待上架商品</span>
-                <Badge count={items.filter((i) => i.status === 'PENDING').length} style={{ backgroundColor: '#f97316' }} />
+                <Badge count={items.filter((i) => i.status === 'PENDING').length} color="var(--wms-status-picking)" />
               </Space>
             }
             extra={
@@ -390,11 +473,10 @@ const PutawayWorkbench: React.FC = () => {
                 </Button>
               )
             }
-            className="shadow-sm"
           >
             {items.length === 0 ? (
-              <div className="text-center py-16 text-gray-400">
-                <ArrowUpOutlined style={{ fontSize: 48, opacity: 0.3 }} />
+              <div className="text-center py-16 text-wms-ink-muted">
+                <ArrowUpOutlined style={{ fontSize: 44, opacity: 0.35 }} />
                 <p className="mt-3">
                   {pendingTasks.length === 0
                     ? '当前无待上架任务，请先完成入库收货'
@@ -409,18 +491,18 @@ const PutawayWorkbench: React.FC = () => {
                 rowKey="key"
                 pagination={false}
                 scroll={{ y: 520 }}
-                rowClassName={(r) => (r.status === 'DONE' ? 'bg-green-50' : 'bg-orange-50')}
+                rowClassName={(r) => (r.status === 'DONE' ? 'wms-row-success' : 'wms-row-warning')}
               />
             )}
           </Card>
 
-          <Card size="small" className="mt-3 bg-blue-50 border-blue-200">
+          <Card size="small" className="mt-3">
             <Space wrap>
-              <Tag color="blue">💡 操作提示</Tag>
-              <span className="text-xs text-gray-500">• 仅 EMPTY 状态库位会出现在选择列表</span>
-              <span className="text-xs text-gray-500">• 蓝色"建议库位"由上架策略自动推荐，扫码后自动预填，可点"采用"快速分配</span>
-              <span className="text-xs text-gray-500">• 开启快捷模式可批量上架到同一库位</span>
-              <span className="text-xs text-gray-500">• 所有商品分配库位后方可提交</span>
+              <Tag color="processing">操作提示</Tag>
+              <span className="text-xs text-wms-ink-secondary">• 仅 EMPTY 状态库位会出现在选择列表</span>
+              <span className="text-xs text-wms-ink-secondary">• “建议库位”由上架策略自动推荐，扫码后自动预填，可点“采用”快速分配</span>
+              <span className="text-xs text-wms-ink-secondary">• 开启快捷模式可批量上架到同一库位</span>
+              <span className="text-xs text-wms-ink-secondary">• 所有商品分配库位后方可提交</span>
             </Space>
           </Card>
         </Col>

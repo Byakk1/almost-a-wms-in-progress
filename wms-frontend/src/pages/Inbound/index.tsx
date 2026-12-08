@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Button, Dropdown, Popconfirm, message } from 'antd';
+import { Button, Dropdown, Popconfirm } from 'antd';
 import { PlusOutlined, ScanOutlined, MoreOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request, { isStaleError } from '../../utils/request';
@@ -9,6 +9,7 @@ import Authorized from '../../components/Authorized';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
 import { canDoAction, useRole } from '../../router/permissions';
 import CreateReceivingModal from './components/CreateReceivingModal';
+import { message } from '../../utils/feedback';
 
 type ReceivingStatus =
   | 'PENDING'
@@ -30,6 +31,7 @@ interface ReceivingItem {
   expectedQuantity: number;
   actualQuantity: number;
   status: ReceivingStatus;
+  storageType?: string;
   createdAt: string;
 }
 
@@ -122,7 +124,8 @@ const ReceivingList: React.FC = () => {
       title: '收货单号',
       dataIndex: 'receivingNo',
       copyable: true,
-      width: 150,
+      width: 160,
+      render: (dom) => <span className="wms-mono font-semibold text-wms-ink">{dom}</span>,
     },
     {
       title: '客户名称',
@@ -132,19 +135,41 @@ const ReceivingList: React.FC = () => {
     {
       title: '物流单号',
       dataIndex: 'trackingNo',
-      width: 150,
+      width: 160,
+      render: (dom) => <span className="wms-mono text-wms-ink-secondary">{dom}</span>,
+    },
+    {
+      title: '业务线',
+      dataIndex: 'storageType',
+      width: 96,
+      search: false,
+      render: (_, r) => (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-[4px] bg-wms-sunken border border-wms-border text-[11px] font-medium text-wms-ink-secondary whitespace-nowrap">
+          {r.storageType === 'FBA' ? 'FBA转运' : '一件代发'}
+        </span>
+      ),
     },
     {
       title: '预期数量',
       dataIndex: 'expectedQuantity',
       width: 100,
       search: false,
+      render: (dom) => <span className="wms-mono font-medium">{dom}</span>,
     },
     {
       title: '实收数量',
       dataIndex: 'actualQuantity',
       width: 100,
       search: false,
+      render: (dom, row) => (
+        <span
+          className={`wms-mono font-semibold ${
+            row.actualQuantity < row.expectedQuantity ? 'text-wms-picking' : 'text-wms-outbound'
+          }`}
+        >
+          {dom}
+        </span>
+      ),
     },
     {
       title: '状态',
@@ -167,8 +192,9 @@ const ReceivingList: React.FC = () => {
       title: '创建时间',
       dataIndex: 'createdAt',
       valueType: 'dateTime',
-      width: 160,
+      width: 165,
       search: false,
+      render: (dom) => <span className="wms-mono text-[12px] text-wms-ink-muted">{dom}</span>,
     },
     {
       title: '操作',
@@ -177,7 +203,7 @@ const ReceivingList: React.FC = () => {
       render: (_, row) => {
         const actions = (ACTIONS[row.status] ?? []).filter((a) => !a.perm || canDoAction(a.perm, role));
         const nodes = actions.map((a) => a === EXCEPTION ? (
-          <a key={a.key} className="text-red-500 hover:text-red-400 font-medium" onClick={() => setExceptionFor(row)}>
+          <a key={a.key} className="text-wms-exception hover:opacity-80 font-semibold" onClick={() => setExceptionFor(row)}>
             {a.label}
           </a>
         ) : (
@@ -188,20 +214,20 @@ const ReceivingList: React.FC = () => {
             okText="确认"
             cancelText="取消"
           >
-            <a className={a.danger ? 'text-red-500 hover:text-red-400 font-medium' : 'text-primary hover:text-primary-light font-medium'}>
+            <a className={a.danger ? 'text-wms-exception hover:opacity-80 font-semibold' : 'text-wms-accent hover:text-wms-accent-hover font-semibold'}>
               {a.label}
             </a>
           </Popconfirm>
         ));
         nodes.push(
-          <a key="view" className="text-secondary hover:text-blue-400">详情</a>,
+          <a key="view" className="text-wms-ink-secondary hover:text-wms-accent">详情</a>,
           <Dropdown
             key="more"
             menu={{
               items: [{ key: 'print', label: '打印条码' }],
             }}
           >
-            <a onClick={(e) => e.preventDefault()} className="text-text-muted hover:text-text-primary">
+            <a onClick={(e) => e.preventDefault()} className="text-wms-ink-muted hover:text-wms-ink">
               <MoreOutlined />
             </a>
           </Dropdown>,
@@ -224,6 +250,7 @@ const ReceivingList: React.FC = () => {
         cardBordered
         request={fetchReceivings}
         rowKey="id"
+        rowClassName={(row) => (row.status === 'EXCEPTION' ? 'wms-row-danger' : '')}
         search={{
           labelWidth: 'auto',
           collapsed: false,
@@ -236,7 +263,7 @@ const ReceivingList: React.FC = () => {
         headerTitle="收货单列表"
         toolBarRender={() => [
           <Authorized key="scan" action="receiving.receive">
-            <Button icon={<ScanOutlined />} onClick={() => navigate('/inbound/receiving/add')} style={{ borderColor: '#D23148', color: '#D23148' }}>
+            <Button icon={<ScanOutlined />} onClick={() => navigate('/inbound/receiving/add')} className="wms-action-outline">
               快速扫码收货
             </Button>
           </Authorized>,

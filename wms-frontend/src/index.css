@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fira+Code:wght@400;500;600;700&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Fira+Code:wght@400;500;600;700&display=swap");
 
 /* Tailwind v4. Preflight is intentionally NOT imported (antd ships its own
    reset and the two fight) — this is the v4 equivalent of the old
@@ -8,6 +8,8 @@
    Layer order follows import order: theme before utilities. */
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
+
+@custom-variant dark (&:where(.dark, .dark *));
 
 @source "../index.html";
 @source "./**/*.{js,ts,jsx,tsx}";
@@ -513,4 +515,457 @@ h1:empty {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ============================================================================
+   WMS-PRO Modern High-Contrast Industrial Theme Tokens
+   - Default (Light Mode / 污白茶花红): #F1DDDF canvas, #FFFFFF/#FAF0F1 cards, #E72D48 accent
+   - Dark Mode (炭黑甜酷粉):            #1A1A1D canvas, #232327 cards, #E6397C accent
+   ============================================================================ */
+
+@theme inline {
+  --color-wms-canvas: var(--wms-canvas);
+  --color-wms-surface: var(--wms-surface);
+  --color-wms-sunken: var(--wms-surface-sunken);
+  --color-wms-tertiary: var(--wms-surface-tertiary);
+  --color-wms-tab-tray: var(--wms-surface-tab-tray);
+  --color-wms-border: var(--wms-border);
+  --color-wms-border-strong: var(--wms-border-strong);
+  --color-wms-accent: var(--wms-accent);
+  --color-wms-accent-hover: var(--wms-accent-hover);
+  --color-wms-accent-active: var(--wms-accent-active);
+  --color-wms-accent-tint: var(--wms-accent-tint);
+  --color-wms-accent-tint-strong: var(--wms-accent-tint-strong);
+  --color-wms-ink: var(--wms-ink);
+  --color-wms-ink-secondary: var(--wms-ink-secondary);
+  --color-wms-ink-muted: var(--wms-ink-muted);
+  --color-wms-inbound: var(--wms-status-inbound);
+  --color-wms-picking: var(--wms-status-picking);
+  --color-wms-outbound: var(--wms-status-outbound);
+  --color-wms-exception: var(--wms-status-exception);
+
+  --font-wms-sans: "Geist", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-wms-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  /* Light Mode (Default: 污白茶花红) */
+  --wms-canvas: #F1DDDF;
+  --wms-surface: #FFFFFF;
+  --wms-surface-sunken: #FAF0F1;
+  --wms-surface-tertiary: #FAF0F1;
+  --wms-surface-tab-tray: #E4CACE;
+  --wms-border: #DFC3C7;
+  --wms-border-strong: #C69FA5;
+
+  --wms-accent: #E72D48;
+  --wms-accent-hover: #C91E38;
+  --wms-accent-active: #A6152C;
+  --wms-accent-tint: rgba(231, 45, 72, 0.11);
+  --wms-accent-tint-strong: rgba(231, 45, 72, 0.18);
+
+  --wms-ink: #1C191B;
+  --wms-ink-secondary: #524649;
+  --wms-ink-muted: #7C6C70;
+
+  --wms-status-inbound: #0284C7;
+  --wms-status-inbound-bg: rgba(2, 132, 199, 0.10);
+  --wms-status-inbound-border: rgba(2, 132, 199, 0.28);
+
+  --wms-status-picking: #D97706;
+  --wms-status-picking-bg: rgba(217, 119, 6, 0.11);
+  --wms-status-picking-border: rgba(217, 119, 6, 0.30);
+
+  --wms-status-outbound: #059669;
+  --wms-status-outbound-bg: rgba(5, 150, 105, 0.10);
+  --wms-status-outbound-border: rgba(5, 150, 105, 0.28);
+
+  --wms-status-exception: #E72D48;
+  --wms-status-exception-bg: rgba(231, 45, 72, 0.11);
+  --wms-status-exception-border: rgba(231, 45, 72, 0.34);
+}
+
+.dark {
+  /* Dark Mode (Default: 炭黑甜酷粉) */
+  --wms-canvas: #1A1A1D;
+  --wms-surface: #232327;
+  --wms-surface-sunken: #141417;
+  --wms-surface-tertiary: #1D1D22;
+  --wms-surface-tab-tray: #111114;
+  --wms-border: #323238;
+  --wms-border-strong: #44444F;
+
+  --wms-accent: #E6397C;
+  --wms-accent-hover: #CF2B6B;
+  --wms-accent-active: #B51E5A;
+  --wms-accent-tint: rgba(230, 57, 124, 0.15);
+  --wms-accent-tint-strong: rgba(230, 57, 124, 0.24);
+
+  --wms-ink: #F4F4F6;
+  --wms-ink-secondary: #B4B4BE;
+  --wms-ink-muted: #7C7C88;
+
+  --wms-status-inbound: #22D3EE;
+  --wms-status-inbound-bg: rgba(34, 211, 238, 0.12);
+  --wms-status-inbound-border: rgba(34, 211, 238, 0.32);
+
+  --wms-status-picking: #F59E0B;
+  --wms-status-picking-bg: rgba(245, 158, 11, 0.13);
+  --wms-status-picking-border: rgba(245, 158, 11, 0.34);
+
+  --wms-status-outbound: #10B981;
+  --wms-status-outbound-bg: rgba(16, 185, 129, 0.12);
+  --wms-status-outbound-border: rgba(16, 185, 129, 0.32);
+
+  --wms-status-exception: #E6397C;
+  --wms-status-exception-bg: rgba(230, 57, 124, 0.16);
+  --wms-status-exception-border: rgba(230, 57, 124, 0.42);
+}
+
+.ui-modern {
+  font-family: var(--font-wms-sans);
+  background-color: var(--wms-canvas);
+  color: var(--wms-ink);
+  --color-canvas: var(--wms-canvas);
+  --color-surface: var(--wms-surface);
+  --color-surface-sunken: var(--wms-surface-sunken);
+  --color-ink: var(--wms-ink);
+  --color-ink-body: var(--wms-ink-secondary);
+  --color-ink-muted: var(--wms-ink-muted);
+  --color-line: var(--wms-border);
+  --color-line-strong: var(--wms-border-strong);
+  --color-primary: var(--wms-accent);
+  --color-primary-hover: var(--wms-accent-hover);
+  --color-primary-active: var(--wms-accent-active);
+}
+
+.ui-modern :where(a, button, [role="button"], input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--wms-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.wms-mono {
+  font-family: var(--font-wms-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes wms-led-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.88); }
+}
+
+.wms-led-pulse {
+  animation: wms-led-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Status badge helper classes mapped cleanly to CSS vars */
+.wms-badge-inbound {
+  color: var(--wms-status-inbound);
+  background-color: var(--wms-status-inbound-bg);
+  border: 1px solid var(--wms-status-inbound-border);
+}
+.wms-badge-picking {
+  color: var(--wms-status-picking);
+  background-color: var(--wms-status-picking-bg);
+  border: 1px solid var(--wms-status-picking-border);
+}
+.wms-badge-outbound {
+  color: var(--wms-status-outbound);
+  background-color: var(--wms-status-outbound-bg);
+  border: 1px solid var(--wms-status-outbound-border);
+}
+.wms-badge-exception {
+  color: var(--wms-status-exception);
+  background-color: var(--wms-status-exception-bg);
+  border: 1px solid var(--wms-status-exception-border);
+}
+
+/* Scrollbar polish inside modern industrial shell */
+.ui-modern ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ui-modern ::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ui-modern ::-webkit-scrollbar-thumb {
+  background: var(--wms-border-strong);
+  border-radius: 3px;
+}
+
+/* Ensure nested Ant Design ProPageContainer, ProTable, QueryFilter, Cards,
+   Modals, Drawers & Badges harmonize cleanly across Modern Dark & Light modes */
+.ui-modern .ant-pro-page-container {
+  background: var(--wms-canvas);
+}
+.ui-modern .ant-pro-page-container-warp-page-header {
+  background: transparent;
+  padding-block: 14px 10px;
+  padding-inline: 20px;
+  border-bottom: 1px solid var(--wms-border);
+}
+.ui-modern .ant-pro-page-container-children-container {
+  padding: 16px 20px 24px;
+}
+.ui-modern .ant-page-header-heading-title {
+  color: var(--wms-ink) !important;
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.015em;
+}
+.ui-modern .ant-page-header-heading-sub-title {
+  color: var(--wms-ink-muted) !important;
+  font-size: 12px !important;
+}
+
+/* 1. Standardized Industrial Query Filter Bar */
+.ui-modern .ant-pro-table-search {
+  background-color: var(--wms-surface) !important;
+  border: 1px solid var(--wms-border-strong) !important;
+  border-radius: 6px !important;
+  margin-bottom: 14px !important;
+  padding: 16px 18px 4px !important;
+}
+.ui-modern .ant-pro-table-search .ant-form-item-label > label {
+  color: var(--wms-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.ui-modern .ant-input,
+.ui-modern .ant-input-affix-wrapper,
+.ui-modern .ant-input-number,
+.ui-modern .ant-select-selector,
+.ui-modern .ant-picker {
+  background-color: var(--wms-surface-sunken) !important;
+  border-color: var(--wms-border-strong) !important;
+  color: var(--wms-ink) !important;
+  border-radius: 4px !important;
+}
+.ui-modern .ant-input:hover,
+.ui-modern .ant-input-affix-wrapper:hover,
+.ui-modern .ant-select:not(.ant-select-disabled):hover .ant-select-selector,
+.ui-modern .ant-picker:hover {
+  border-color: var(--wms-accent) !important;
+}
+.ui-modern .ant-input:focus,
+.ui-modern .ant-input-affix-wrapper-focused,
+.ui-modern .ant-select-focused .ant-select-selector,
+.ui-modern .ant-picker-focused {
+  border-color: var(--wms-accent) !important;
+  box-shadow: 0 0 0 2px var(--wms-accent-tint) !important;
+}
+.ui-modern .ant-btn-default {
+  background-color: var(--wms-surface-sunken);
+  border-color: var(--wms-border-strong);
+  color: var(--wms-ink);
+  border-radius: 4px;
+}
+.ui-modern .ant-btn-default:not(:disabled):hover {
+  border-color: var(--wms-accent) !important;
+  color: var(--wms-accent) !important;
+  background-color: var(--wms-accent-tint) !important;
+}
+
+/* 2. Standardized High-Density Data Table & ProCard */
+.ui-modern .ant-pro-card,
+.ui-modern .ant-card {
+  background-color: var(--wms-surface) !important;
+  border: 1px solid var(--wms-border-strong) !important;
+  border-radius: 6px !important;
+  color: var(--wms-ink);
+  box-shadow: none !important;
+}
+.ui-modern .ant-card-head,
+.ui-modern .ant-pro-card-header {
+  border-bottom: 1px solid var(--wms-border) !important;
+  color: var(--wms-ink) !important;
+}
+.ui-modern .ant-card-head-title,
+.ui-modern .ant-pro-table-list-toolbar-title {
+  color: var(--wms-ink) !important;
+  font-weight: 700 !important;
+  font-size: 14px !important;
+}
+.ui-modern .ant-pro-table-list-toolbar-container {
+  padding-block: 12px !important;
+  border-bottom: 1px solid var(--wms-border);
+}
+.ui-modern .ant-table-wrapper .ant-table {
+  background-color: var(--wms-surface) !important;
+  color: var(--wms-ink) !important;
+  font-size: 13px;
+}
+.ui-modern .ant-table-wrapper .ant-table-thead > tr > th,
+.ui-modern .ant-table-wrapper .ant-table-thead > tr > td {
+  background-color: var(--wms-surface-sunken) !important;
+  color: var(--wms-ink-secondary) !important;
+  font-size: 12px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--wms-border-strong) !important;
+  padding: 10px 12px !important;
+}
+.ui-modern .ant-table-wrapper .ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--wms-border) !important;
+  padding: 10px 12px !important;
+  font-variant-numeric: tabular-nums;
+  color: var(--wms-ink);
+}
+.ui-modern .ant-table-wrapper .ant-table-tbody > tr.ant-table-row:hover > td {
+  background-color: var(--wms-accent-tint) !important;
+}
+.ui-modern .ant-table-wrapper .ant-table-tbody > tr.ant-table-row-selected > td {
+  background-color: var(--wms-accent-tint-strong) !important;
+}
+.ui-modern .ant-table-wrapper .ant-table-cell .ant-typography-copy {
+  color: var(--wms-ink-muted);
+}
+.ui-modern .ant-table-wrapper .ant-table-cell .ant-typography-copy:hover {
+  color: var(--wms-accent);
+}
+.ui-modern .ant-table-wrapper .ant-table-tbody > tr > td .ant-typography,
+.ui-modern .ant-statistic-content-value {
+  font-family: var(--font-wms-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3. Industrial Status Badges, LED Dots & Row Highlight Utilities */
+.ui-modern .ant-tag {
+  border-radius: 4px !important;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.ui-modern .ant-badge-status-dot {
+  width: 7px !important;
+  height: 7px !important;
+}
+.ui-modern .ant-badge-status-error {
+  background-color: var(--wms-status-exception) !important;
+  animation: wms-led-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+.ui-modern .ant-badge-status-processing {
+  background-color: var(--wms-status-inbound) !important;
+}
+.ui-modern .ant-badge-status-warning {
+  background-color: var(--wms-status-picking) !important;
+}
+.ui-modern .ant-badge-status-success {
+  background-color: var(--wms-status-outbound) !important;
+}
+.ui-modern .ant-badge-status-text {
+  color: var(--wms-ink) !important;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Theme-safe table row & panel semantic classes (replacing hardcoded light-only bg-*-50) */
+.wms-row-danger > td,
+.wms-row-danger {
+  background-color: var(--wms-status-exception-bg) !important;
+}
+.wms-row-danger > td:first-child {
+  box-shadow: inset 3px 0 0 var(--wms-status-exception);
+}
+.wms-row-warning > td,
+.wms-row-warning {
+  background-color: var(--wms-status-picking-bg) !important;
+}
+.wms-row-warning > td:first-child {
+  box-shadow: inset 3px 0 0 var(--wms-status-picking);
+}
+.wms-row-success > td,
+.wms-row-success {
+  background-color: var(--wms-status-outbound-bg) !important;
+}
+.wms-row-info > td,
+.wms-row-info {
+  background-color: var(--wms-status-inbound-bg) !important;
+}
+.wms-surface-panel {
+  background-color: var(--wms-surface-sunken);
+  border: 1px solid var(--wms-border-strong);
+  border-radius: 6px;
+}
+.wms-action-outline {
+  border-color: var(--wms-accent) !important;
+  color: var(--wms-accent) !important;
+  background-color: transparent !important;
+}
+.wms-action-outline:not(:disabled):hover {
+  background-color: var(--wms-accent-tint) !important;
+  border-color: var(--wms-accent-hover) !important;
+  color: var(--wms-accent-hover) !important;
+}
+
+/* 4. Primary Buttons, Links, Modals, Drawers & Descriptions */
+.ui-modern .ant-btn-primary {
+  background-color: var(--wms-accent);
+  border-color: var(--wms-accent);
+  border-radius: 4px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.ui-modern .ant-btn-primary:not(:disabled):hover {
+  background-color: var(--wms-accent-hover) !important;
+  border-color: var(--wms-accent-hover) !important;
+}
+.ui-modern .ant-btn-primary:not(:disabled):active {
+  background-color: var(--wms-accent-active) !important;
+  border-color: var(--wms-accent-active) !important;
+  transform: translateY(1px);
+}
+.ui-modern .ant-descriptions-bordered .ant-descriptions-view {
+  border-color: var(--wms-border-strong) !important;
+}
+.ui-modern .ant-descriptions-bordered .ant-descriptions-item-label {
+  background-color: var(--wms-surface-sunken) !important;
+  color: var(--wms-ink-secondary) !important;
+  border-color: var(--wms-border) !important;
+}
+.ui-modern .ant-descriptions-bordered .ant-descriptions-item-content {
+  background-color: var(--wms-surface) !important;
+  color: var(--wms-ink) !important;
+  border-color: var(--wms-border) !important;
+}
+.ui-modern .ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: var(--wms-accent) !important;
+  font-weight: 600;
+}
+.ui-modern .ant-tabs-ink-bar {
+  background: var(--wms-accent) !important;
+}
+.ui-modern .ant-pagination-item-active {
+  border-color: var(--wms-accent) !important;
+  background-color: var(--wms-accent-tint) !important;
+}
+.ui-modern .ant-pagination-item-active a {
+  color: var(--wms-accent) !important;
+}
+
+/* Global Modal & Drawer surface alignment when dark mode is active on documentElement */
+.dark .ant-modal-content,
+.dark .ant-drawer-content {
+  background-color: #232327 !important;
+  border: 1px solid #323238;
+  color: #F4F4F6;
+}
+.dark .ant-modal-header,
+.dark .ant-drawer-header {
+  background-color: #232327 !important;
+  border-bottom: 1px solid #323238 !important;
+}
+.dark .ant-modal-title,
+.dark .ant-drawer-title {
+  color: #F4F4F6 !important;
+}
+.dark .ant-modal-footer {
+  border-top: 1px solid #323238;
+}
+.dark .ant-popover-inner,
+.dark .ant-dropdown-menu,
+.dark .ant-select-dropdown {
+  background-color: #232327 !important;
+  border: 1px solid #323238;
 }

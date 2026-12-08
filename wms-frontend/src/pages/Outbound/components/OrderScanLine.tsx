@@ -83,7 +83,7 @@ const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled
           onChange={(e) => setValue(e.target.value)}
           onPressEnter={scan}
           placeholder="扫描 / 输入 SKU 或条码后回车"
-          prefix={<ScanOutlined className="text-gray-400" />}
+          prefix={<ScanOutlined className="text-wms-accent" />}
           disabled={disabled}
           allowClear
         />

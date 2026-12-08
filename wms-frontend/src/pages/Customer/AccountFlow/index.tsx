@@ -2,12 +2,24 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Tag, Space, Button, Statistic, Row, Col, Card, Modal, Form,
-  Select, InputNumber, Input, message, theme,
+  Tag,
+  Space,
+  Button,
+  Statistic,
+  Row,
+  Col,
+  Card,
+  Modal,
+  Form,
+  Select,
+  InputNumber,
+  Input,
+  theme,
 } from 'antd';
 import { DollarOutlined, PlusOutlined, ReloadOutlined, ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
+import { message } from '../../../utils/feedback';
 
 // Mirrors GET /customer-transactions. CustomerTransaction carries only
 // {customerId, type, amount, description, createdAt} — there is no flow number,
@@ -197,7 +209,7 @@ const AccountFlow: React.FC = () => {
             记一笔
           </Button>,
         ]}
-        rowClassName={(r) => (r.amount < 0 ? 'bg-red-50' : 'bg-green-50')}
+        rowClassName={(r) => (r.amount < 0 ? 'wms-row-danger' : 'wms-row-success')}
       />
 
       <Modal

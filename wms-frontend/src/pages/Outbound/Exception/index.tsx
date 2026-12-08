@@ -16,11 +16,26 @@ interface ExceptionItem {
   id: string;
   exceptionNo: string;
   orderNo: string | null;
+  stage?: string | null;
+  carrier?: string | null;
+  trackingNo?: string | null;
   type: string | null;
   reason: string | null;
   status: string;
+  resolutionAction?: string | null;
+  resolution?: string | null;
+  claimAmount?: number | null;
+  resolvedAt?: string | null;
   createdAt: string;
 }
+
+const ACTION_LABEL: Record<string, string> = {
+  RETRY: '重试（待分配）',
+  CANCEL: '取消订单',
+  RESUME_SHIPPED: '恢复在途',
+  CLAIM_CLOSED: '理赔结案',
+  CREATE_RETURN: '转退货单',
+};
 
 const OutboundException: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
@@ -48,12 +63,16 @@ const OutboundException: React.FC = () => {
 
   const fetchExceptions = async (params: any) => {
     const rows = await load();
-    const { current = 1, pageSize = 10, exceptionNo, orderNo, status } = params || {};
+    const { current = 1, pageSize = 10, exceptionNo, orderNo, type, status } = params || {};
     const match = (hay: string | null | undefined, needle?: string) =>
       !needle || (hay ?? '').toLowerCase().includes(String(needle).toLowerCase());
 
     const filtered = rows.filter(
-      (r) => match(r.exceptionNo, exceptionNo) && match(r.orderNo, orderNo) && (!status || r.status === status),
+      (r) =>
+        match(r.exceptionNo, exceptionNo) &&
+        match(r.orderNo, orderNo) &&
+        match(r.type, type) &&
+        (!status || r.status === status),
     );
     const start = (current - 1) * pageSize;
     return { data: filtered.slice(start, start + pageSize), success: true, total: filtered.length };
@@ -77,13 +96,23 @@ const OutboundException: React.FC = () => {
     {
       title: '异常类型',
       dataIndex: 'type',
-      width: 140,
-      render: (_, r) =>
-        r.type ? (
-          <Tag color="warning" icon={<WarningOutlined />}>{r.type}</Tag>
-        ) : (
-          '—'
-        ),
+      width: 150,
+      render: (_, r) => (
+        <Space size={4} wrap>
+          <Tag color={r.stage === 'POST_SHIP' ? 'purple' : 'default'}>
+            {r.stage === 'POST_SHIP' ? '发运后' : '发运前'}
+          </Tag>
+          {r.type ? <Tag color="warning" icon={<WarningOutlined />}>{r.type}</Tag> : null}
+        </Space>
+      ),
+    },
+    {
+      title: '承运 / 跟踪号',
+      dataIndex: 'trackingNo',
+      width: 170,
+      ellipsis: true,
+      search: false,
+      render: (_, r) => (r.trackingNo ? `${r.carrier ?? ''} ${r.trackingNo}`.trim() : (r.carrier || '—')),
     },
     {
       title: '异常原因',
@@ -95,16 +124,29 @@ const OutboundException: React.FC = () => {
     {
       title: '处理状态',
       dataIndex: 'status',
-      width: 110,
+      width: 100,
       valueEnum: {
         OPEN: { text: '待处理', status: 'Error' },
         RESOLVED: { text: '已解决', status: 'Success' },
       },
     },
     {
+      title: '处理结果',
+      dataIndex: 'resolutionAction',
+      width: 180,
+      search: false,
+      render: (_, r) => {
+        if (!r.resolutionAction) return '—';
+        const label = ACTION_LABEL[r.resolutionAction] ?? r.resolutionAction;
+        return r.claimAmount !== null && r.claimAmount !== undefined
+          ? `${label}（理赔 $${Number(r.claimAmount).toFixed(2)}）`
+          : label;
+      },
+    },
+    {
       title: '报告时间',
       dataIndex: 'createdAt',
-      width: 180,
+      width: 165,
       search: false,
       valueType: 'dateTime',
     },
@@ -114,7 +156,15 @@ const OutboundException: React.FC = () => {
       width: 90,
       render: (_, r) =>
         r.status === 'OPEN' && canResolve
-          ? [<a key="resolve" className="console-primary-action" onClick={() => setResolving({ exceptionId: r.id, orderNo: r.orderNo })}>处理</a>]
+          ? [
+              <a
+                key="resolve"
+                className="console-primary-action"
+                onClick={() => setResolving({ exceptionId: r.id, orderNo: r.orderNo, stage: r.stage })}
+              >
+                处理
+              </a>,
+            ]
           : [],
     },
   ];
@@ -155,7 +205,7 @@ const OutboundException: React.FC = () => {
         toolBarRender={() => [
           <Button key="export" icon={<ExportOutlined />}>导出报告</Button>,
         ]}
-        rowClassName={(r) => (r.status === 'OPEN' ? 'bg-red-50' : '')}
+        rowClassName={(r) => (r.status === 'OPEN' ? 'wms-row-danger' : '')}
       />
       <ResolveExceptionModal
         target={resolving}

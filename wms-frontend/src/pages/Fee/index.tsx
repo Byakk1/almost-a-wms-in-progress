@@ -136,7 +136,7 @@ const FeeCalculator: React.FC = () => {
     },
     {
       title: '说明', dataIndex: 'note',
-      render: (v?: string) => (v ? <span className="text-xs text-slate-400">{v}</span> : '—'),
+      render: (v?: string) => (v ? <span className="text-xs text-wms-ink-muted">{v}</span> : '—'),
     },
   ];
 
@@ -266,28 +266,28 @@ const FeeCalculator: React.FC = () => {
                     <Statistic
                       title="标准价"
                       value={rc && rc.discountRatio !== 1 && rc.listUnitPrice !== null ? rc.listUnitPrice : '—'}
-                      valueStyle={{ color: '#999' }}
+                      valueStyle={{ color: 'var(--wms-ink-muted)' }}
                     />
                   </Col>
                 </Row>
               </Card>
 
-              <Card title="计费明细" className="shadow-sm" size="small">
+              <Card title="计费明细" size="small">
                 <Table
                   rowKey="item" size="small" pagination={false}
                   columns={columns} dataSource={rows}
                 />
               </Card>
 
-              <Card title="计费依据" className="shadow-sm" size="small">
+              <Card title="计费依据" size="small">
                 <Descriptions size="small" column={2} bordered>
-                  <Descriptions.Item label="实重合计">{result.totalWeight} kg</Descriptions.Item>
-                  <Descriptions.Item label="体积重">{result.volumetricWeight} kg</Descriptions.Item>
+                  <Descriptions.Item label="实重合计"><span className="wms-mono">{result.totalWeight} kg</span></Descriptions.Item>
+                  <Descriptions.Item label="体积重"><span className="wms-mono">{result.volumetricWeight} kg</span></Descriptions.Item>
                   <Descriptions.Item label="计费依据" span={2}>
                     {result.chargeableBasis === 'VOLUMETRIC'
                       ? <Tag color="orange">按体积重（体积重 &gt; 实重）</Tag>
                       : <Tag color="green">按实重</Tag>}
-                    <span className="text-xs text-slate-400 ml-2">体积重 = 长×宽×高 ÷ 5000</span>
+                    <span className="text-xs text-wms-ink-muted ml-2">体积重 = 长×宽×高 ÷ 5000</span>
                   </Descriptions.Item>
                   {fromCard && (
                     <>
@@ -300,12 +300,12 @@ const FeeCalculator: React.FC = () => {
                       </Descriptions.Item>
                       <Descriptions.Item label="计费分区">{rc.zone}</Descriptions.Item>
                       <Descriptions.Item label="命中重量档">
-                        {rc.band?.from ?? 0} – {rc.band?.to ?? '∞'}
+                        <span className="wms-mono">{rc.band?.from ?? 0} – {rc.band?.to ?? '∞'}</span>
                       </Descriptions.Item>
                       {rc.minFeeApplied && (
                         <Descriptions.Item label="提示" span={2}>
                           <Tag color="gold">已按最低收费计</Tag>
-                          <span className="text-xs text-slate-400">最低收费不参与折扣</span>
+                          <span className="text-xs text-wms-ink-muted">最低收费不参与折扣</span>
                         </Descriptions.Item>
                       )}
                     </>

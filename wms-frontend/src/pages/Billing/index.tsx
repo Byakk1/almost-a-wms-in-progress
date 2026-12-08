@@ -2,7 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Card, Col, DatePicker, Modal, Row, Select, Space, Statistic, Tag, Typography, message, theme,
+  Card,
+  Col,
+  DatePicker,
+  Modal,
+  Row,
+  Select,
+  Space,
+  Statistic,
+  Tag,
+  Typography,
+  theme,
 } from 'antd';
 import { FileTextOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Button } from 'antd';
@@ -10,9 +20,10 @@ import dayjs from 'dayjs';
 import { useCan } from '../../router/permissions';
 import BillDetailDrawer from './BillDetailDrawer';
 import {
-  STATUS_COLOR, STATUS_LABEL, errMsg, fmtDay, fmtMoney, listBills, listCustomerOptions, markBillPaid, toNum,
+  STATUS_COLOR, STATUS_LABEL, errMsg, fmtDay, fmtMoney, listBills, listCustomerOptions, markBillPaid, remainingAmount, toNum,
 } from './api';
 import type { Bill, CustomerOption } from './api';
+import { message } from '../../utils/feedback';
 
 const BillingDashboard: React.FC = () => {
   const { token } = theme.useToken();
@@ -59,7 +70,7 @@ const BillingDashboard: React.FC = () => {
     return {
       count: loaded.total,
       amount: rows.reduce((s, b) => s + toNum(b.amount), 0),
-      unpaid: rows.filter((b) => b.status !== 'paid').reduce((s, b) => s + toNum(b.amount), 0),
+      unpaid: rows.reduce((s, b) => s + remainingAmount(b), 0),
       provisional: rows.filter((b) => b.isProvisional).length,
     };
   }, [loaded]);
@@ -115,17 +126,33 @@ const BillingDashboard: React.FC = () => {
     {
       title: '金额',
       dataIndex: 'amount',
-      width: 140,
+      width: 170,
       align: 'right',
       search: false,
-      render: (_, r) => <b className="num">{fmtMoney(r.amount)}</b>,
+      render: (_, r) => (
+        <div>
+          <b className="num">{fmtMoney(r.amount)}</b>
+          {r.status === 'partially_paid' && (
+            <div style={{ fontSize: 11, color: token.colorTextSecondary }} className="num">
+              已付 {fmtMoney(r.paidAmount)} · 待付 {fmtMoney(remainingAmount(r))}
+            </div>
+          )}
+        </div>
+      ),
     },
     {
       title: '状态',
       dataIndex: 'status',
       width: 150,
       valueType: 'select',
-      fieldProps: { options: [{ label: '待付款', value: 'unpaid' }, { label: '已结清', value: 'paid' }], placeholder: '全部' },
+      fieldProps: {
+        options: [
+          { label: '待付款', value: 'unpaid' },
+          { label: '部分已付', value: 'partially_paid' },
+          { label: '已结清', value: 'paid' },
+        ],
+        placeholder: '全部',
+      },
       render: (_, r) => (
         <Space size={4}>
           <Tag color={STATUS_COLOR[r.status]}>{STATUS_LABEL[r.status] ?? r.status}</Tag>
@@ -234,9 +261,11 @@ const BillingDashboard: React.FC = () => {
         onOk={doMarkPaid}
         destroyOnHidden
       >
-        {payTarget?.isProvisional
-          ? '该账单仍有待确认项，确认按当前金额记收款？'
-          : `将记录一笔 ${fmtMoney(payTarget?.amount)} 的收款并更新客户余额。`}
+        {payTarget?.status === 'partially_paid'
+          ? `该账单已付 ${fmtMoney(payTarget.paidAmount)}，本次将补收尾款 ${fmtMoney(remainingAmount(payTarget))} 并更新客户余额，标记为已结清。`
+          : payTarget?.isProvisional
+            ? `该账单仍有待确认项，确认按当前金额 ${fmtMoney(payTarget.amount)} 记收款？`
+            : `将记录一笔 ${fmtMoney(payTarget?.amount)} 的收款并更新客户余额。`}
       </Modal>
     </PageContainer>
   );

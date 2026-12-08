@@ -2,13 +2,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Tag, Typography, message,
+  Alert,
+  Button,
+  Form,
+  Input,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Tag,
+  Typography,
 } from 'antd';
 import { PlusOutlined, CopyOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { useAuthStore } from '../../../store/auth';
 import { ROLE_LABEL, ROLE_COLOR, ROLE_OPTIONS } from './constants';
+import { message } from '../../../utils/feedback';
 
 // Mirrors GET /users (SAFE_SELECT in users.service.ts) — passwordHash never arrives.
 interface UserRow {
@@ -74,6 +84,8 @@ const UserManage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [tempPw, setTempPw] = useState<{ email: string; tempPassword: string; mode: 'create' | 'reset' } | null>(null);
   const [form] = Form.useForm();
+  const selectedRole = Form.useWatch('role', form);
+  const warehouseRequired = selectedRole === 'WAREHOUSE_ADMIN' || selectedRole === 'OPERATOR';
 
   useEffect(() => {
     request.get('/warehouses').then((res: any) => setWarehouses(res?.data ?? [])).catch(() => {});
@@ -290,13 +302,22 @@ const UserManage: React.FC = () => {
           >
             <Select options={ROLE_OPTIONS} disabled={!!editing && editing.id === myId} />
           </Form.Item>
-          <Form.Item name="warehouseId" label="所属仓库" extra="留空 = 不限定仓库（管理员、财务通常留空）">
+          <Form.Item
+            name="warehouseId"
+            label="所属仓库"
+            rules={warehouseRequired ? [{ required: true, message: '仓库管理员与操作员必须分配所属仓库' }] : []}
+            extra={
+              warehouseRequired
+                ? '必选：仓库管理员与操作员仅可操作所分配仓库的单据与库存'
+                : '留空 = 总部跨仓视角（超级管理员、总部财务/客服通常留空；若指定仓库则仅看该仓）'
+            }
+          >
             <Select
-              allowClear
+              allowClear={!warehouseRequired}
               showSearch
               optionFilterProp="label"
               options={warehouses.map((w) => ({ label: `${w.code} ${w.name}`, value: w.id }))}
-              placeholder="可选"
+              placeholder={warehouseRequired ? '请选择所属仓库' : '全部仓库（留空）或指定单仓'}
             />
           </Form.Item>
         </Form>

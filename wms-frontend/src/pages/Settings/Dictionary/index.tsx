@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Button, Select, Space, Modal, Form, Input, InputNumber, Switch, Popconfirm, message, Tag } from 'antd';
+import { Button, Select, Space, Modal, Form, Input, InputNumber, Switch, Popconfirm, Tag } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
+import { message } from '../../../utils/feedback';
 
 interface DictItem {
   id: string;

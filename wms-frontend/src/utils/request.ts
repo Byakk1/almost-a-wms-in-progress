@@ -1,11 +1,92 @@
 import axios from 'axios';
-import { message } from 'antd';
+import { message } from './feedback';
 import { useAuthStore } from '../store/auth';
 
+const baseURL = import.meta.env.VITE_API_URL || '/api/v1';
+
 const request = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || '/api/v1',
+  baseURL,
   timeout: 10000,
 });
+
+// Single-flight refresh state so concurrent 401 responses share one /auth/refresh call.
+let refreshPromise: Promise<string | null> | null = null;
+let lastExpiredToastAt = 0;
+let lastRoleSyncAt = 0;
+let roleSyncInFlight = false;
+
+function syncProfileOnForbidden() {
+  const now = Date.now();
+  if (roleSyncInFlight || now - lastRoleSyncAt < 5000) return;
+  const token = useAuthStore.getState().token;
+  if (!token) return;
+  roleSyncInFlight = true;
+  lastRoleSyncAt = now;
+  axios
+    .get(`${baseURL}/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 5000,
+    })
+    .then((res) => {
+      const me = res?.data?.data;
+      if (!me?.id) return;
+      const store = useAuthStore.getState();
+      store.setUserInfo({
+        id: me.id,
+        name: me.name ?? store.userInfo?.name ?? '',
+        role: me.role ?? store.userInfo?.role ?? 'OPERATOR',
+      });
+      store.setWarehouseId(me.warehouseId ?? null);
+    })
+    .catch(() => {
+      // Ignore transient/401 errors here; main interceptor handles expiry.
+    })
+    .finally(() => {
+      roleSyncInFlight = false;
+    });
+}
+
+function redirectToLoginOnce() {
+  useAuthStore.getState().logout();
+  const now = Date.now();
+  if (now - lastExpiredToastAt > 2000) {
+    lastExpiredToastAt = now;
+    message.error('登录状态已过期，请重新登录');
+  }
+  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+    window.location.assign('/login');
+  }
+}
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+  const { refreshToken } = useAuthStore.getState();
+  if (!refreshToken) return null;
+  if (!refreshPromise) {
+    refreshPromise = axios
+      .post(`${baseURL}/auth/refresh`, { refreshToken }, { timeout: 10000 })
+      .then((res) => {
+        const payload = res?.data?.data;
+        if (!payload?.accessToken) return null;
+        const store = useAuthStore.getState();
+        store.setToken(payload.accessToken);
+        if (payload.refreshToken !== undefined) store.setRefreshToken(payload.refreshToken ?? null);
+        if (payload.user) {
+          store.setUserInfo({
+            id: payload.user.id ?? '',
+            name: payload.user.name ?? '',
+            role: payload.user.role ?? 'OPERATOR',
+          });
+          store.setWarehouseId(payload.user.warehouseId ?? null);
+        }
+        return payload.accessToken as string;
+      })
+      .catch(() => null)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
 
 // Request Interceptor
 request.interceptors.request.use(
@@ -59,18 +140,38 @@ request.interceptors.response.use(
     
     return response.data; // Return structural data directly usually { data }
   },
-  (error) => {
+  async (error) => {
     if (error.response) {
+      const originalConfig = error.config as (typeof error.config & { _retry?: boolean }) | undefined;
+      const reqUrl = String(originalConfig?.url || '');
+      const isAuthEndpoint =
+        reqUrl.includes('/auth/login') ||
+        reqUrl.includes('/auth/refresh') ||
+        reqUrl.includes('/auth/logout');
+
+      if (error.response.status === 401 && !isAuthEndpoint && originalConfig && !originalConfig._retry) {
+        originalConfig._retry = true;
+        const nextToken = await tryRefreshAccessToken();
+        if (nextToken) {
+          originalConfig.headers = originalConfig.headers ?? {};
+          originalConfig.headers.Authorization = `Bearer ${nextToken}`;
+          return request(originalConfig);
+        }
+        redirectToLoginOnce();
+        return Promise.reject(error);
+      }
+
       switch (error.response.status) {
         case 401:
-          message.error('Session expired, please login again.');
-          // TODO: handle redirect to login
+          if (!isAuthEndpoint) redirectToLoginOnce();
+          else message.error(serverMessage(error) ?? 'Session expired, please login again.');
           break;
         case 403:
           message.error(serverMessage(error) ?? 'Access denied. Insufficient permissions.');
+          if (!reqUrl.includes('/auth/')) syncProfileOnForbidden();
           break;
         case 404:
-          message.error('Resource not found.');
+          message.error(serverMessage(error) ?? 'Resource not found.');
           break;
         case 500:
           message.error('Internal Server Error. Please contact support.');

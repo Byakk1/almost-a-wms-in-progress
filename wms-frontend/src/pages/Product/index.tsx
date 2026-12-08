@@ -2,15 +2,29 @@ import React, { useEffect, useRef, useState } from 'react';
 import { PageContainer, ProTable } from '@ant-design/pro-components';
 import type { ActionType, ProColumns } from '@ant-design/pro-components';
 import {
-  Button, Tag, Modal, Form, Input,
-  Select, InputNumber, Upload, message, Drawer, Descriptions, Switch,
-  Tabs, Row, Col, Divider,
+  Button,
+  Tag,
+  Modal,
+  Form,
+  Input,
+  Select,
+  InputNumber,
+  Upload,
+  Drawer,
+  Descriptions,
+  Switch,
+  Tabs,
+  Row,
+  Col,
+  Divider,
 } from 'antd';
 import {
   PlusOutlined, ExportOutlined, EditOutlined,
   EyeOutlined, ImportOutlined,
 } from '@ant-design/icons';
 import request from '../../utils/request';
+import { useCan } from '../../router/permissions';
+import { message, modal } from '../../utils/feedback';
 
 const { Option } = Select;
 
@@ -43,6 +57,7 @@ interface Product {
   barcode?: string;
   // dimensions
   unit?: string;
+  safetyStock?: number;
   weight?: number;
   weightUnit?: string;
   length?: number;
@@ -100,6 +115,7 @@ const BATTERY_PRESENT_LABELS = ['内置电池', '配套电池', '纯电池'];
 
 const ProductManage: React.FC = () => {
   const actionRef = useRef<ActionType>(null);
+  const canWrite = useCan('product.write');
   const [editModal, setEditModal] = useState<{ open: boolean; mode: 'create' | 'edit'; row?: Product }>({ open: false, mode: 'create' });
   const [detailDrawer, setDetailDrawer] = useState<Product | null>(null);
   const [importModal, setImportModal] = useState<{ open: boolean; customerId?: string }>({ open: false });
@@ -124,7 +140,7 @@ const ProductManage: React.FC = () => {
       setDicts(map);
     });
 
-    request.get('/customers', { params: { pageSize: 200 } }).then((r: any) => {
+    request.get('/products/customer-options').then((r: any) => {
       setCustomers(r?.data || []);
     }).catch(() => undefined);
   }, []);
@@ -161,18 +177,31 @@ const ProductManage: React.FC = () => {
 
   const openEdit = (row: Product) => {
     form.resetFields();
-    form.setFieldsValue(row);
+    form.setFieldsValue({
+      ...row,
+      otherAttrs: typeof row.otherAttrs === 'string'
+        ? row.otherAttrs.split(',').map((s) => s.trim()).filter(Boolean)
+        : Array.isArray(row.otherAttrs)
+          ? row.otherAttrs
+          : [],
+    });
     setEditModal({ open: true, mode: 'edit', row });
   };
 
   const handleSave = () => {
     form.validateFields().then(async (values) => {
+      const payload = {
+        ...values,
+        ...(Array.isArray(values.otherAttrs)
+          ? { otherAttrs: values.otherAttrs.map((s: string) => String(s).trim()).filter(Boolean).join(', ') }
+          : {}),
+      };
       try {
         if (editModal.mode === 'create') {
-          await request.post('/products', values);
+          await request.post('/products', payload);
           message.success('产品已创建');
         } else if (editModal.row) {
-          await request.put(`/products/${editModal.row.id}`, values);
+          await request.put(`/products/${editModal.row.id}`, payload);
           message.success('产品已更新');
         }
         setEditModal({ open: false, mode: 'create' });
@@ -180,11 +209,11 @@ const ProductManage: React.FC = () => {
       } catch (err: any) {
         message.error(err?.response?.data?.message || '保存失败');
       }
-    });
+    }).catch(() => undefined);
   };
 
   const columns: ProColumns<Product>[] = [
-    { title: 'SKU', dataIndex: 'sku', copyable: true, width: 130, render: (v) => <code className="text-xs bg-slate-100 px-1 rounded">{v as string}</code> },
+    { title: 'SKU', dataIndex: 'sku', copyable: true, width: 135, render: (v) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v as string}</code> },
     { title: '中文名称', dataIndex: 'nameZh', ellipsis: true, search: false },
     { title: '英文名称', dataIndex: 'nameEn', ellipsis: true, search: false },
     { title: '产品名称', dataIndex: 'name', ellipsis: true, hideInTable: true },
@@ -205,6 +234,13 @@ const ProductManage: React.FC = () => {
       render: (_, r) => r.weight ? `${r.weight} ${r.weightUnit || ''}` : '-',
     },
     {
+      title: '安全库存',
+      dataIndex: 'safetyStock',
+      width: 90,
+      search: false,
+      render: (v) => ((v as number) > 0 ? <Tag color="blue">{v as number}</Tag> : '—'),
+    },
+    {
       title: '电池',
       dataIndex: 'batteryConfig',
       width: 100,
@@ -223,7 +259,7 @@ const ProductManage: React.FC = () => {
       title: '操作', valueType: 'option', width: 130, fixed: 'right',
       render: (_, record) => [
         <a key="view" onClick={() => setDetailDrawer(record)}><EyeOutlined /> 详情</a>,
-        <a key="edit" onClick={() => openEdit(record)}><EditOutlined /> 编辑</a>,
+        ...(canWrite ? [<a key="edit" onClick={() => openEdit(record)}><EditOutlined /> 编辑</a>] : []),
       ],
     },
   ];
@@ -241,9 +277,13 @@ const ProductManage: React.FC = () => {
         pagination={{ pageSize: 10 }}
         headerTitle="产品列表"
         toolBarRender={() => [
-          <Button key="import" icon={<ImportOutlined />} onClick={() => setImportModal({ open: true })}>批量导入 (xlsx)</Button>,
+          ...(canWrite
+            ? [<Button key="import" icon={<ImportOutlined />} onClick={() => setImportModal({ open: true })}>批量导入 (xlsx)</Button>]
+            : []),
           <Button key="export" icon={<ExportOutlined />}>导出</Button>,
-          <Button key="add" type="primary" icon={<PlusOutlined />} style={{ backgroundColor: '#D23148' }} onClick={openCreate}>新建产品</Button>,
+          ...(canWrite
+            ? [<Button key="add" type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建产品</Button>]
+            : []),
         ]}
       />
 
@@ -254,7 +294,6 @@ const ProductManage: React.FC = () => {
         onOk={handleSave}
         onCancel={() => setEditModal({ open: false, mode: 'create' })}
         okText="保存"
-        okButtonProps={{ style: { backgroundColor: '#D23148' } }}
         width={960}
         destroyOnHidden
       >
@@ -306,6 +345,11 @@ const ProductManage: React.FC = () => {
                     <Col span={6}>
                       <Form.Item label="单位" name="unit" rules={[{ max: 20 }]}>
                         <Input placeholder="pcs" maxLength={20} />
+                      </Form.Item>
+                    </Col>
+                    <Col span={6}>
+                      <Form.Item label="安全库存阈值" name="safetyStock">
+                        <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="0（不预警）" />
                       </Form.Item>
                     </Col>
                     <Col span={6}>
@@ -582,7 +626,7 @@ const ProductManage: React.FC = () => {
                 });
                 const { created, updated, errors } = res?.data || {};
                 if (errors?.length) {
-                  Modal.warning({
+                  modal.warning({
                     title: `导入完成（含 ${errors.length} 条错误）`,
                     content: (
                       <div>
@@ -604,7 +648,7 @@ const ProductManage: React.FC = () => {
               return Upload.LIST_IGNORE;
             }}
           >
-            <Button icon={<ImportOutlined />} type="primary" style={{ backgroundColor: '#D23148' }}>
+            <Button icon={<ImportOutlined />} type="primary">
               选择 .xlsx 文件并上传
             </Button>
           </Upload>

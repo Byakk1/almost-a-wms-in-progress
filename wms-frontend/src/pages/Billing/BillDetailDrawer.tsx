@@ -1,15 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Checkbox, Descriptions, Divider, Drawer, Empty, Form, InputNumber, Modal,
-  Space, Table, Tag, Typography, message, theme,
+  Alert,
+  Button,
+  Checkbox,
+  Descriptions,
+  Divider,
+  Drawer,
+  Empty,
+  Form,
+  InputNumber,
+  Modal,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  theme,
 } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
 import { useCan } from '../../router/permissions';
 import {
   CONFIRMATION_TRIGGERS, KIND_LABEL, KIND_ORDER, STATUS_COLOR, STATUS_LABEL,
-  errMsg, finalizeBill, fmtDay, fmtMoney, fmtTime, getBill, markBillPaid, normalizeKind, toNum,
+  errMsg, finalizeBill, fmtDay, fmtMoney, fmtTime, getBill, markBillPaid, normalizeKind, remainingAmount, toNum,
 } from './api';
 import type { BillDetail, BillItem, BillItemKind, ConfirmationCode } from './api';
+import { message } from '../../utils/feedback';
 
 interface Props {
   /** Bill to show; null closes the drawer. */
@@ -211,7 +225,10 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
             <Descriptions.Item label="到期"><span className="num">{fmtDay(bill.dueDate)}</span></Descriptions.Item>
             <Descriptions.Item label="已付时间"><span className="num">{fmtTime(bill.paidAt)}</span></Descriptions.Item>
             <Descriptions.Item label="确认时间"><span className="num">{fmtTime(bill.finalizedAt)}</span></Descriptions.Item>
-            <Descriptions.Item label="事件数" span={3}>
+            <Descriptions.Item label="已付 / 待付尾款">
+              <span className="num">{fmtMoney(bill.paidAmount)} / {fmtMoney(remainingAmount(bill))}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label="事件数" span={2}>
               {bill.sourceEvents
                 ? <span className="num">出库 {bill.sourceEvents.outboundOrders} · 入库 {bill.sourceEvents.receivingOrders}</span>
                 : '—'}
@@ -305,7 +322,7 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
           showIcon
           className="mb-4"
           message="确认后将重算税费并只记差额"
-          description="实报实销项按承运商账单金额填写；确认项勾选即表示已人工复核。提交后账单不再是待确认状态。"
+          description="实报实销项按「每单均摊金额」填写，系统将乘以本月应税出库笔数汇总计入并重算税费；确认项勾选即表示已人工复核。提交后账单不再是待确认状态。"
         />
         <Form form={finalizeForm} layout="vertical" name="finalize">
           {pendingSurcharges.length > 0 && (
@@ -318,10 +335,11 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
                 size="small"
                 pagination={false}
                 columns={[
-                  { title: '编码', dataIndex: 'feeType', width: 120, render: (v: string) => <span className="code">{v}</span> },
+                  { title: '编码', dataIndex: 'feeType', width: 100, render: (v: string) => <span className="code">{v}</span> },
                   { title: '说明', dataIndex: 'description', ellipsis: true },
+                  { title: '笔数', dataIndex: 'qty', width: 65, align: 'right' as const, render: (v: number | string) => <span className="num">{toNum(v)}</span> },
                   {
-                    title: '实际金额', width: 180,
+                    title: '每单均摊金额', width: 150,
                     render: (_: unknown, r: BillItem) => (
                       <Form.Item
                         name={`actual_${r.id}`}
@@ -329,6 +347,17 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
                         rules={[{ required: true, type: 'number', min: 0, message: '请填写 ≥ 0 的金额' }]}
                       >
                         <InputNumber style={{ width: '100%' }} min={0} precision={2} placeholder="0.00" />
+                      </Form.Item>
+                    ),
+                  },
+                  {
+                    title: '预计合计', width: 110, align: 'right' as const,
+                    render: (_: unknown, r: BillItem) => (
+                      <Form.Item noStyle shouldUpdate>
+                        {() => {
+                          const unit = toNum(finalizeForm.getFieldValue(`actual_${r.id}`));
+                          return <b className="num">{fmtMoney(unit * toNum(r.qty))}</b>;
+                        }}
                       </Form.Item>
                     ),
                   },
@@ -364,9 +393,11 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
         onOk={doMarkPaid}
         destroyOnHidden
       >
-        {bill?.isProvisional
-          ? '该账单仍有待确认项，确认按当前金额记收款？'
-          : `将记录一笔 ${fmtMoney(bill?.amount)} 的收款并更新客户余额。`}
+        {bill?.status === 'partially_paid'
+          ? `该账单已付 ${fmtMoney(bill.paidAmount)}，本次将补收尾款 ${fmtMoney(remainingAmount(bill))} 并更新客户余额，标记为已结清。`
+          : bill?.isProvisional
+            ? `该账单仍有待确认项，确认按当前金额 ${fmtMoney(bill.amount)} 记收款？`
+            : `将记录一笔 ${fmtMoney(bill?.amount)} 的收款并更新客户余额。`}
       </Modal>
     </Drawer>
   );

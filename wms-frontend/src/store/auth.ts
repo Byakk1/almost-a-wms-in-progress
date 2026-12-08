@@ -10,11 +10,13 @@ interface UserInfo {
 
 interface AuthState {
   token: string | null;
+  refreshToken: string | null;
   userInfo: UserInfo | null;
   warehouseId: string | null;
-  setToken: (token: string) => void;
-  setUserInfo: (info: UserInfo) => void;
-  setWarehouseId: (id: string) => void;
+  setToken: (token: string | null) => void;
+  setRefreshToken: (token: string | null) => void;
+  setUserInfo: (info: UserInfo | null) => void;
+  setWarehouseId: (id: string | null) => void;
   logout: () => void;
 }
 
@@ -22,11 +24,16 @@ export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
       token: null,
+      refreshToken: null,
       userInfo: null,
-      warehouseId: 'WH-SHENZHEN-001', // Default selected warehouse ID
+      warehouseId: null,
 
       setToken: (token) => {
         set({ token });
+      },
+
+      setRefreshToken: (refreshToken) => {
+        set({ refreshToken });
       },
 
       setUserInfo: (userInfo) => {
@@ -34,13 +41,14 @@ export const useAuthStore = create<AuthState>()(
       },
 
       setWarehouseId: (warehouseId) => {
-        localStorage.setItem('warehouseId', warehouseId);
+        if (warehouseId) localStorage.setItem('warehouseId', warehouseId);
+        else localStorage.removeItem('warehouseId');
         set({ warehouseId });
       },
 
       logout: () => {
         localStorage.removeItem('warehouseId');
-        set({ token: null, userInfo: null, warehouseId: null });
+        set({ token: null, refreshToken: null, userInfo: null, warehouseId: null });
       },
     }),
     {
