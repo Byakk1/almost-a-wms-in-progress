@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { BillsService } from '../src/bills/bills.service';
 import { RateCardsService } from '../src/rate-cards/rate-cards.service';
@@ -74,14 +75,21 @@ async function main() {
   const line = (b: any, t: string) => Number(b.items.find((i: any) => i.feeType === t)?.totalAmount ?? NaN);
   const periodEnd = (y: number, m: number) => new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1, 0, 0, 0, -1));
 
-  // ─── Case 1: BC → GST 5 + PST 7 as TWO lines ─────────────────────────
+  // ─── Case 1: BC → federal GST 5% only (no PST on standalone 3PL) ──────
   await mk('BC1', new Date(Date.UTC(2026, 6, 10)));
   const bc: any = await svc.generateMonthlyBill(cust.id, '2026-07');
   const at07 = periodEnd(2026, 7);
   cmp('BC GST_BC = base × GST%', r2(BASE * rate('CA', 'BC', 'GST', at07)! / 100), line(bc, 'GST_BC'));
-  cmp('BC PST_BC = base × PST%', r2(BASE * rate('CA', 'BC', 'PST', at07)! / 100), line(bc, 'PST_BC'));
-  cmp('BC: exactly 2 TAX lines', 2, bc.items.filter((i: any) => i.kind === 'TAX').length);
-  cmp('BC: PST is NOT compounded on GST (tax on base only)', r2(BASE * 0.07), line(bc, 'PST_BC'));
+  cmp('BC: PST_BC absent (3PL exempt from BC PST)', true, !bc.items.some((i: any) => i.feeType === 'PST_BC'));
+  cmp('BC: exactly 1 TAX line (GST_BC)', 1, bc.items.filter((i: any) => i.kind === 'TAX').length);
+
+  // ─── Case 1b: QC → GST 5% + QST 9.975% as TWO non-compounded lines ─────
+  await mk('QC1', new Date(Date.UTC(2026, 5, 10)), { recipientProvince: 'Quebec' });
+  const qc: any = await svc.generateMonthlyBill(cust.id, '2026-06');
+  const at06 = periodEnd(2026, 6);
+  cmp('QC GST_QC = base × 5%', r2(BASE * rate('CA', 'QC', 'GST', at06)! / 100), line(qc, 'GST_QC'));
+  cmp('QC QST_QC = base × 9.975% (not compounded on GST)', r2(BASE * 0.09975), line(qc, 'QST_QC'));
+  cmp('QC: exactly 2 TAX lines', 2, qc.items.filter((i: any) => i.kind === 'TAX').length);
 
   // ─── Case 2: NS rate boundary — March 2025 (15%) vs May 2025 (14%) ───
   await mk('NS-MAR', new Date(Date.UTC(2025, 2, 10)), { recipientProvince: 'NS' });
@@ -99,9 +107,9 @@ async function main() {
   await mk('MX-AU', new Date(Date.UTC(2026, 7, 7)), { recipientCountry: 'AU', recipientProvince: 'VIC' });
   await mk('MX-NZ', new Date(Date.UTC(2026, 7, 8)), { recipientCountry: 'NZ', recipientProvince: 'BOP' });
   const mx: any = await svc.generateMonthlyBill(cust.id, '2026-08');
-  const expMxTax = r2(r2(BASE * 0.13) + r2(BASE * 0.05) + r2(BASE * 0.07));
+  const expMxTax = r2(r2(BASE * 0.13) + r2(BASE * 0.05));
   cmp('mixed: HST_ON', r2(BASE * 0.13), line(mx, 'HST_ON'));
-  cmp('mixed: GST_BC + PST_BC', r2(r2(BASE * 0.05) + r2(BASE * 0.07)), r2(line(mx, 'GST_BC') + line(mx, 'PST_BC')));
+  cmp('mixed: GST_BC (5% only)', r2(BASE * 0.05), line(mx, 'GST_BC'));
   cmp('mixed: EXPORT_AU explicit 0.00', 0, line(mx, 'EXPORT_AU'));
   cmp('mixed: EXPORT_NZ explicit 0.00 (NZ handled like AU, not special-cased)', 0, line(mx, 'EXPORT_NZ'));
   cmp('mixed: total = 4 × base + CA tax only', r2(4 * BASE + expMxTax), Number(mx.amount));
@@ -130,8 +138,8 @@ async function main() {
   const balBefore = Number((await prisma.customer.findUniqueOrThrow({ where: { id: cust.id } })).balance);
   const fin: any = await svc.finalize(mx.id, [{ code: 'FUEL', amount: 5 }], ['EXPORT_ZERO_RATED']);
   const balAfter1 = Number((await prisma.customer.findUniqueOrThrow({ where: { id: cust.id } })).balance);
-  // expected delta: +4×5 fuel = 20, plus tax on fuel for CA orders: ON 5×13%=0.65, BC 5×(5+7)%=0.60 → 21.25
-  const expDelta = r2(20 + r2(5 * 0.13) + r2(5 * 0.05) + r2(5 * 0.07));
+  // expected delta: +4×5 fuel = 20, plus tax on fuel for CA orders: ON 5×13%=0.65, BC 5×5%=0.25 → 20.90
+  const expDelta = r2(20 + r2(5 * 0.13) + r2(5 * 0.05));
   cmp('finalize: delta = fuel + tax-on-fuel for CA orders only', expDelta, fin.delta);
   cmp('finalize: balance moved by exactly delta', r2(balBefore - expDelta), balAfter1);
   let second = 'no-error';

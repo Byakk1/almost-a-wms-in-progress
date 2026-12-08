@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ValidationPipe } from '@nestjs/common';
@@ -94,9 +95,9 @@ async function run(prisma: PrismaService) {
   const customer = await signIn('customer', 'CUSTOMER');
   const finance = await signIn('finance', 'FINANCE');
   const service = await signIn('service', 'CUSTOMER_SERVICE');
-  const operator = await signIn('operator', 'OPERATOR');
+  const operator = await signIn('operator', 'OPERATOR', whA.id);
   const lead = await signIn('lead', 'WAREHOUSE_ADMIN', whA.id);
-  const junior = await signIn('junior', 'OPERATOR');
+  const junior = await signIn('junior', 'OPERATOR', whA.id);
   const leaver = await signIn('leaver', 'OPERATOR');
   const staffA = await create('staff-a', 'OPERATOR', whA.id);
   const staffB = await create('staff-b', 'OPERATOR', whB.id);

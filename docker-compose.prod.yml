@@ -1,0 +1,46 @@
+# Cherry WMS production stack (behind an edge TLS reverse proxy such as Caddy, Nginx, or Cloudflare Tunnel).
+# Prerequisites:
+#   1. Populate wms-backend/.env from wms-backend/.env.example (DATABASE_URL, JWT_SECRET, JWT_REFRESH_SECRET, etc.)
+#   2. Register external daily storage snapshot + DB backup jobs (see docs/runbooks/backup-and-restore.md)
+#   3. Start: docker compose -f docker-compose.prod.yml up -d --build
+
+services:
+  backend:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./wms-backend/.env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      # Prefer external OS cron / Task Scheduler for daily snapshots; override to "on" if running in-process.
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+    expose:
+      - "3001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./wms-frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      # Loopback-only binding: terminate HTTPS at an edge reverse proxy in front of 127.0.0.1:8080.
+      - "127.0.0.1:${WMS_HTTP_PORT:-8080}:80"

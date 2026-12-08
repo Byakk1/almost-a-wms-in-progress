@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   CanActivate,
   ExecutionContext,
@@ -26,35 +27,98 @@ export class JwtAuthGuard implements CanActivate {
     if (isPublic) return true;
 
     const req = context.switchToHttp().getRequest();
+    const rawHeaderKey = req.headers['x-api-key'];
     const authorization = req.headers['authorization'];
+    const apiKeyToken =
+      typeof rawHeaderKey === 'string' && rawHeaderKey.trim()
+        ? rawHeaderKey.trim()
+        : typeof authorization === 'string' && authorization.startsWith('ApiKey ')
+          ? authorization.slice(7).trim()
+          : null;
+
+    if (apiKeyToken) {
+      const keyHash = createHash('sha256').update(apiKeyToken).digest('hex');
+      const key = await this.prisma.apiKey.findUnique({
+        where: { keyHash },
+        select: { id: true, name: true, role: true, warehouseId: true, isActive: true, expiresAt: true, lastUsedAt: true },
+      });
+      if (!key || !key.isActive) {
+        throw new UnauthorizedException('API Key 无效或已停用');
+      }
+      if (key.expiresAt && key.expiresAt <= new Date()) {
+        throw new UnauthorizedException('API Key 已过期');
+      }
+      const now = new Date();
+      if (!key.lastUsedAt || now.getTime() - key.lastUsedAt.getTime() > 60_000) {
+        let updatedCount: number | null = null;
+        try {
+          const res = await this.prisma.apiKey.updateMany({
+            where: { id: key.id, isActive: true },
+            data: { lastUsedAt: now },
+          });
+          updatedCount = res.count;
+        } catch {
+          // Non-fatal telemetry failure; allow authenticated request to proceed.
+        }
+        if (updatedCount === 0) {
+          throw new UnauthorizedException('API Key 无效或已停用');
+        }
+      }
+      req.user = {
+        sub: `apikey:${key.id}`,
+        email: `apikey:${key.name}`,
+        role: key.role,
+        warehouseId: key.warehouseId,
+        apiKeyId: key.id,
+      };
+      return true;
+    }
 
     if (!authorization || !authorization.startsWith('Bearer ')) {
       throw new UnauthorizedException('缺少 Bearer token');
     }
 
     const token = authorization.replace('Bearer ', '');
-    let payload: { sub?: string };
+    let payload: { sub?: string; tv?: number };
     try {
       payload = this.jwtService.verify(token, { secret: jwtSecret() });
     } catch {
       throw new UnauthorizedException('token 无效或已过期');
     }
 
-    // A JWT is valid for 7 days, but "deactivate" has to take effect now, not at
-    // expiry. One primary-key lookup per request buys an immediate lock-out; the
-    // same check also rejects tokens for users that no longer exist.
+    // A JWT is valid for 7 days, but "deactivate" and password resets have to take
+    // effect now, not at expiry. One primary-key lookup per request buys immediate
+    // lock-out and rejects tokens for users that no longer exist.
     const live = await this.prisma.user.findUnique({
       where: { id: payload.sub ?? '' },
-      select: { isActive: true, email: true, role: true, warehouseId: true },
+      select: {
+        isActive: true,
+        email: true,
+        role: true,
+        warehouseId: true,
+        customerId: true,
+        mustChangePassword: true,
+        tokenVersion: true,
+      },
     });
     if (!live?.isActive) {
       throw new UnauthorizedException('账号已停用或不存在');
     }
+    if ((payload.tv ?? 0) !== live.tokenVersion) {
+      throw new UnauthorizedException('登录状态已失效，请重新登录');
+    }
 
     // The token says who is calling; the row says what they are now. The role,
-    // warehouse and e-mail signed into the token are as old as the login, so a
-    // demotion or a reassignment would otherwise wait up to 7 days to apply.
-    req.user = { ...payload, email: live.email, role: live.role, warehouseId: live.warehouseId };
+    // warehouse, customer and e-mail signed into the token are as old as the login,
+    // so a demotion or a reassignment would otherwise wait up to 7 days to apply.
+    req.user = {
+      ...payload,
+      email: live.email,
+      role: live.role,
+      warehouseId: live.warehouseId,
+      customerId: live.customerId,
+      mustChangePassword: live.mustChangePassword,
+    };
     return true;
   }
 }

@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
@@ -35,11 +36,22 @@ const CARRIER = 'FIFO-E2E-EXP';
 
 async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) {
   // Order matters (FK): orders cascade items→allocations; then txns; then inventory; then locations.
-  const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true } });
+  const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true, orderNo: true } });
+  const orderIds = orders.map((o) => o.id);
+  const boxes = orderIds.length
+    ? await prisma.box.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } })
+    : [];
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
   const cardIds = cards.map((c) => c.id);
   // Audit rows have no FK, so nothing else would remove them.
-  await prisma.operationLog.deleteMany({ where: { entityId: { in: [...orders.map((o) => o.id), ...cardIds] } } });
+  await prisma.operationLog.deleteMany({
+    where: {
+      OR: [
+        { entityId: { in: [...orderIds, ...boxes.map((b) => b.id), ...cardIds] } },
+        ...(orders.length ? orders.map((o) => ({ entityType: 'BOX', description: { contains: o.orderNo } })) : []),
+      ],
+    },
+  });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });

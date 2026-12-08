@@ -11,7 +11,13 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
     }
 
     super({
-      adapter: new PrismaPg({ connectionString }),
+      adapter: new PrismaPg({
+        connectionString,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+        connectionTimeoutMillis: 15000,
+        idleTimeoutMillis: 20000,
+      }),
     });
   }
 

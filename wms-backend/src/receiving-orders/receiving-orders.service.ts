@@ -1,9 +1,12 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivingOrderStatus } from '@prisma/client';
-import { assertTransition, RECEIVING_TRANSITIONS } from '../common/state-machine';
+import { assertTransition, RECEIVING_TRANSITIONS, statusLabel } from '../common/state-machine';
+import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
+import { STORAGE_TYPES } from '../storage/storage-types';
+import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
 
 interface ListReceivingQuery {
   page?: number;
@@ -24,8 +27,10 @@ export class ReceivingOrdersService {
   async list(query: ListReceivingQuery) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
+    const wh = scopedWarehouseId();
 
     const where: any = {};
+    if (wh) where.warehouseId = wh;
     if (query.status) where.status = query.status;
     if (query.customerName) {
       where.customer = { name: { contains: query.customerName, mode: 'insensitive' } };
@@ -52,6 +57,7 @@ export class ReceivingOrdersService {
       status: r.status,
       operatorId: r.operatorId,
       remark: r.remark,
+      storageType: r.storageType,
       createdAt: r.createdAt,
       itemCount: r.items.length,
     }));
@@ -66,8 +72,34 @@ export class ReceivingOrdersService {
     warehouseId: string;
     trackingNo?: string;
     expectedQuantity: number;
+    storageType?: string;
     items?: Array<{ productId: string; expectedQty: number }>;
   }) {
+    // The service line decides which storage rate the stock is billed at.
+    const warehouseId = resolveScopedWarehouseForWrite(body.warehouseId)!;
+    const storageType = body.storageType ?? 'DROPSHIP';
+    if (!(STORAGE_TYPES as readonly string[]).includes(storageType)) {
+      throw new BadRequestException(`仓储业务线无效，可选：${STORAGE_TYPES.join(' / ')}`);
+    }
+
+    if (body.items?.length) {
+      const productIds = body.items.map((i) => i.productId);
+      const uniqueIds = [...new Set(productIds)];
+      if (uniqueIds.length !== productIds.length) {
+        throw new BadRequestException('收货明细包含重复商品');
+      }
+      const products = await this.prisma.product.findMany({
+        where: { id: { in: uniqueIds } },
+        select: { id: true, customerId: true },
+      });
+      if (
+        products.length !== uniqueIds.length ||
+        products.some((p) => p.customerId !== body.customerId)
+      ) {
+        throw new BadRequestException('商品不存在或不属于该客户');
+      }
+    }
+
     // Per-day sequential receivingNo derived from the highest existing number for
     // today's prefix — delete-safe, unlike the old count()+1. The bounded retry
     // covers a concurrent clash on the receivingNo unique constraint.
@@ -87,9 +119,10 @@ export class ReceivingOrdersService {
           data: {
             receivingNo,
             customerId: body.customerId,
-            warehouseId: body.warehouseId,
+            warehouseId,
             trackingNo: body.trackingNo,
             expectedQuantity: body.expectedQuantity,
+            storageType,
             status: 'PENDING',
             items: body.items
               ? {
@@ -135,6 +168,7 @@ export class ReceivingOrdersService {
       },
     });
     if (!order) throw new NotFoundException('收货单不存在');
+    assertWarehouseAccess(order.warehouseId);
     return order;
   }
 
@@ -146,7 +180,7 @@ export class ReceivingOrdersService {
 
     const updated = await this.prisma.receivingOrder.update({
       where: { id },
-      data: { status: 'ARRIVED' },
+      data: { status: 'ARRIVED', arrivedAt: order.arrivedAt ?? new Date() },
     });
 
     await this.opLog.log({
@@ -181,17 +215,23 @@ export class ReceivingOrdersService {
   // ─── Action: Receive / Scan (扫码收货) ──────────────────────────────
 
   async receive(id: string, body: { sku: string; qty: number; locationId?: string }) {
+    const qty = Number(body.qty);
+    if (!Number.isInteger(qty) || qty < 1) {
+      throw new BadRequestException('收货数量必须为正整数');
+    }
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.receivingOrder.findUnique({
         where: { id },
         include: { items: { include: { product: true } } },
       });
       if (!order) throw new NotFoundException('收货单不存在');
+      assertWarehouseAccess(order.warehouseId);
 
       // Must be in CHECKING or RECEIVING to scan
       if (order.status !== 'CHECKING' && order.status !== 'RECEIVING') {
-        throw new BadRequestException(
-          `当前状态 [${order.status}] 不允许扫码收货，需先验收`,
+        throw new StaleStateException(
+          `收货单当前状态为「${statusLabel(RECEIVING_TRANSITIONS, order.status)}」，无法扫码收货。请刷新页面。`,
         );
       }
 
@@ -199,43 +239,54 @@ export class ReceivingOrdersService {
       const item = order.items.find((i) => i.product.sku === body.sku);
       if (!item) throw new NotFoundException(`订单中不存在 SKU: ${body.sku}`);
 
-      const newReceivedQty = item.receivedQty + Number(body.qty);
-      if (newReceivedQty > item.expectedQty) {
+      // Atomic bounded increment prevents concurrent over-receipt under READ COMMITTED.
+      const itemClaimed = await tx.receivingItem.updateMany({
+        where: { id: item.id, receivedQty: { lte: item.expectedQty - qty } },
+        data: { receivedQty: { increment: qty } },
+      });
+      if (itemClaimed.count === 0) {
+        const latestItem = await tx.receivingItem.findUnique({ where: { id: item.id } });
+        const curReceived = latestItem?.receivedQty ?? item.receivedQty;
         throw new BadRequestException(
-          `收货数量超出预期：已收 ${item.receivedQty}，本次 ${body.qty}，预期 ${item.expectedQty}`,
+          `收货数量超出预期：已收 ${curReceived}，本次 ${qty}，预期 ${item.expectedQty}`,
         );
       }
 
-      // Update item
-      await tx.receivingItem.update({
-        where: { id: item.id },
-        data: { receivedQty: newReceivedQty },
-      });
-
-      // Update order totals and status → RECEIVING
-      const newActualQty = order.actualQuantity + Number(body.qty);
-      await tx.receivingOrder.update({
-        where: { id },
+      // Conditional status claim guarantees we never advance a receipt that was already completed concurrently.
+      const orderClaimed = await tx.receivingOrder.updateMany({
+        where: { id, status: { in: ['CHECKING', 'RECEIVING'] } },
         data: {
-          actualQuantity: newActualQty,
+          actualQuantity: { increment: qty },
           status: 'RECEIVING',
         },
       });
+      if (orderClaimed.count === 0) {
+        const latestOrder = await tx.receivingOrder.findUnique({ where: { id } });
+        throw new StaleStateException(
+          `收货单当前状态为「${statusLabel(RECEIVING_TRANSITIONS, latestOrder?.status ?? order.status)}」，无法扫码收货。请刷新页面。`,
+        );
+      }
+
+      const [updatedItem, updatedOrder] = await Promise.all([
+        tx.receivingItem.findUniqueOrThrow({ where: { id: item.id } }),
+        tx.receivingOrder.findUniqueOrThrow({ where: { id } }),
+      ]);
+      const prevActualQty = updatedOrder.actualQuantity - qty;
 
       // Audit log
       await this.opLog.log({
         entityType: 'RECEIVING_ORDER', entityId: id, action: 'RECEIVE',
-        beforeData: { actualQuantity: order.actualQuantity, status: order.status },
-        afterData: { actualQuantity: newActualQty, status: 'RECEIVING' },
-        description: `收货单 ${order.receivingNo} 扫码收货 SKU:${body.sku} x${body.qty}`,
+        beforeData: { actualQuantity: prevActualQty, status: order.status },
+        afterData: { actualQuantity: updatedOrder.actualQuantity, status: 'RECEIVING' },
+        description: `收货单 ${order.receivingNo} 扫码收货 SKU:${body.sku} x${qty}`,
       }, tx);
 
       return {
         receivingNo: order.receivingNo,
         scannedSku: body.sku,
-        scannedQty: body.qty,
-        newReceivedQty,
-        orderActualQty: newActualQty,
+        scannedQty: qty,
+        newReceivedQty: updatedItem.receivedQty,
+        orderActualQty: updatedOrder.actualQuantity,
         locationId: body.locationId,
       };
     });
@@ -254,15 +305,28 @@ export class ReceivingOrdersService {
         return await this.prisma.$transaction(async (tx) => {
           const order = await tx.receivingOrder.findUnique({
             where: { id },
-            include: { items: { include: { product: true } } },
+            select: { id: true, receivingNo: true, warehouseId: true, status: true },
           });
           if (!order) throw new NotFoundException('收货单不存在');
+          assertWarehouseAccess(order.warehouseId);
           assertTransition(order.status, 'COMPLETED', RECEIVING_TRANSITIONS, '收货单');
 
-          // Update order status
-          await tx.receivingOrder.update({
-            where: { id },
+          // Conditional status claim acquires the row lock before generating putaway tasks.
+          const claimed = await tx.receivingOrder.updateMany({
+            where: { id, status: 'RECEIVING' },
             data: { status: 'COMPLETED' },
+          });
+          if (claimed.count === 0) {
+            const latest = await tx.receivingOrder.findUnique({ where: { id }, select: { status: true } });
+            throw new StaleStateException(
+              `收货单当前状态为「${statusLabel(RECEIVING_TRANSITIONS, latest?.status ?? order.status)}」，无法执行此操作。请刷新页面。`,
+            );
+          }
+
+          // Re-read items AFTER acquiring the order row lock so no concurrent receive() is missed.
+          const items = await tx.receivingItem.findMany({
+            where: { receivingOrderId: id },
+            include: { product: true },
           });
 
           // Per-day sequential taskNo from the highest existing number for today's
@@ -277,7 +341,7 @@ export class ReceivingOrdersService {
 
           // Auto-generate putaway tasks for each received item
           const putawayTasks: any[] = [];
-          for (const item of order.items) {
+          for (const item of items) {
             if (item.receivedQty > 0) {
               const taskNo = nextDocNo(prefix, lastNo, 3);
               lastNo = taskNo;
@@ -296,10 +360,10 @@ export class ReceivingOrdersService {
             }
           }
 
-          // Move to PUTAWAY_PENDING
+          // Move to PUTAWAY_PENDING and stamp immutable completedAt for billing
           const updatedOrder = await tx.receivingOrder.update({
             where: { id },
-            data: { status: 'PUTAWAY_PENDING' },
+            data: { status: 'PUTAWAY_PENDING', completedAt: new Date() },
           });
 
           // Audit log
@@ -368,6 +432,7 @@ export class ReceivingOrdersService {
   private async findOrThrow(id: string) {
     const order = await this.prisma.receivingOrder.findUnique({ where: { id } });
     if (!order) throw new NotFoundException('收货单不存在');
+    assertWarehouseAccess(order.warehouseId);
     return order;
   }
 }

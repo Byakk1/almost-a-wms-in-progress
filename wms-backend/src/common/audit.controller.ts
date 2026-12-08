@@ -13,14 +13,11 @@ export class AuditController {
 
   // ─── Operation Logs ─────────────────────────────────────────────────
 
-  /** Get all operation logs for a specific entity (e.g. a receiving order) */
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
-  @Get('operations/:entityType/:entityId')
-  async operationsByEntity(
-    @Param('entityType') entityType: string,
-    @Param('entityId') entityId: string,
-  ) {
-    return ok(await this.opLog.listByEntity(entityType, entityId));
+  /** P2-08: Verify tamper-evident SHA-256 hash chain over OperationLog rows */
+  @Roles('SUPER_ADMIN')
+  @Get('verify-chain')
+  async verifyChain(@Query('limit') limit?: number) {
+    return ok(await this.opLog.verifyHashChain(Number(limit ?? 5000)));
   }
 
   /** Get recent operations across all entities (admin audit view) */
@@ -29,15 +26,20 @@ export class AuditController {
   async recentOperations(
     @Query('page') page?: number,
     @Query('pageSize') pageSize?: number,
+    @Query('entityType') entityType?: string,
+    @Query('action') action?: string,
+    @Query('operatorId') operatorId?: string,
+    @Query('keyword') keyword?: string,
   ) {
     const result = await this.opLog.listRecent(
       Number(page ?? 1),
       Number(pageSize ?? 50),
+      { entityType, action, operatorId, keyword },
     );
     return ok(result.data, result.pagination);
   }
 
-  /** Get operations by a specific operator (for KPI) */
+  /** Get operations by a specific operator (for KPI) — registered BEFORE :entityType/:entityId */
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Get('operations/operator/:operatorId')
   async operationsByOperator(
@@ -51,6 +53,16 @@ export class AuditController {
       Number(pageSize ?? 50),
     );
     return ok(result.data, result.pagination);
+  }
+
+  /** Get all operation logs for a specific entity (e.g. a receiving order) */
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Get('operations/:entityType/:entityId')
+  async operationsByEntity(
+    @Param('entityType') entityType: string,
+    @Param('entityId') entityId: string,
+  ) {
+    return ok(await this.opLog.listByEntity(entityType, entityId));
   }
 
   // ─── Inventory Transactions ─────────────────────────────────────────
@@ -73,17 +85,7 @@ export class AuditController {
     return ok(result.data, result.pagination);
   }
 
-  /** Get inventory transactions linked to a specific document */
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
-  @Get('inventory-transactions/:refType/:refId')
-  async inventoryTransactionsByRef(
-    @Param('refType') refType: string,
-    @Param('refId') refId: string,
-  ) {
-    return ok(await this.invTx.listByRef(refType, refId));
-  }
-
-  /** Get inventory transactions for a specific location */
+  /** Get inventory transactions for a specific location — registered BEFORE :refType/:refId */
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Get('inventory-transactions/location/:locationId')
   async inventoryTransactionsByLocation(
@@ -97,5 +99,15 @@ export class AuditController {
       Number(pageSize ?? 20),
     );
     return ok(result.data, result.pagination);
+  }
+
+  /** Get inventory transactions linked to a specific document */
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('inventory-transactions/:refType/:refId')
+  async inventoryTransactionsByRef(
+    @Param('refType') refType: string,
+    @Param('refId') refId: string,
+  ) {
+    return ok(await this.invTx.listByRef(refType, refId));
   }
 }

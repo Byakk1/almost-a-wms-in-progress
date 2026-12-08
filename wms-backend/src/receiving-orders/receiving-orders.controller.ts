@@ -2,6 +2,11 @@ import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { ReceivingOrdersService } from './receiving-orders.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import {
+  CreateReceivingOrderDto,
+  ReceiveScanDto,
+  ReceivingExceptionDto,
+} from './dto/receiving-order.dto';
 
 @Controller('receiving-orders')
 export class ReceivingOrdersController {
@@ -25,15 +30,7 @@ export class ReceivingOrdersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
   @Post()
-  async create(
-    @Body() body: {
-      customerId: string;
-      warehouseId: string;
-      trackingNo?: string;
-      expectedQuantity: number;
-      items?: Array<{ productId: string; expectedQty: number }>;
-    },
-  ) {
+  async create(@Body() body: CreateReceivingOrderDto) {
     return ok(await this.svc.create(body));
   }
 
@@ -65,10 +62,7 @@ export class ReceivingOrdersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post(':id/receive')
-  async receive(
-    @Param('id') id: string,
-    @Body() body: { sku: string; qty: number; locationId?: string },
-  ) {
+  async receive(@Param('id') id: string, @Body() body: ReceiveScanDto) {
     return ok(await this.svc.receive(id, body));
   }
 
@@ -84,7 +78,7 @@ export class ReceivingOrdersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Post(':id/exception')
-  async markException(@Param('id') id: string, @Body() body: { reason: string }) {
+  async markException(@Param('id') id: string, @Body() body: ReceivingExceptionDto) {
     return ok(await this.svc.markException(id, body));
   }
 

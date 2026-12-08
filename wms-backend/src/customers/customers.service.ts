@@ -72,16 +72,34 @@ export class CustomersService {
     level?: 'NORMAL' | 'VIP' | 'VVIP';
     creditLimit?: number;
   }) {
-    const row = await this.prisma.customer.create({
-      data: {
-        code: body.customerCode,
-        name: body.name,
-        contactName: body.contactName ?? '',
-        phone: body.phone ?? '',
-        creditLimit: Number(body.creditLimit ?? 0),
-        balance: 0,
-        status: 'ACTIVE',
-      },
+    const row = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.customer.create({
+        data: {
+          code: body.customerCode,
+          name: body.name,
+          contactName: body.contactName ?? '',
+          phone: body.phone ?? '',
+          creditLimit: Number(body.creditLimit ?? 0),
+          balance: 0,
+          status: 'ACTIVE',
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: 'CUSTOMER',
+          entityId: created.id,
+          action: 'CREATE',
+          afterData: {
+            code: created.code,
+            name: created.name,
+            creditLimit: Number(created.creditLimit),
+            status: created.status,
+          },
+          description: `新建客户 ${created.code} ${created.name}`,
+        },
+        tx,
+      );
+      return created;
     });
 
     return this.toApiRow(row, body.level ?? 'NORMAL');
@@ -107,42 +125,96 @@ export class CustomersService {
       creditLimit: number;
     }>,
   ) {
-    const exists = await this.prisma.customer.findUnique({ where: { id } });
-    if (!exists) {
-      throw new NotFoundException('客户不存在');
-    }
+    const row = await this.prisma.$transaction(async (tx) => {
+      const exists = await tx.customer.findUnique({ where: { id } });
+      if (!exists) {
+        throw new NotFoundException('客户不存在');
+      }
 
-    const row = await this.prisma.customer.update({
-      where: { id },
-      data: {
-        ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.contactName !== undefined ? { contactName: body.contactName } : {}),
-        ...(body.phone !== undefined ? { phone: body.phone } : {}),
-        ...(body.creditLimit !== undefined ? { creditLimit: Number(body.creditLimit) } : {}),
-      },
+      const updated = await tx.customer.update({
+        where: { id },
+        data: {
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.contactName !== undefined ? { contactName: body.contactName } : {}),
+          ...(body.phone !== undefined ? { phone: body.phone } : {}),
+          ...(body.creditLimit !== undefined ? { creditLimit: Number(body.creditLimit) } : {}),
+        },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'CUSTOMER',
+          entityId: id,
+          action: 'UPDATE',
+          beforeData: {
+            name: exists.name,
+            contactName: exists.contactName,
+            phone: exists.phone,
+            creditLimit: Number(exists.creditLimit),
+          },
+          afterData: {
+            name: updated.name,
+            contactName: updated.contactName,
+            phone: updated.phone,
+            creditLimit: Number(updated.creditLimit),
+          },
+          description: `更新客户 ${updated.code} ${updated.name}`,
+        },
+        tx,
+      );
+
+      return updated;
     });
 
     return this.toApiRow(row, body.level);
   }
 
   async remove(id: string) {
-    const exists = await this.prisma.customer.findUnique({ where: { id } });
-    if (!exists) {
-      throw new NotFoundException('客户不存在');
-    }
-    await this.prisma.customer.delete({ where: { id } });
-    return true;
+    return this.prisma.$transaction(async (tx) => {
+      const exists = await tx.customer.findUnique({ where: { id } });
+      if (!exists) {
+        throw new NotFoundException('客户不存在');
+      }
+      await tx.customer.delete({ where: { id } });
+      await this.opLog.log(
+        {
+          entityType: 'CUSTOMER',
+          entityId: id,
+          action: 'DELETE',
+          beforeData: { code: exists.code, name: exists.name, status: exists.status },
+          description: `删除客户 ${exists.code} ${exists.name}`,
+        },
+        tx,
+      );
+      return true;
+    });
   }
 
   async changeStatus(id: string, status: 'ACTIVE' | 'INACTIVE') {
-    const exists = await this.prisma.customer.findUnique({ where: { id } });
-    if (!exists) {
-      throw new NotFoundException('客户不存在');
-    }
+    const row = await this.prisma.$transaction(async (tx) => {
+      const exists = await tx.customer.findUnique({ where: { id } });
+      if (!exists) {
+        throw new NotFoundException('客户不存在');
+      }
 
-    const row = await this.prisma.customer.update({
-      where: { id },
-      data: { status: status as CustomerStatus },
+      const updated = await tx.customer.update({
+        where: { id },
+        data: { status: status as CustomerStatus },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'CUSTOMER',
+          entityId: id,
+          action: 'CHANGE_STATUS',
+          beforeData: { status: exists.status },
+          afterData: { status: updated.status },
+          description: `变更客户状态 ${updated.code}：${exists.status} → ${updated.status}`,
+        },
+        tx,
+      );
+
+      return updated;
     });
 
     return this.toApiRow(row);

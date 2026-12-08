@@ -22,8 +22,12 @@ export class BoxesController {
     @Query('status') status?: string,
     @Query('boxNo') boxNo?: string,
     @Query('transitOrderId') transitOrderId?: string,
+    @Query('outboundOrderId') outboundOrderId?: string,
+    @Query('ownerType') ownerType?: string,
   ) {
-    const result = await this.svc.list({ page, pageSize, status, boxNo, transitOrderId });
+    const result = await this.svc.list({
+      page, pageSize, status, boxNo, transitOrderId, outboundOrderId, ownerType,
+    });
     return ok(result.data, result.pagination);
   }
 

@@ -90,7 +90,7 @@ const j = assembleCharges({
   taxes: TAX_NS,
 });
 push('non-taxable surcharge: counted in the total, excluded from the taxable base',
-  j.surcharges === 20 && j.taxableSubtotal === 100 && j.total === 115);
+  j.surcharges === 20 && j.taxableSubtotal === 100 && j.tax === 15 && j.total === 135);
 
 // ─── E4: handling joins the taxable base (ancillary rule, decision 3) ─
 const handling = { code: 'OUTBOUND_HANDLING', name: '出库操作费', amount: 7 };

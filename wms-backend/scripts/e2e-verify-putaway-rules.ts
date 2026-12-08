@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { PutawayRulesService } from '../src/putaway-rules/putaway-rules.service';
 import { PutawayTasksService } from '../src/putaway-tasks/putaway-tasks.service';

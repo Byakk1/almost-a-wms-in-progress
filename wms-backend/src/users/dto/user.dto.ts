@@ -1,4 +1,4 @@
-import { IsEmail, IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 /** Mirrors Prisma `enum Role` — the DTO must never accept a role the guard doesn't know. */
@@ -35,6 +35,14 @@ export class CreateUserDto {
   @IsOptional()
   @IsString()
   warehouseId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  mustChangePassword?: boolean;
 }
 
 /** Body for PUT /users/:id — every field optional, role changes are guarded in the service. */
@@ -57,6 +65,10 @@ export class UpdateUserDto {
   @IsOptional()
   @IsString()
   warehouseId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
 }
 
 export class ListUsersQueryDto {

@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
+import { HumanSessionOnly } from '../common/decorators/human-session-only.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { UsersService, Actor } from './users.service';
 import { CreateUserDto, ListUsersQueryDto, UpdateUserDto } from './dto/user.dto';
@@ -9,6 +10,7 @@ import { CreateUserDto, ListUsersQueryDto, UpdateUserDto } from './dto/user.dto'
  * only — a warehouse admin can see who has access to their warehouse but cannot
  * mint or disable accounts (see PRD §10 for the deferred question).
  */
+@HumanSessionOnly()
 @Controller('users')
 export class UsersController {
   constructor(private readonly users: UsersService) {}

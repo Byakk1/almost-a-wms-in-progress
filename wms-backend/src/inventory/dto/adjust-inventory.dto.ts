@@ -1,24 +1,40 @@
-import { IsInt, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsInt, IsNotEmpty, IsOptional, IsString, NotEquals, ValidateIf } from 'class-validator';
 
 /**
- * Inventory adjust DTO. Manually nudges on-hand stock for one SKU at one location.
+ * Inventory adjust DTO. Manually nudges on-hand stock for one SKU at one location
+ * (or directly by `inventoryId`).
  *
- * `deltaQty` may be negative (decrement) but must be a finite integer — the qty
- * columns are Prisma `Int`. `@IsInt` rejects NaN / Infinity / non-integers, which
- * retires the previous hand-rolled `Number.isFinite` guard in the service. The
- * service still enforces the business rule that available/total may not go below 0.
+ * `deltaQty` may be negative (decrement) or positive (increment), must be a non-zero
+ * finite integer — the qty columns are Prisma `Int`. The service enforces atomically
+ * inside `$transaction` that available/total may never go below 0.
  */
 export class AdjustInventoryDto {
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  sku!: string;
+  inventoryId?: string;
 
+  @IsOptional()
+  @IsString()
+  batchNo?: string;
+
+  @ValidateIf((o) => !o.inventoryId)
   @IsString()
   @IsNotEmpty()
-  locationCode!: string;
+  sku?: string;
+
+  @ValidateIf((o) => !o.inventoryId)
+  @IsString()
+  @IsNotEmpty()
+  locationCode?: string;
 
   @IsInt({ message: '调整数量必须为整数（deltaQty）' })
+  @NotEquals(0, { message: '调整数量不能为 0（deltaQty）' })
   deltaQty!: number;
+
+  @IsString({ message: '请选择调整原因码（reasonCode）' })
+  @IsNotEmpty({ message: '请选择调整原因码（reasonCode）' })
+  reasonCode!: string;
 
   @IsOptional()
   @IsString()

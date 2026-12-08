@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -196,8 +197,8 @@ async function main() {
   let noBin = '';
   try { await putaway(t3, { locationId: undefined as any, qty: 5 }); } catch (e: any) { noBin = `${e?.status} ${e?.message}`; }
   push('S3: missing bin → 400 saying so, not a lookup of some other bin', noBin.startsWith('400') && noBin.includes('库位不能为空'));
-  push('S3: a completed task cannot be shelved again → 400',
-    (await expectStatus(() => putaway(t1.id, { locationId: L1.id, qty: 5 }))) === 400);
+  push('S3: a completed task cannot be shelved again → 409 (STALE_STATE)',
+    (await expectStatus(() => putaway(t1.id, { locationId: L1.id, qty: 5 }))) === 409);
 
   // ─── S4. One task submitted five times at once ───────────────────────
   const t4 = await mkTask(4);

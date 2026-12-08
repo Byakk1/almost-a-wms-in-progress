@@ -7,7 +7,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 export class WarehousesController {
   constructor(private readonly svc: WarehousesService) {}
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get()
   async list() {
     return ok(await this.svc.list());

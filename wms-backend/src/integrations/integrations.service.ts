@@ -1,0 +1,282 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { OperationLogService } from '../common/operation-log.service';
+import { NO_WAREHOUSE_SENTINEL, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
+import { CreateWebhookDto, DispatchOutboxDto, EnqueueOutboxDto } from './dto/integrations.dto';
+
+function isBlockedHost(rawUrl: string): boolean {
+  if (process.env.ALLOW_LOCAL_WEBHOOKS === 'true') return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.endsWith('.internal')
+    );
+  } catch {
+    return true;
+  }
+}
+
+function matchesEvent(subscriptionEvents: string, eventType: string): boolean {
+  const list = subscriptionEvents
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.includes('*') || list.includes(eventType);
+}
+
+/**
+ * P2-02: Integration Hub — Webhook subscriptions, Transactional Outbox with
+ * HMAC-SHA256 signing + exponential backoff + Dead Letter Queue, and Daily Reconciliation.
+ */
+@Injectable()
+export class IntegrationsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly opLog: OperationLogService,
+  ) {}
+
+  async listWebhooks() {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) return [];
+    const rows = await this.prisma.webhookSubscription.findMany({
+      where: wh ? { OR: [{ warehouseId: wh }, { warehouseId: null }] } : {},
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((r) => ({ ...r, secret: `${r.secret.slice(0, 8)}...` }));
+  }
+
+  async createWebhook(dto: CreateWebhookDto, actor?: { sub?: string; email?: string }) {
+    if (isBlockedHost(dto.url)) {
+      throw new BadRequestException('不允许注册内网或回环地址的 Webhook URL');
+    }
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId) ?? null;
+    const secret = `whsec_${randomBytes(24).toString('hex')}`;
+    const created = await this.prisma.webhookSubscription.create({
+      data: {
+        name: dto.name.trim(),
+        url: dto.url.trim(),
+        secret,
+        events: dto.events?.trim() || '*',
+        warehouseId,
+        createdBy: actor?.email ?? actor?.sub ?? null,
+      },
+    });
+    await this.opLog.log({
+      entityType: 'WEBHOOK_SUBSCRIPTION',
+      entityId: created.id,
+      action: 'CREATE',
+      afterData: { name: created.name, url: created.url, events: created.events, warehouseId },
+      description: `创建 Webhook 订阅 ${created.name}`,
+      operatorId: actor?.sub,
+    });
+    return created; // secret shown once on creation
+  }
+
+  async deleteWebhook(id: string, actor?: { sub?: string }) {
+    const existing = await this.prisma.webhookSubscription.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Webhook 订阅不存在');
+    await this.prisma.webhookSubscription.delete({ where: { id } });
+    await this.opLog.log({
+      entityType: 'WEBHOOK_SUBSCRIPTION',
+      entityId: id,
+      action: 'DELETE',
+      description: `删除 Webhook 订阅 ${existing.name}`,
+      operatorId: actor?.sub,
+    });
+    return { deleted: true, id };
+  }
+
+  async enqueueEvent(dto: EnqueueOutboxDto, tx?: any) {
+    const db = tx || this.prisma;
+    return db.outboxEvent.create({
+      data: {
+        eventType: dto.eventType,
+        entityType: dto.entityType,
+        entityId: dto.entityId,
+        warehouseId: dto.warehouseId ?? null,
+        payload: JSON.stringify(dto.payload ?? {}),
+        status: 'PENDING',
+      },
+    });
+  }
+
+  async listOutbox(query: { page?: number; pageSize?: number; status?: string }) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) return { data: [], pagination: { page, pageSize, total: 0 } };
+
+    const where: any = {};
+    if (wh) where.warehouseId = wh;
+    if (query.status?.trim()) where.status = query.status.trim();
+
+    const [rows, total] = await Promise.all([
+      this.prisma.outboxEvent.findMany({
+        where,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.outboxEvent.count({ where }),
+    ]);
+    return { data: rows, pagination: { page, pageSize, total } };
+  }
+
+  /**
+   * Dispatch due PENDING / FAILED outbox events with exponential backoff & DLQ.
+   */
+  async dispatchOutbox(dto: DispatchOutboxDto = {}) {
+    const limit = Math.min(100, Math.max(1, Number(dto.limit) || 25));
+    const now = new Date();
+    const due = await this.prisma.outboxEvent.findMany({
+      where: {
+        status: { in: ['PENDING', 'FAILED'] },
+        nextRetryAt: { lte: now },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    });
+
+    if (dto.dryRun) {
+      return { dryRun: true, dueCount: due.length, events: due.map((e) => ({ id: e.id, eventType: e.eventType, attempts: e.attempts })) };
+    }
+
+    const activeSubs = await this.prisma.webhookSubscription.findMany({ where: { isActive: true } });
+    let delivered = 0;
+    let failed = 0;
+    let deadLettered = 0;
+
+    for (const ev of due) {
+      const targets = activeSubs.filter(
+        (s) =>
+          matchesEvent(s.events, ev.eventType) &&
+          (!s.warehouseId || !ev.warehouseId || s.warehouseId === ev.warehouseId),
+      );
+      if (targets.length === 0) {
+        await this.prisma.outboxEvent.update({
+          where: { id: ev.id },
+          data: { status: 'DELIVERED', deliveredAt: new Date(), lastError: null },
+        });
+        delivered += 1;
+        continue;
+      }
+
+      const errors: string[] = [];
+      for (const sub of targets) {
+        const bodyStr = JSON.stringify({
+          id: ev.id,
+          eventType: ev.eventType,
+          entityType: ev.entityType,
+          entityId: ev.entityId,
+          warehouseId: ev.warehouseId,
+          createdAt: ev.createdAt.toISOString(),
+          data: JSON.parse(ev.payload || '{}'),
+        });
+        const sig = createHmac('sha256', sub.secret).update(bodyStr).digest('hex');
+        try {
+          const resp = await fetch(sub.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-WMS-Event': ev.eventType,
+              'X-WMS-Signature': `sha256=${sig}`,
+              'X-WMS-Delivery': ev.id,
+            },
+            body: bodyStr,
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!resp.ok) {
+            errors.push(`${sub.name}: HTTP ${resp.status}`);
+          }
+        } catch (err: any) {
+          errors.push(`${sub.name}: ${err?.message ?? 'network error'}`);
+        }
+      }
+
+      if (errors.length === 0) {
+        await this.prisma.outboxEvent.update({
+          where: { id: ev.id },
+          data: { status: 'DELIVERED', deliveredAt: new Date(), attempts: ev.attempts + 1, lastError: null },
+        });
+        delivered += 1;
+      } else {
+        const nextAttempts = ev.attempts + 1;
+        const isDlq = nextAttempts >= ev.maxAttempts;
+        const backoffSec = Math.min(3600, Math.pow(2, nextAttempts) * 30);
+        await this.prisma.outboxEvent.update({
+          where: { id: ev.id },
+          data: {
+            status: isDlq ? 'DEAD_LETTER' : 'FAILED',
+            attempts: nextAttempts,
+            nextRetryAt: new Date(Date.now() + backoffSec * 1000),
+            lastError: errors.join('; ').slice(0, 500),
+          },
+        });
+        if (isDlq) deadLettered += 1;
+        else failed += 1;
+      }
+    }
+
+    return { processed: due.length, delivered, failed, deadLettered };
+  }
+
+  async retryDeadLetter(id: string) {
+    const ev = await this.prisma.outboxEvent.findUnique({ where: { id } });
+    if (!ev) throw new NotFoundException('Outbox 事件不存在');
+    if (ev.status !== 'DEAD_LETTER' && ev.status !== 'FAILED') {
+      throw new BadRequestException('仅失败或死信事件可重新入队');
+    }
+    return this.prisma.outboxEvent.update({
+      where: { id },
+      data: { status: 'PENDING', attempts: 0, nextRetryAt: new Date(), lastError: null },
+    });
+  }
+
+  /** P2-02: Daily operational & integration reconciliation summary for a UTC date (YYYY-MM-DD). */
+  async dailyReconciliation(dateStr?: string) {
+    const dayStr = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : new Date().toISOString().slice(0, 10);
+    const from = new Date(`${dayStr}T00:00:00.000Z`);
+    const to = new Date(from.getTime() + 86_400_000);
+    const wh = scopedWarehouseId();
+    const whFilter = wh && wh !== NO_WAREHOUSE_SENTINEL ? { warehouseId: wh } : {};
+
+    const [ordersCreated, ordersShipped, invTxAgg, outboxPending, outboxDelivered, outboxDlq, wcsTimeout] =
+      await Promise.all([
+        this.prisma.outboundOrder.count({ where: { ...whFilter, createdAt: { gte: from, lt: to } } }),
+        this.prisma.outboundOrder.count({ where: { ...whFilter, shippedAt: { gte: from, lt: to } } }),
+        this.prisma.inventoryTransaction.aggregate({
+          where: { ...whFilter, createdAt: { gte: from, lt: to } },
+          _count: { id: true },
+          _sum: { qtyChange: true },
+        }),
+        this.prisma.outboxEvent.count({ where: { ...whFilter, status: { in: ['PENDING', 'FAILED'] }, createdAt: { gte: from, lt: to } } }),
+        this.prisma.outboxEvent.count({ where: { ...whFilter, status: 'DELIVERED', createdAt: { gte: from, lt: to } } }),
+        this.prisma.outboxEvent.count({ where: { ...whFilter, status: 'DEAD_LETTER', createdAt: { gte: from, lt: to } } }),
+        this.prisma.equipmentTask.count({ where: { ...whFilter, status: 'TIMEOUT', createdAt: { gte: from, lt: to } } }),
+      ]);
+
+    return {
+      date: dayStr,
+      ordersCreated,
+      ordersShipped,
+      inventoryTransactions: {
+        count: invTxAgg._count.id,
+        netQtyChange: invTxAgg._sum.qtyChange ?? 0,
+      },
+      outbox: {
+        pendingOrRetrying: outboxPending,
+        delivered: outboxDelivered,
+        deadLetter: outboxDlq,
+      },
+      wcsTimedOutTasks: wcsTimeout,
+      reconciledOk: outboxDlq === 0 && wcsTimeout === 0,
+    };
+  }
+}

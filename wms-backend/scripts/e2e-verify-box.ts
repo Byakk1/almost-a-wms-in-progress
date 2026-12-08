@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { BoxesService } from '../src/boxes/boxes.service';
 import { OperationLogService } from '../src/common/operation-log.service';

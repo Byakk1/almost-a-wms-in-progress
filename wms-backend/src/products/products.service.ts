@@ -1,6 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../prisma/prisma.service';
+import { OperationLogService } from '../common/operation-log.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { BatteryDto } from './dto/battery.dto';
@@ -10,6 +13,7 @@ interface ListProductsQuery {
   pageSize?: number;
   sku?: string;
   name?: string;
+  keyword?: string;
   customerId?: string;
   brand?: string;
   isHazardous?: boolean;
@@ -120,7 +124,10 @@ const BOOLEAN_FIELDS = new Set([
 
 @Injectable()
 export class ProductsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly opLog?: OperationLogService,
+  ) {}
 
   // ─── List / Detail ───────────────────────────────
   async list(query: ListProductsQuery) {
@@ -128,14 +135,30 @@ export class ProductsService {
     const pageSize = Number(query.pageSize ?? 20);
 
     const where: any = {};
+    const andClauses: any[] = [];
     if (query.sku) where.sku = { contains: query.sku, mode: 'insensitive' };
-    if (query.name) {
-      where.OR = [
-        { name: { contains: query.name, mode: 'insensitive' } },
-        { nameZh: { contains: query.name, mode: 'insensitive' } },
-        { nameEn: { contains: query.name, mode: 'insensitive' } },
-      ];
+    if (query.keyword?.trim()) {
+      const kw = query.keyword.trim();
+      andClauses.push({
+        OR: [
+          { sku: { contains: kw, mode: 'insensitive' } },
+          { name: { contains: kw, mode: 'insensitive' } },
+          { nameZh: { contains: kw, mode: 'insensitive' } },
+          { nameEn: { contains: kw, mode: 'insensitive' } },
+          { barcode: { contains: kw, mode: 'insensitive' } },
+        ],
+      });
     }
+    if (query.name) {
+      andClauses.push({
+        OR: [
+          { name: { contains: query.name, mode: 'insensitive' } },
+          { nameZh: { contains: query.name, mode: 'insensitive' } },
+          { nameEn: { contains: query.name, mode: 'insensitive' } },
+        ],
+      });
+    }
+    if (andClauses.length) where.AND = andClauses;
     if (query.customerId) where.customerId = query.customerId;
     if (query.brand) where.brand = { contains: query.brand, mode: 'insensitive' };
     if (query.isHazardous !== undefined) where.isHazardous = query.isHazardous;
@@ -186,6 +209,7 @@ export class ProductsService {
         customerId: productData.customerId,
         barcode: productData.barcode,
         unit: productData.unit ?? 'pcs',
+        safetyStock: productData.safetyStock ?? 0,
         weight: productData.weight,
         weightUnit: productData.weightUnit ?? 'kg',
         length: productData.length,
@@ -224,6 +248,22 @@ export class ProductsService {
           : {}),
       },
       include: { customer: true, battery: true },
+    });
+
+    await this.opLog?.log({
+      entityType: 'PRODUCT',
+      entityId: row.id,
+      action: 'CREATE',
+      afterData: {
+        sku: row.sku,
+        name: row.name,
+        customerId: row.customerId,
+        weight: row.weight,
+        length: row.length,
+        width: row.width,
+        height: row.height,
+      },
+      description: `新建商品 ${row.sku} ${row.name}`,
     });
 
     return this.mapProduct(row);
@@ -275,6 +315,29 @@ export class ProductsService {
       include: { customer: true, battery: true },
     });
 
+    await this.opLog?.log({
+      entityType: 'PRODUCT',
+      entityId: id,
+      action: 'UPDATE',
+      beforeData: {
+        sku: exists.sku,
+        name: exists.name,
+        weight: exists.weight,
+        length: exists.length,
+        width: exists.width,
+        height: exists.height,
+      },
+      afterData: {
+        sku: row.sku,
+        name: row.name,
+        weight: row.weight,
+        length: row.length,
+        width: row.width,
+        height: row.height,
+      },
+      description: `更新商品 ${row.sku} ${row.name}`,
+    });
+
     return this.mapProduct(row);
   }
 
@@ -282,7 +345,25 @@ export class ProductsService {
     const exists = await this.prisma.product.findUnique({ where: { id } });
     if (!exists) throw new NotFoundException('产品不存在');
     await this.prisma.product.delete({ where: { id } });
+    await this.opLog?.log({
+      entityType: 'PRODUCT',
+      entityId: id,
+      action: 'DELETE',
+      beforeData: { sku: exists.sku, name: exists.name, customerId: exists.customerId },
+      description: `删除商品 ${exists.sku} ${exists.name}`,
+    });
     return true;
+  }
+
+  /** Minimal customer picker options (no financial/contact fields) for product forms. */
+  async listCustomerOptions() {
+    const rows = await this.prisma.customer.findMany({
+      where: { status: 'ACTIVE' },
+      select: { id: true, code: true, name: true },
+      orderBy: { code: 'asc' },
+      take: 500,
+    });
+    return rows.map((c) => ({ id: c.id, customerCode: c.code, name: c.name }));
   }
 
   // ─── Bulk Import (JSON) ──────────────────────────
@@ -298,6 +379,9 @@ export class ProductsService {
       try {
         const existing = await this.prisma.product.findUnique({ where: { sku: item.sku } });
         if (existing) {
+          if (existing.customerId !== customerId) {
+            throw new BadRequestException('SKU 已被其他客户占用，禁止跨客户覆盖');
+          }
           await this.update(existing.id, { ...item, customerId });
           updated++;
         } else {
@@ -307,6 +391,16 @@ export class ProductsService {
       } catch (err: any) {
         errors.push(`SKU [${item.sku}]: ${err.message}`);
       }
+    }
+
+    if (created + updated > 0) {
+      await this.opLog?.log({
+        entityType: 'PRODUCT',
+        entityId: customerId,
+        action: 'BULK_IMPORT',
+        afterData: { created, updated, errorCount: errors.length },
+        description: `批量导入商品：新增 ${created}，更新 ${updated}，失败 ${errors.length}`,
+      });
     }
 
     return { created, updated, errors };
@@ -320,8 +414,32 @@ export class ProductsService {
     if (!file) throw new BadRequestException('请上传 Excel 文件');
     if (!customerId) throw new BadRequestException('customerId 不能为空');
 
-    const items = this.parseTemplateXlsx(file.buffer);
-    return this.bulkImport(customerId, items);
+    const rawItems = this.parseTemplateXlsx(file.buffer);
+    const validItems: CreateProductDto[] = [];
+    const validationErrors: string[] = [];
+
+    for (const raw of rawItems) {
+      const dto = plainToInstance(CreateProductDto, { ...raw, customerId });
+      const errs = await validate(dto, { whitelist: true, forbidNonWhitelisted: false });
+      if (errs.length > 0) {
+        const msgs = errs
+          .flatMap((e) => Object.values(e.constraints ?? {}))
+          .filter(Boolean)
+          .join('; ');
+        validationErrors.push(`SKU [${raw.sku ?? '未知'}]: ${msgs || '字段校验失败'}`);
+      } else {
+        validItems.push(dto);
+      }
+    }
+
+    const res = validItems.length
+      ? await this.bulkImport(customerId, validItems)
+      : { created: 0, updated: 0, errors: [] };
+    return {
+      created: res.created,
+      updated: res.updated,
+      errors: [...validationErrors, ...res.errors],
+    };
   }
 
   /** Parse 海外仓商品库上传模板V2.xlsx into typed CreateProductDto rows. */
@@ -331,6 +449,9 @@ export class ProductsService {
     const ws = wb.Sheets[sheetName];
     const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
     if (rows.length < 2) return [];
+    if (rows.length > 2001) {
+      throw new BadRequestException('单次 Excel 导入最多支持 2000 行商品数据');
+    }
 
     const headers = (rows[0] as string[]).map((h) =>
       String(h ?? '')
@@ -431,6 +552,32 @@ export class ProductsService {
     return out;
   }
 
+  async updateSafetyStock(id: string, safetyStock: number) {
+    const qty = Number(safetyStock);
+    if (!Number.isInteger(qty) || qty < 0) {
+      throw new BadRequestException('安全库存必须为非负整数');
+    }
+    const exists = await this.prisma.product.findUnique({ where: { id } });
+    if (!exists) throw new NotFoundException('产品不存在');
+
+    const updated = await this.prisma.product.update({
+      where: { id },
+      data: { safetyStock: qty },
+      include: { customer: true, battery: true },
+    });
+
+    await this.opLog?.log({
+      entityType: 'PRODUCT',
+      entityId: id,
+      action: 'UPDATE',
+      beforeData: { safetyStock: exists.safetyStock },
+      afterData: { safetyStock: updated.safetyStock },
+      description: `更新商品 ${exists.sku} 安全库存阈值 ${exists.safetyStock} → ${updated.safetyStock}`,
+    });
+
+    return this.mapProduct(updated);
+  }
+
   // ─── Mapper ──────────────────────────────────────
   private mapProduct(row: any) {
     return {
@@ -443,6 +590,7 @@ export class ProductsService {
       customerName: row.customer?.name,
       barcode: row.barcode,
       unit: row.unit,
+      safetyStock: row.safetyStock ?? 0,
       weight: row.weight,
       weightUnit: row.weightUnit,
       length: row.length,

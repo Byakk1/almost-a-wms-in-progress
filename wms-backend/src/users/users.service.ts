@@ -30,7 +30,10 @@ const SAFE_SELECT = {
   role: true,
   warehouseId: true,
   warehouse: { select: { id: true, code: true, name: true } },
+  customerId: true,
+  customer: { select: { id: true, code: true, name: true } },
   isActive: true,
+  mustChangePassword: true,
   lastLoginAt: true,
   createdAt: true,
   updatedAt: true,
@@ -98,6 +101,7 @@ export class UsersService {
 
   async create(dto: CreateUserDto, actor: Actor) {
     await this.assertWarehouseExists(dto.warehouseId);
+    await this.assertCustomerExists(dto.customerId);
 
     const tempPassword = generateTempPassword();
     const passwordHash = await bcrypt.hash(tempPassword, BCRYPT_ROUNDS);
@@ -112,6 +116,8 @@ export class UsersService {
           name: dto.name,
           role: dto.role,
           warehouseId: dto.warehouseId || null,
+          customerId: dto.customerId || null,
+          mustChangePassword: dto.mustChangePassword ?? true,
           passwordHash,
         },
         select: SAFE_SELECT,
@@ -147,6 +153,7 @@ export class UsersService {
       await this.assertNotLastActiveAdmin(id, '不能降级最后一名启用的超级管理员');
     }
     if (dto.warehouseId !== undefined) await this.assertWarehouseExists(dto.warehouseId);
+    if (dto.customerId !== undefined) await this.assertCustomerExists(dto.customerId);
 
     let after;
     try {
@@ -157,6 +164,7 @@ export class UsersService {
           ...(dto.name !== undefined ? { name: dto.name } : {}),
           ...(dto.role !== undefined ? { role: dto.role } : {}),
           ...(dto.warehouseId !== undefined ? { warehouseId: dto.warehouseId || null } : {}),
+          ...(dto.customerId !== undefined ? { customerId: dto.customerId || null } : {}),
         },
         select: SAFE_SELECT,
       });
@@ -186,20 +194,30 @@ export class UsersService {
       await this.assertNotLastActiveAdmin(id, '不能停用最后一名启用的超级管理员');
     }
 
-    const after = await this.prisma.user.update({
-      where: { id },
-      data: { isActive: false },
-      select: SAFE_SELECT,
-    });
-    await this.audit.log({
-      entityType: 'USER',
-      entityId: id,
-      action: 'DEACTIVATE',
-      beforeData: { isActive: true },
-      afterData: { isActive: false },
-      description: `停用用户 ${after.email}`,
-      operatorId: actor.sub,
-      operatorName: actor.email,
+    const after = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id },
+        data: { isActive: false },
+        select: SAFE_SELECT,
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await this.audit.log(
+        {
+          entityType: 'USER',
+          entityId: id,
+          action: 'DEACTIVATE',
+          beforeData: { isActive: true },
+          afterData: { isActive: false },
+          description: `停用用户 ${updated.email}`,
+          operatorId: actor.sub,
+          operatorName: actor.email,
+        },
+        tx,
+      );
+      return updated;
     });
     return after;
   }
@@ -228,18 +246,30 @@ export class UsersService {
   async resetPassword(id: string, actor: Actor) {
     const user = await this.getOrThrow(id);
     const tempPassword = generateTempPassword();
-    await this.prisma.user.update({
-      where: { id },
-      data: { passwordHash: await bcrypt.hash(tempPassword, BCRYPT_ROUNDS) },
-    });
-    // Record THAT a reset happened — never the value.
-    await this.audit.log({
-      entityType: 'USER',
-      entityId: id,
-      action: 'RESET_PASSWORD',
-      description: `重置用户 ${user.email} 的密码`,
-      operatorId: actor.sub,
-      operatorName: actor.email,
+    const nextHash = await bcrypt.hash(tempPassword, BCRYPT_ROUNDS);
+    await this.prisma.$transaction(async (tx) => {
+      const lockKey = `user_auth:${id}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      await tx.user.update({
+        where: { id },
+        data: { passwordHash: nextHash, mustChangePassword: true, tokenVersion: { increment: 1 } },
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      // Record THAT a reset happened — never the value.
+      await this.audit.log(
+        {
+          entityType: 'USER',
+          entityId: id,
+          action: 'RESET_PASSWORD',
+          description: `重置用户 ${user.email} 的密码`,
+          operatorId: actor.sub,
+          operatorName: actor.email,
+        },
+        tx,
+      );
     });
     return { user, tempPassword };
   }
@@ -256,6 +286,12 @@ export class UsersService {
     if (!warehouseId) return;
     const wh = await this.prisma.warehouse.findUnique({ where: { id: warehouseId }, select: { id: true } });
     if (!wh) throw new BadRequestException('仓库不存在');
+  }
+
+  private async assertCustomerExists(customerId?: string | null) {
+    if (!customerId) return;
+    const cust = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { id: true } });
+    if (!cust) throw new BadRequestException('关联客户不存在');
   }
 
   /** Blocks the change if `excludingId` is the only remaining active SUPER_ADMIN. */

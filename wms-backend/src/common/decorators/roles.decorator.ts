@@ -1,5 +1,12 @@
 import { SetMetadata } from '@nestjs/common';
-import type { UserRole } from '../mock-db.service';
+
+export type UserRole =
+  | 'SUPER_ADMIN'
+  | 'WAREHOUSE_ADMIN'
+  | 'OPERATOR'
+  | 'CUSTOMER_SERVICE'
+  | 'FINANCE'
+  | 'CUSTOMER';
 
 export const ROLES_KEY = 'roles';
 export const Roles = (...roles: UserRole[]) => SetMetadata(ROLES_KEY, roles);

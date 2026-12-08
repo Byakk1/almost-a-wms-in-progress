@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/
 import { ok } from '../common/api-response';
 import { LocationsService } from './locations.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import { CreateLocationDto, UpdateLocationDto } from './dto/location.dto';
 
 @Controller('locations')
 export class LocationsController {
@@ -19,35 +20,13 @@ export class LocationsController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post()
-  async create(
-    @Body()
-    body: {
-      code: string;
-      warehouseId: string;
-      zone?: string;
-      row: string;
-      col: number;
-      floor?: number;
-      status?: 'EMPTY' | 'OCCUPIED' | 'RESERVED' | 'DISABLED';
-    },
-  ) {
+  async create(@Body() body: CreateLocationDto) {
     return ok(await this.locationsService.create(body));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Put(':id')
-  async update(
-    @Param('id') id: string,
-    @Body()
-    body: Partial<{
-      code: string;
-      zone: string;
-      row: string;
-      col: number;
-      floor: number;
-      status: 'EMPTY' | 'OCCUPIED' | 'RESERVED' | 'DISABLED';
-    }>,
-  ) {
+  async update(@Param('id') id: string, @Body() body: UpdateLocationDto) {
     return ok(await this.locationsService.update(id, body));
   }
 

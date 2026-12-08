@@ -57,7 +57,7 @@ export class CustomersController {
     return ok(await this.customersService.update(id, body));
   }
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Roles('SUPER_ADMIN')
   @Delete(':id')
   async remove(@Param('id') id: string) {
     return ok(await this.customersService.remove(id));

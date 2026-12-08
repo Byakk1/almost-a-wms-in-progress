@@ -5,14 +5,25 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { ROLES_KEY } from '../decorators/roles.decorator';
-import type { UserRole } from '../mock-db.service';
+import { ROLES_KEY, type UserRole } from '../decorators/roles.decorator';
+import { HUMAN_SESSION_ONLY_KEY } from '../decorators/human-session-only.decorator';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
   constructor(private readonly reflector: Reflector) {}
 
   canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest();
+    const user = req.user as { role?: UserRole; apiKeyId?: string } | undefined;
+
+    const humanOnly = this.reflector.getAllAndOverride<boolean>(HUMAN_SESSION_ONLY_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (humanOnly && user?.apiKeyId) {
+      throw new ForbiddenException('API Key 无权访问人工会话专属接口，请使用用户登录凭证');
+    }
+
     const requiredRoles =
       this.reflector.getAllAndOverride<UserRole[]>(ROLES_KEY, [
         context.getHandler(),
@@ -20,9 +31,6 @@ export class RolesGuard implements CanActivate {
       ]) ?? [];
 
     if (requiredRoles.length === 0) return true;
-
-    const req = context.switchToHttp().getRequest();
-    const user = req.user as { role?: UserRole } | undefined;
 
     if (!user?.role) {
       throw new ForbiddenException('用户角色缺失');

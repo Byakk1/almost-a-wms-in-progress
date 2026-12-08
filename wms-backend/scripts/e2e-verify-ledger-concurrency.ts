@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { BillsService } from '../src/bills/bills.service';
 import { CustomersService } from '../src/customers/customers.service';

@@ -16,8 +16,16 @@ export class InventoryController {
     @Query('sku') sku?: string,
     @Query('customerName') customerName?: string,
     @Query('locationCode') locationCode?: string,
+    @Query('lowStockOnly') lowStockOnly?: string,
   ) {
-    const result = await this.inventoryService.list({ page, pageSize, sku, customerName, locationCode });
+    const result = await this.inventoryService.list({
+      page,
+      pageSize,
+      sku,
+      customerName,
+      locationCode,
+      lowStockOnly: lowStockOnly === 'true',
+    });
     return ok(result.data, result.pagination);
   }
 
@@ -27,7 +35,19 @@ export class InventoryController {
     return ok(await this.inventoryService.summary());
   }
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
+  @Get('low-stock')
+  async lowStock(@Query('sku') sku?: string, @Query('customerId') customerId?: string) {
+    return ok(await this.inventoryService.lowStock({ sku, customerId }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
+  @Get('expiring')
+  async expiring(@Query('days') days?: string) {
+    return ok(await this.inventoryService.expiring(Number(days ?? 30)));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post('adjust')
   async adjust(@Body() body: AdjustInventoryDto) {
     return ok(await this.inventoryService.adjust(body));

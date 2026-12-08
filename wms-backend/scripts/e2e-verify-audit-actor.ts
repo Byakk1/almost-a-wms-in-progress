@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ValidationPipe } from '@nestjs/common';
@@ -264,7 +265,7 @@ async function main() {
 
   // ─── F. Manual stock adjustment, cartons ─────────────────────────────
   const stock = await prisma.inventory.findFirstOrThrow({ where: { customerId: cust.id, locationId: bin.id } });
-  await step('F: adjust stock', admin, 'post', '/inventory/adjust', { sku: SKU, locationCode: LOC, deltaQty: 1, reason: 'E2E recount' },
+  await step('F: adjust stock', admin, 'post', '/inventory/adjust', { sku: SKU, locationCode: LOC, deltaQty: 1, reasonCode: 'CYCLE_COUNT', reason: 'E2E recount' },
     'INVENTORY', () => stock.id, 'ADJUST');
   push('F: adjust → ADJUST ledger row names the warehouse admin',
     by(await prisma.inventoryTransaction.findMany({ where: { customerId: cust.id, type: 'ADJUST' } }), admin));
@@ -293,7 +294,7 @@ async function main() {
     trShipAfter.status === 'SHIPPED' && trShipAfter.trackingNo === `${TAG}-TRTRK`);
   const refusedShip = await send(op, 'put', `/transit-orders/${transit.id}/ship`, { trackingNo: 'again' });
   push('F: a refused transit action writes no audit row',
-    refusedShip.status === 400 && (await audit('TRANSIT_ORDER', transit.id, 'SHIP')).length === 1);
+    refusedShip.status === 409 && (await audit('TRANSIT_ORDER', transit.id, 'SHIP')).length === 1);
   const boxed = await send(op, 'post', '/boxes', { transitOrderId: transit.id, count: 1 });
   const box: { id: string; boxNo: string } = boxed.body?.data?.[0] ?? { id: '', boxNo: '' };
   push('F: create carton → CREATE row names the operator', ok(boxed) && by(await audit('BOX', box.id, 'CREATE'), op));
@@ -369,9 +370,9 @@ async function main() {
   // ─── J. Outside a request ────────────────────────────────────────────
   // A script or job has no logged-in user. Its rows must say so, not inherit
   // the operator of the request that happened to run last.
-  await app.get(InventoryService).adjust({ sku: SKU, locationCode: LOC, deltaQty: -1, reason: 'E2E outside a request' });
+  await app.get(InventoryService).adjust({ sku: SKU, locationCode: LOC, deltaQty: -1, reasonCode: 'CYCLE_COUNT', reason: 'E2E outside a request' });
   const outside = await prisma.inventoryTransaction.findMany({
-    where: { customerId: cust.id, type: 'ADJUST', reason: 'E2E outside a request' },
+    where: { customerId: cust.id, type: 'ADJUST', reason: { contains: 'E2E outside a request' } },
   });
   push('J: a direct service call writes its ledger row with no operator',
     outside.length === 1 && outside[0].operatorId === null && outside[0].operatorName === null);
@@ -390,7 +391,7 @@ async function main() {
   push('K: every operator on those rows is one of the six users',
     routeAudit.every((r) => known.has(r.operatorId ?? '')));
   const allLedger = await prisma.inventoryTransaction.findMany({
-    where: { customerId: cust.id, NOT: { reason: 'E2E outside a request' } },
+    where: { customerId: cust.id, NOT: { reason: { contains: 'E2E outside a request' } } },
   });
   push(`K: none of the ${allLedger.length} ledger rows written through the routes lacks an operator`,
     allLedger.length >= 8 && allLedger.every((r) => !!r.operatorId && known.has(r.operatorId) && !!r.operatorName));

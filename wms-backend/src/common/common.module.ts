@@ -1,5 +1,4 @@
 import { Global, Module } from '@nestjs/common';
-import { MockDbService } from './mock-db.service';
 import { InventoryTransactionService } from './inventory-transaction.service';
 import { OperationLogService } from './operation-log.service';
 import { ExceptionCaseService } from './exception-case.service';
@@ -12,14 +11,12 @@ import { DictionaryController } from './dictionary.controller';
 @Module({
   controllers: [AuditController, ExceptionCaseController, DictionaryController],
   providers: [
-    MockDbService,
     InventoryTransactionService,
     OperationLogService,
     ExceptionCaseService,
     DictionaryService,
   ],
   exports: [
-    MockDbService,
     InventoryTransactionService,
     OperationLogService,
     ExceptionCaseService,

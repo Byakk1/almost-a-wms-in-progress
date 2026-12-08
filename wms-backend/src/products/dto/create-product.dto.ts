@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import {
   IsBoolean,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
@@ -59,6 +60,12 @@ export class CreateProductDto {
   @IsString()
   @MaxLength(20)
   unit?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: '安全库存必须为整数' })
+  @Min(0, { message: '安全库存不能小于 0' })
+  safetyStock?: number;
 
   @IsOptional()
   @Type(() => Number)

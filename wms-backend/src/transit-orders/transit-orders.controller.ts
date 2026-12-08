@@ -1,7 +1,12 @@
-import { Controller, Get, Param, Post, Put, Body, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { TransitOrdersService } from './transit-orders.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { ok } from '../common/api-response';
+import {
+  CreateTransitOrderDto,
+  ReceiveTransitOrderDto,
+  ShipTransitOrderDto,
+} from './dto/transit-order.dto';
 
 @Controller('transit-orders')
 export class TransitOrdersController {
@@ -15,7 +20,13 @@ export class TransitOrdersController {
     @Query('status') status?: string,
   ) {
     const result = await this.transitOrdersService.list({ page, pageSize, status });
-    return ok(result);
+    return ok(result.data, result.pagination);
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post()
+  async create(@Body() body: CreateTransitOrderDto) {
+    return ok(await this.transitOrdersService.create(body));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
@@ -29,7 +40,7 @@ export class TransitOrdersController {
   @Put(':id/receive')
   async receive(
     @Param('id') id: string,
-    @Body() body: { items: Array<{ productId: string; qty: number }> }
+    @Body() body: ReceiveTransitOrderDto,
   ) {
     const result = await this.transitOrdersService.receive(id, body.items);
     return ok(result);
@@ -39,7 +50,7 @@ export class TransitOrdersController {
   @Put(':id/ship')
   async ship(
     @Param('id') id: string,
-    @Body() body: { trackingNo: string }
+    @Body() body: ShipTransitOrderDto,
   ) {
     const result = await this.transitOrdersService.ship(id, body.trackingNo);
     return ok(result);

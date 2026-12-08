@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ReceivingOrdersService } from '../src/receiving-orders/receiving-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
@@ -64,8 +65,12 @@ async function main() {
     where: { code: CUST_CODE }, update: {},
     create: { code: CUST_CODE, name: 'DocNo E2E Customer' },
   });
-  const product = await prisma.product.findFirst({ select: { id: true } });
-  if (!product) throw new Error('no product available for fixture');
+  const product = await prisma.product.upsert({
+    where: { sku: 'SKU-DOCNO-E2E' },
+    update: { customerId: cust.id },
+    create: { sku: 'SKU-DOCNO-E2E', name: 'DocNo E2E Product', customerId: cust.id },
+    select: { id: true },
+  });
 
   await wipe(prisma, cust.id);
 

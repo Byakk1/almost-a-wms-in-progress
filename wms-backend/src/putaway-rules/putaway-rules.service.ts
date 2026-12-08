@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { scopedWarehouseId } from '../common/warehouse-scope';
 
 // Minimal shapes the recommendation engine needs. Kept local so the engine is a
 // pure function over plain data — the caller (putaway-tasks list) owns DB access.
@@ -32,8 +33,9 @@ export class PutawayRulesService {
   // Read-only listing for inspection / the future rule-management UI.
   // Write CRUD is intentionally deferred to Sprint 6; rules are seeded via SQL.
   async findAll(warehouseId?: string) {
+    const effectiveWh = scopedWarehouseId() ?? warehouseId;
     return this.prisma.putawayRule.findMany({
-      where: warehouseId ? { warehouseId } : {},
+      where: effectiveWh ? { warehouseId: effectiveWh } : {},
       orderBy: [{ warehouseId: 'asc' }, { priority: 'desc' }],
     });
   }

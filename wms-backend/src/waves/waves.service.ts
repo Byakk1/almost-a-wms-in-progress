@@ -2,7 +2,10 @@ import { Injectable, NotFoundException, BadRequestException } from '@nestjs/comm
 import { PrismaService } from '../prisma/prisma.service';
 import { assertTransition, OUTBOUND_TRANSITIONS, WAVE_TRANSITIONS } from '../common/state-machine';
 import { OperationLogService } from '../common/operation-log.service';
+import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { CreateWaveDto } from './dto/create-wave.dto';
+import { AutoWaveDto } from './dto/auto-wave.dto';
+import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
 
 const ACTIVE_WAVE_STATUSES = ['PENDING', 'RELEASED'];
 const PICKED_OR_BEYOND = ['PICKED', 'PACKING', 'PACKED', 'SHIPPED', 'SIGNED'];
@@ -16,12 +19,26 @@ export class WavesService {
 
   // ─── List ───────────────────────────────────────────────────────────
 
-  async list(query: { page?: number; pageSize?: number; status?: string }) {
+  async list(query: {
+    page?: number;
+    pageSize?: number;
+    status?: string;
+    waveNo?: string;
+    strategy?: string;
+  }) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
+    const wh = scopedWarehouseId();
 
     const where: any = {};
+    if (wh) where.warehouseId = wh;
     if (query.status) where.status = query.status;
+    if (query.waveNo?.trim()) {
+      where.waveNo = { contains: query.waveNo.trim(), mode: 'insensitive' };
+    }
+    if (query.strategy?.trim()) {
+      where.strategy = query.strategy.trim();
+    }
 
     const [rows, total] = await Promise.all([
       this.prisma.wave.findMany({
@@ -39,74 +56,97 @@ export class WavesService {
   // ─── Create (建波次：手动选 ALLOCATED 单) ──────────────────────────
 
   async create(dto: CreateWaveDto) {
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId)!;
     const orderIds = [...new Set(dto.orderIds)];
+    const MAX_TRIES = 5;
 
-    return this.prisma.$transaction(async (tx) => {
-      const warehouse = await tx.warehouse.findUnique({ where: { id: dto.warehouseId } });
-      if (!warehouse) throw new NotFoundException('仓库不存在');
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const warehouse = await tx.warehouse.findUnique({ where: { id: warehouseId } });
+          if (!warehouse) throw new NotFoundException('仓库不存在');
 
-      const orders = await tx.outboundOrder.findMany({
-        where: { id: { in: orderIds } },
-        include: { waveOrders: { include: { wave: true } } },
-      });
-      if (orders.length !== orderIds.length) {
-        const found = new Set(orders.map((o) => o.id));
-        const missing = orderIds.filter((id) => !found.has(id));
-        throw new BadRequestException(`出库单不存在: ${missing.join(', ')}`);
+          const orders = await tx.outboundOrder.findMany({
+            where: { id: { in: orderIds } },
+            include: { waveOrders: { include: { wave: true } } },
+          });
+          if (orders.length !== orderIds.length) {
+            const found = new Set(orders.map((o) => o.id));
+            const missing = orderIds.filter((id) => !found.has(id));
+            throw new BadRequestException(`出库单不存在: ${missing.join(', ')}`);
+          }
+
+          // Pre-validate every order: same warehouse, ALLOCATED, not already in an active wave.
+          for (const o of orders) {
+            if (o.warehouseId !== warehouseId) {
+              throw new BadRequestException(`出库单 ${o.orderNo} 不属于该仓库`);
+            }
+            if (o.status !== 'ALLOCATED') {
+              throw new BadRequestException(`出库单 ${o.orderNo} 状态为 ${o.status}，仅 ALLOCATED 可加入波次`);
+            }
+            const active = o.waveOrders.find((wo) => ACTIVE_WAVE_STATUSES.includes(wo.wave.status));
+            if (active) {
+              throw new BadRequestException(`出库单 ${o.orderNo} 已在波次 ${active.wave.waveNo} 中`);
+            }
+          }
+
+          const prefix = dailyPrefix('WV');
+          const last = await tx.wave.findFirst({
+            where: { waveNo: { startsWith: prefix } },
+            orderBy: { waveNo: 'desc' },
+            select: { waveNo: true },
+          });
+          const waveNo = nextDocNo(prefix, last?.waveNo ?? null, 4);
+
+          const wave = await tx.wave.create({
+            data: {
+              waveNo,
+              warehouseId,
+              strategy: dto.strategy ?? 'PICK_AND_PASS',
+              status: 'PENDING',
+              orderCount: orders.length,
+              waveOrders: { create: orders.map((o) => ({ outboundOrderId: o.id })) },
+            },
+          });
+
+          for (const o of orders) {
+            assertTransition(o.status, 'WAVE_ASSIGNED', OUTBOUND_TRANSITIONS, '出库单');
+            const claimedOrder = await tx.outboundOrder.updateMany({
+              where: { id: o.id, status: 'ALLOCATED' },
+              data: { status: 'WAVE_ASSIGNED' },
+            });
+            if (claimedOrder.count === 0) {
+              const latest = await tx.outboundOrder.findUnique({ where: { id: o.id }, select: { status: true } });
+              assertTransition(latest?.status ?? o.status, 'WAVE_ASSIGNED', OUTBOUND_TRANSITIONS, '出库单');
+            }
+            await this.opLog.log(
+              {
+                entityType: 'OUTBOUND_ORDER', entityId: o.id, action: 'WAVE_ASSIGN',
+                beforeData: { status: o.status }, afterData: { status: 'WAVE_ASSIGNED', waveNo },
+                description: `出库单 ${o.orderNo} 加入波次 ${waveNo}`,
+              },
+              tx,
+            );
+          }
+
+          await this.opLog.log(
+            {
+              entityType: 'WAVE', entityId: wave.id, action: 'CREATE',
+              beforeData: {}, afterData: { waveNo, strategy: wave.strategy, orderCount: orders.length },
+              description: `波次 ${waveNo} 创建 (${orders.length} 单, ${wave.strategy})`,
+            },
+            tx,
+          );
+
+          return wave;
+        });
+      } catch (e) {
+        if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;
+        throw e;
       }
+    }
 
-      // Pre-validate every order: same warehouse, ALLOCATED, not already in an active wave.
-      for (const o of orders) {
-        if (o.warehouseId !== dto.warehouseId) {
-          throw new BadRequestException(`出库单 ${o.orderNo} 不属于该仓库`);
-        }
-        if (o.status !== 'ALLOCATED') {
-          throw new BadRequestException(`出库单 ${o.orderNo} 状态为 ${o.status}，仅 ALLOCATED 可加入波次`);
-        }
-        const active = o.waveOrders.find((wo) => ACTIVE_WAVE_STATUSES.includes(wo.wave.status));
-        if (active) {
-          throw new BadRequestException(`出库单 ${o.orderNo} 已在波次 ${active.wave.waveNo} 中`);
-        }
-      }
-
-      const count = await tx.wave.count();
-      const waveNo = `WV-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${String(count + 1).padStart(4, '0')}`;
-
-      const wave = await tx.wave.create({
-        data: {
-          waveNo,
-          warehouseId: dto.warehouseId,
-          strategy: dto.strategy ?? 'PICK_AND_PASS',
-          status: 'PENDING',
-          orderCount: orders.length,
-          waveOrders: { create: orders.map((o) => ({ outboundOrderId: o.id })) },
-        },
-      });
-
-      for (const o of orders) {
-        assertTransition(o.status, 'WAVE_ASSIGNED', OUTBOUND_TRANSITIONS, '出库单');
-        await tx.outboundOrder.update({ where: { id: o.id }, data: { status: 'WAVE_ASSIGNED' } });
-        await this.opLog.log(
-          {
-            entityType: 'OUTBOUND_ORDER', entityId: o.id, action: 'WAVE_ASSIGN',
-            beforeData: { status: o.status }, afterData: { status: 'WAVE_ASSIGNED', waveNo },
-            description: `出库单 ${o.orderNo} 加入波次 ${waveNo}`,
-          },
-          tx,
-        );
-      }
-
-      await this.opLog.log(
-        {
-          entityType: 'WAVE', entityId: wave.id, action: 'CREATE',
-          beforeData: {}, afterData: { waveNo, strategy: wave.strategy, orderCount: orders.length },
-          description: `波次 ${waveNo} 创建 (${orders.length} 单, ${wave.strategy})`,
-        },
-        tx,
-      );
-
-      return wave;
-    });
+    throw new BadRequestException('生成波次号冲突，请重试');
   }
 
   // ─── Release (发放拣货：WAVE_ASSIGNED → PICKING) ────────────────────
@@ -118,12 +158,29 @@ export class WavesService {
         include: { waveOrders: { include: { outboundOrder: true } } },
       });
       if (!wave) throw new NotFoundException('波次不存在');
+      assertWarehouseAccess(wave.warehouseId);
       assertTransition(wave.status, 'RELEASED', WAVE_TRANSITIONS, '波次');
+
+      const claimedWave = await tx.wave.updateMany({
+        where: { id, status: 'PENDING' },
+        data: { status: 'RELEASED' },
+      });
+      if (claimedWave.count === 0) {
+        const latest = await tx.wave.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? wave.status, 'RELEASED', WAVE_TRANSITIONS, '波次');
+      }
 
       for (const wo of wave.waveOrders) {
         const o = wo.outboundOrder;
         assertTransition(o.status, 'PICKING', OUTBOUND_TRANSITIONS, '出库单');
-        await tx.outboundOrder.update({ where: { id: o.id }, data: { status: 'PICKING' } });
+        const claimedOrder = await tx.outboundOrder.updateMany({
+          where: { id: o.id, status: 'WAVE_ASSIGNED' },
+          data: { status: 'PICKING', pickingStartedAt: o.pickingStartedAt ?? new Date() },
+        });
+        if (claimedOrder.count === 0) {
+          const latest = await tx.outboundOrder.findUnique({ where: { id: o.id }, select: { status: true } });
+          assertTransition(latest?.status ?? o.status, 'PICKING', OUTBOUND_TRANSITIONS, '出库单');
+        }
         await this.opLog.log(
           {
             entityType: 'OUTBOUND_ORDER', entityId: o.id, action: 'START_PICKING',
@@ -134,7 +191,7 @@ export class WavesService {
         );
       }
 
-      const updated = await tx.wave.update({ where: { id }, data: { status: 'RELEASED' } });
+      const updated = await tx.wave.findUniqueOrThrow({ where: { id } });
       await this.opLog.log(
         {
           entityType: 'WAVE', entityId: id, action: 'RELEASE',
@@ -156,6 +213,7 @@ export class WavesService {
         include: { waveOrders: { include: { outboundOrder: true } } },
       });
       if (!wave) throw new NotFoundException('波次不存在');
+      assertWarehouseAccess(wave.warehouseId);
       assertTransition(wave.status, 'COMPLETED', WAVE_TRANSITIONS, '波次');
 
       const notPicked = wave.waveOrders.filter(
@@ -165,7 +223,16 @@ export class WavesService {
         throw new BadRequestException(`尚有 ${notPicked.length} 个出库单未完成拣货，无法完成波次`);
       }
 
-      const updated = await tx.wave.update({ where: { id }, data: { status: 'COMPLETED' } });
+      const claimedWave = await tx.wave.updateMany({
+        where: { id, status: 'RELEASED' },
+        data: { status: 'COMPLETED' },
+      });
+      if (claimedWave.count === 0) {
+        const latest = await tx.wave.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? wave.status, 'COMPLETED', WAVE_TRANSITIONS, '波次');
+      }
+
+      const updated = await tx.wave.findUniqueOrThrow({ where: { id } });
       await this.opLog.log(
         {
           entityType: 'WAVE', entityId: id, action: 'COMPLETE',
@@ -187,14 +254,31 @@ export class WavesService {
         include: { waveOrders: { include: { outboundOrder: true } } },
       });
       if (!wave) throw new NotFoundException('波次不存在');
+      assertWarehouseAccess(wave.warehouseId);
       assertTransition(wave.status, 'CANCELLED', WAVE_TRANSITIONS, '波次');
+
+      const claimedWave = await tx.wave.updateMany({
+        where: { id, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+      if (claimedWave.count === 0) {
+        const latest = await tx.wave.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? wave.status, 'CANCELLED', WAVE_TRANSITIONS, '波次');
+      }
 
       for (const wo of wave.waveOrders) {
         const o = wo.outboundOrder;
         // Un-assign: WAVE_ASSIGNED → ALLOCATED. Inventory-neutral — allocations were made
         // before the wave (allocate()) and are never touched by wave operations.
         assertTransition(o.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
-        await tx.outboundOrder.update({ where: { id: o.id }, data: { status: 'ALLOCATED' } });
+        const claimedOrder = await tx.outboundOrder.updateMany({
+          where: { id: o.id, status: 'WAVE_ASSIGNED' },
+          data: { status: 'ALLOCATED' },
+        });
+        if (claimedOrder.count === 0) {
+          const latest = await tx.outboundOrder.findUnique({ where: { id: o.id }, select: { status: true } });
+          assertTransition(latest?.status ?? o.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
+        }
         await this.opLog.log(
           {
             entityType: 'OUTBOUND_ORDER', entityId: o.id, action: 'WAVE_UNASSIGN',
@@ -205,7 +289,7 @@ export class WavesService {
         );
       }
 
-      const updated = await tx.wave.update({ where: { id }, data: { status: 'CANCELLED' } });
+      const updated = await tx.wave.findUniqueOrThrow({ where: { id } });
       await this.opLog.log(
         {
           entityType: 'WAVE', entityId: id, action: 'CANCEL',
@@ -228,6 +312,7 @@ export class WavesService {
       },
     });
     if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
 
     const { waveOrders, ...fields } = wave;
     return {
@@ -247,7 +332,9 @@ export class WavesService {
 
   // ─── Pick list (strategy-shaped, derived from the FIFO allocation ledger) ─
 
-  async pickList(id: string) {
+  async pickList(id: string, routingInput?: 'PICK_SEQ' | 'S_SHAPE' | 'NEAREST') {
+    const routing: 'PICK_SEQ' | 'S_SHAPE' | 'NEAREST' =
+      routingInput === 'S_SHAPE' || routingInput === 'NEAREST' ? routingInput : 'PICK_SEQ';
     const wave = await this.prisma.wave.findUnique({
       where: { id },
       include: {
@@ -268,37 +355,159 @@ export class WavesService {
       },
     });
     if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
 
-    // Flatten member orders to (orderNo, sku, productName, locationCode, qty) tuples
-    // straight from OutboundAllocation — the rows allocate() (FIFO) already created.
-    type Tuple = { orderNo: string; sku: string; productName: string; locationCode: string; qty: number };
+    // Flatten member orders to location-enriched tuples from OutboundAllocation.
+    type Tuple = {
+      orderNo: string;
+      sku: string;
+      productName: string;
+      locationCode: string;
+      zone: string | null;
+      row: string | null;
+      col: number | null;
+      floor: number | null;
+      pickSeq: number | null;
+      qty: number;
+    };
     const tuples: Tuple[] = [];
     for (const wo of wave.waveOrders) {
       const o = wo.outboundOrder;
       for (const item of o.items) {
         for (const alloc of item.allocations) {
+          const loc = alloc.inventory?.location;
           tuples.push({
             orderNo: o.orderNo,
             sku: item.product?.sku ?? '',
             productName: item.product?.name ?? '',
-            locationCode: alloc.inventory?.location?.code ?? '',
+            locationCode: loc?.code ?? '',
+            zone: loc?.zone ?? null,
+            row: loc?.row ?? null,
+            col: loc?.col ?? null,
+            floor: loc?.floor ?? null,
+            pickSeq: loc?.pickSeq ?? null,
             qty: alloc.qty,
           });
         }
       }
     }
 
+    type Routable = {
+      pickSeq: number | null;
+      locationCode: string;
+      sku: string;
+      zone?: string | null;
+      row?: string | null;
+      col?: number | null;
+      floor?: number | null;
+    };
+
+    const parseAisle = (row?: string | null): number => {
+      if (!row) return 0;
+      const digits = Number(String(row).replace(/[^0-9]/g, ''));
+      return Number.isFinite(digits) ? digits : row.charCodeAt(0);
+    };
+
+    const coords = (item: Routable) => ({
+      z: (item.zone ?? '').charCodeAt(0) || 0,
+      aisle: parseAisle(item.row),
+      col: item.col ?? 0,
+      floor: item.floor ?? 1,
+    });
+
+    const dist = (a: { z: number; aisle: number; col: number; floor: number }, b: { z: number; aisle: number; col: number; floor: number }) =>
+      Math.abs(a.z - b.z) * 20 + Math.abs(a.aisle - b.aisle) * 6 + Math.abs(a.col - b.col) * 2 + Math.abs(a.floor - b.floor);
+
+    const calcWalkDistance = (arr: Routable[]): number => {
+      if (arr.length === 0) return 0;
+      const origin = { z: coords(arr[0]).z, aisle: 0, col: 0, floor: 1 };
+      let total = dist(origin, coords(arr[0]));
+      for (let i = 1; i < arr.length; i += 1) {
+        total += dist(coords(arr[i - 1]), coords(arr[i]));
+      }
+      return total;
+    };
+
+    const routeItems = <T extends Routable>(arr: T[]): T[] => {
+      if (routing === 'S_SHAPE') {
+        const aisles = [...new Set(arr.map((x) => `${x.zone ?? ''}@@${parseAisle(x.row)}`))].sort();
+        const aisleOrder = new Map(aisles.map((k, idx) => [k, idx]));
+        return [...arr].sort((a, b) => {
+          const zCmp = (a.zone ?? '').localeCompare(b.zone ?? '');
+          if (zCmp !== 0) return zCmp;
+          const aNum = parseAisle(a.row);
+          const bNum = parseAisle(b.row);
+          if (aNum !== bNum) return aNum - bNum;
+          const idx = aisleOrder.get(`${a.zone ?? ''}@@${aNum}`) ?? 0;
+          const cA = a.col ?? 0;
+          const cB = b.col ?? 0;
+          if (cA !== cB) return idx % 2 === 0 ? cA - cB : cB - cA; // Serpentine S-shape
+          return a.locationCode.localeCompare(b.locationCode) || a.sku.localeCompare(b.sku);
+        });
+      }
+      if (routing === 'NEAREST' && arr.length > 1) {
+        const remaining = [...arr];
+        const ordered: T[] = [];
+        let cur = { z: coords(remaining[0]).z, aisle: 0, col: 0, floor: 1 };
+        while (remaining.length > 0) {
+          let bestIdx = 0;
+          let bestD = Infinity;
+          for (let i = 0; i < remaining.length; i += 1) {
+            const d = dist(cur, coords(remaining[i]));
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = i;
+            }
+          }
+          const picked = remaining.splice(bestIdx, 1)[0];
+          ordered.push(picked);
+          cur = coords(picked);
+        }
+        return ordered;
+      }
+      // Default: PICK_SEQ ascending (100% compatible with existing P1-08 tests)
+      return [...arr].sort((a, b) => {
+        const seqA = a.pickSeq ?? Number.MAX_SAFE_INTEGER;
+        const seqB = b.pickSeq ?? Number.MAX_SAFE_INTEGER;
+        if (seqA !== seqB) return seqA - seqB;
+        const locCmp = a.locationCode.localeCompare(b.locationCode);
+        if (locCmp !== 0) return locCmp;
+        return a.sku.localeCompare(b.sku);
+      });
+    };
+
     if (wave.strategy === 'BATCH_SOW') {
-      // 播种: aggregate by (sku, location) with a per-order "sow" breakdown.
       const byKey = new Map<
         string,
-        { sku: string; productName: string; locationCode: string; totalQty: number; sow: { orderNo: string; qty: number }[] }
+        {
+          sku: string;
+          productName: string;
+          locationCode: string;
+          zone: string | null;
+          row: string | null;
+          col: number | null;
+          floor: number | null;
+          pickSeq: number | null;
+          totalQty: number;
+          sow: { orderNo: string; qty: number }[];
+        }
       >();
       for (const t of tuples) {
         const key = `${t.sku}@@${t.locationCode}`;
         let g = byKey.get(key);
         if (!g) {
-          g = { sku: t.sku, productName: t.productName, locationCode: t.locationCode, totalQty: 0, sow: [] };
+          g = {
+            sku: t.sku,
+            productName: t.productName,
+            locationCode: t.locationCode,
+            zone: t.zone,
+            row: t.row,
+            col: t.col,
+            floor: t.floor,
+            pickSeq: t.pickSeq,
+            totalQty: 0,
+            sow: [],
+          };
           byKey.set(key, g);
         }
         g.totalQty += t.qty;
@@ -306,19 +515,250 @@ export class WavesService {
         if (ex) ex.qty += t.qty;
         else g.sow.push({ orderNo: t.orderNo, qty: t.qty });
       }
-      return { waveNo: wave.waveNo, strategy: wave.strategy, lines: [...byKey.values()] };
+      const raw = [...byKey.values()];
+      const routed = routeItems(raw);
+      const naiveWalkUnits = calcWalkDistance(raw);
+      const estimatedWalkUnits = calcWalkDistance(routed);
+      const savedPct = naiveWalkUnits > 0 ? Math.max(0, Math.round(((naiveWalkUnits - estimatedWalkUnits) / naiveWalkUnits) * 1000) / 10) : 0;
+      return {
+        waveNo: wave.waveNo,
+        strategy: wave.strategy,
+        routing,
+        estimatedWalkUnits,
+        naiveWalkUnits,
+        savedPct,
+        lines: routed,
+      };
     }
 
-    // 摘果 (PICK_AND_PASS): group lines by order.
-    const byOrder = new Map<string, { orderNo: string; lines: { sku: string; productName: string; locationCode: string; qty: number }[] }>();
+    const byOrder = new Map<
+      string,
+      {
+        orderNo: string;
+        lines: {
+          sku: string;
+          productName: string;
+          locationCode: string;
+          zone: string | null;
+          row: string | null;
+          col: number | null;
+          floor: number | null;
+          pickSeq: number | null;
+          qty: number;
+        }[];
+      }
+    >();
     for (const t of tuples) {
       let g = byOrder.get(t.orderNo);
       if (!g) {
         g = { orderNo: t.orderNo, lines: [] };
         byOrder.set(t.orderNo, g);
       }
-      g.lines.push({ sku: t.sku, productName: t.productName, locationCode: t.locationCode, qty: t.qty });
+      g.lines.push({
+        sku: t.sku,
+        productName: t.productName,
+        locationCode: t.locationCode,
+        zone: t.zone,
+        row: t.row,
+        col: t.col,
+        floor: t.floor,
+        pickSeq: t.pickSeq,
+        qty: t.qty,
+      });
     }
-    return { waveNo: wave.waveNo, strategy: wave.strategy, orders: [...byOrder.values()] };
+    const orders = [...byOrder.values()].map((o) => ({ ...o, lines: routeItems(o.lines) }));
+    const allRouted = orders.flatMap((o) => o.lines);
+    const allRaw = [...byOrder.values()].flatMap((o) => o.lines);
+    const naiveWalkUnits = calcWalkDistance(allRaw);
+    const estimatedWalkUnits = calcWalkDistance(allRouted);
+    const savedPct = naiveWalkUnits > 0 ? Math.max(0, Math.round(((naiveWalkUnits - estimatedWalkUnits) / naiveWalkUnits) * 1000) / 10) : 0;
+    return { waveNo: wave.waveNo, strategy: wave.strategy, routing, estimatedWalkUnits, naiveWalkUnits, savedPct, orders };
+  }
+
+  /** P2-05: Picker UPH (Units Per Hour) & OPH productivity report derived from PICK OperationLogs. */
+  async uphReport(days = 30) {
+    const windowDays = Math.min(365, Math.max(1, Math.trunc(days) || 30));
+    const since = new Date(Date.now() - windowDays * 86_400_000);
+    const wh = scopedWarehouseId();
+
+    const scopedOrderIds = wh
+      ? new Set(
+          (
+            await this.prisma.outboundOrder.findMany({
+              where: { warehouseId: wh },
+              select: { id: true },
+            })
+          ).map((o) => o.id),
+        )
+      : null;
+
+    const logs = await this.prisma.operationLog.findMany({
+      where: {
+        entityType: 'OUTBOUND_ORDER',
+        action: 'PICK',
+        createdAt: { gte: since },
+      },
+      select: {
+        entityId: true,
+        operatorId: true,
+        operatorName: true,
+        beforeData: true,
+        afterData: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const byOp = new Map<
+      string,
+      {
+        operatorId: string;
+        operatorName: string;
+        pickedUnits: number;
+        pickEvents: number;
+        orderIds: Set<string>;
+        firstAt: number;
+        lastAt: number;
+      }
+    >();
+
+    for (const log of logs) {
+      if (scopedOrderIds && !scopedOrderIds.has(log.entityId)) continue;
+      const opKey = log.operatorId ?? log.operatorName ?? 'SYSTEM';
+      const opName = log.operatorName ?? log.operatorId ?? 'SYSTEM';
+      let delta = 1;
+      try {
+        const before = log.beforeData ? JSON.parse(log.beforeData) : {};
+        const after = log.afterData ? JSON.parse(log.afterData) : {};
+        const diff = Number(after.pickedQty ?? 0) - Number(before.pickedQty ?? 0);
+        if (Number.isFinite(diff) && diff > 0) delta = diff;
+      } catch {
+        // fallback 1 unit
+      }
+      const ts = log.createdAt.getTime();
+      let bucket = byOp.get(opKey);
+      if (!bucket) {
+        bucket = {
+          operatorId: opKey,
+          operatorName: opName,
+          pickedUnits: 0,
+          pickEvents: 0,
+          orderIds: new Set(),
+          firstAt: ts,
+          lastAt: ts,
+        };
+        byOp.set(opKey, bucket);
+      }
+      bucket.pickedUnits += delta;
+      bucket.pickEvents += 1;
+      bucket.orderIds.add(log.entityId);
+      if (ts < bucket.firstAt) bucket.firstAt = ts;
+      if (ts > bucket.lastAt) bucket.lastAt = ts;
+    }
+
+    const operators = [...byOp.values()]
+      .map((b) => {
+        const spanHours = Math.max(0.25, (b.lastAt - b.firstAt) / 3_600_000);
+        return {
+          operatorId: b.operatorId,
+          operatorName: b.operatorName,
+          pickedUnits: b.pickedUnits,
+          pickEvents: b.pickEvents,
+          distinctOrders: b.orderIds.size,
+          activeHours: Math.round(spanHours * 100) / 100,
+          uph: Math.round((b.pickedUnits / spanHours) * 10) / 10,
+          oph: Math.round((b.orderIds.size / spanHours) * 10) / 10,
+        };
+      })
+      .sort((a, b) => b.uph - a.uph);
+
+    return { windowDays, operatorCount: operators.length, operators };
+  }
+
+  // ─── Auto-Create by Rules (P1-08 规则组波) ──────────────────────────
+
+  async autoCreate(dto: AutoWaveDto) {
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId) ?? dto.warehouseId;
+    const warehouse = await this.prisma.warehouse.findUnique({ where: { id: warehouseId } });
+    if (!warehouse) throw new NotFoundException('仓库不存在');
+
+    const strategy = dto.strategy ?? 'PICK_AND_PASS';
+    const orderShape = dto.orderShape ?? 'ALL';
+    const maxOrders = Math.min(200, Math.max(1, Number(dto.maxOrdersPerWave ?? 20)));
+    const cutoffDate = dto.cutoffBefore ? new Date(dto.cutoffBefore) : null;
+    if (cutoffDate && Number.isNaN(cutoffDate.getTime())) {
+      throw new BadRequestException('截单时间格式无效');
+    }
+
+    const candidates = await this.prisma.outboundOrder.findMany({
+      where: {
+        warehouseId,
+        status: 'ALLOCATED',
+        ...(dto.carrier?.trim() ? { carrier: dto.carrier.trim() } : {}),
+        waveOrders: { none: { wave: { status: { in: ACTIVE_WAVE_STATUSES } } } },
+      },
+      include: {
+        customer: { select: { name: true } },
+        items: { select: { requiredQty: true } },
+      },
+      orderBy: [{ submittedAt: 'asc' }, { createdAt: 'asc' }],
+      take: 1000,
+    });
+
+    const matched = candidates.filter((o) => {
+      if (cutoffDate) {
+        const anchor = o.submittedAt ?? o.createdAt;
+        if (anchor > cutoffDate) return false;
+      }
+      const isSingleItem = o.items.length === 1 && o.items[0].requiredQty === 1;
+      if (orderShape === 'SINGLE_ITEM') return isSingleItem;
+      if (orderShape === 'MULTI_ITEM') return !isSingleItem;
+      return true;
+    });
+
+    const chunks: typeof matched[] = [];
+    for (let i = 0; i < matched.length; i += maxOrders) {
+      chunks.push(matched.slice(i, i + maxOrders));
+    }
+
+    if (dto.dryRun) {
+      return {
+        dryRun: true,
+        matchedCount: matched.length,
+        waveCount: chunks.length,
+        chunks: chunks.map((chunk, idx) => ({
+          batchIndex: idx + 1,
+          orderCount: chunk.length,
+          orders: chunk.map((o) => ({
+            id: o.id,
+            orderNo: o.orderNo,
+            customerName: o.customer?.name ?? 'Unknown',
+            carrier: o.carrier,
+            totalItems: o.items.reduce((s, it) => s + it.requiredQty, 0),
+          })),
+        })),
+      };
+    }
+
+    if (matched.length === 0) {
+      throw new BadRequestException('没有符合条件的待组波（已分配）出库单');
+    }
+
+    const createdWaves: any[] = [];
+    for (const chunk of chunks) {
+      const wave = await this.create({
+        warehouseId,
+        strategy,
+        orderIds: chunk.map((o) => o.id),
+      });
+      createdWaves.push(wave);
+    }
+
+    return {
+      dryRun: false,
+      matchedCount: matched.length,
+      waveCount: createdWaves.length,
+      waves: createdWaves,
+    };
   }
 }

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { scopedWarehouseId } from '../common/warehouse-scope';
 
 @Injectable()
 export class WarehousesService {
@@ -7,8 +8,12 @@ export class WarehousesService {
 
   // Read-only list for selectors (e.g. the outbound create form). Warehouses are few — no pagination.
   async list() {
+    const wh = scopedWarehouseId();
     const rows = await this.prisma.warehouse.findMany({
-      where: { isActive: true },
+      where: {
+        isActive: true,
+        ...(wh ? { id: wh } : {}),
+      },
       orderBy: { code: 'asc' },
     });
     return rows.map((w) => ({

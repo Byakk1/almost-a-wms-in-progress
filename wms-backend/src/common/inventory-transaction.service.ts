@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { resolveOperator } from './actor-context';
+import { scopedWarehouseId, assertWarehouseAccess } from './warehouse-scope';
 
 export interface CreateInventoryTxDto {
   warehouseId: string;
@@ -8,7 +9,7 @@ export interface CreateInventoryTxDto {
   productId: string;
   locationId?: string;
   batchNo?: string;
-  type: 'INBOUND' | 'OUTBOUND' | 'ADJUST' | 'FREEZE' | 'UNFREEZE' | 'TRANSFER' | 'PUTAWAY';
+  type: 'INBOUND' | 'OUTBOUND' | 'ADJUST' | 'FREEZE' | 'UNFREEZE' | 'TRANSFER' | 'PUTAWAY' | 'COUNT' | 'RETURN_IN';
   qtyBefore: number;
   qtyChange: number;
   qtyAfter: number;
@@ -55,6 +56,7 @@ export class InventoryTransactionService {
     page?: number;
     pageSize?: number;
   }) {
+    assertWarehouseAccess(query.warehouseId);
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
 
@@ -80,8 +82,9 @@ export class InventoryTransactionService {
    * Query transaction history for a specific source document.
    */
   async listByRef(refType: string, refId: string) {
+    const wh = scopedWarehouseId();
     return this.prisma.inventoryTransaction.findMany({
-      where: { refType, refId },
+      where: { refType, refId, ...(wh ? { warehouseId: wh } : {}) },
       orderBy: { createdAt: 'asc' },
     });
   }
@@ -90,7 +93,16 @@ export class InventoryTransactionService {
    * Query all transactions for a specific location (for location audit).
    */
   async listByLocation(locationId: string, page = 1, pageSize = 20) {
-    const where = { locationId };
+    const wh = scopedWarehouseId();
+    if (wh) {
+      const loc = await this.prisma.location.findUnique({
+        where: { id: locationId },
+        select: { warehouseId: true },
+      });
+      if (loc) assertWarehouseAccess(loc.warehouseId);
+      else assertWarehouseAccess(undefined);
+    }
+    const where = { locationId, ...(wh ? { warehouseId: wh } : {}) };
 
     const [rows, total] = await Promise.all([
       this.prisma.inventoryTransaction.findMany({

@@ -1,7 +1,9 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { assertTransition, BOX_TRANSITIONS } from '../common/state-machine';
+import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
+import { scopedWarehouseId, assertWarehouseAccess } from '../common/warehouse-scope';
 import { CreateBoxDto } from './dto/create-box.dto';
 import { MeasureBoxDto } from './dto/measure-box.dto';
 import { SignOutBoxesDto } from './dto/sign-out-boxes.dto';
@@ -18,6 +20,7 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 const withOrder = {
   transitOrder: { include: { customer: true } },
+  outboundOrder: { include: { customer: true } },
 } as const;
 
 @Injectable()
@@ -27,13 +30,14 @@ export class BoxesService {
     private opLog: OperationLogService,
   ) {}
 
-  /** Flatten the joined transit order into the two fields the workbench UIs show. */
+  /** Flatten the joined order (transit or outbound) into the two fields the workbench UIs show. */
   private toView(box: any) {
-    const { transitOrder, ...rest } = box;
+    const { transitOrder, outboundOrder, ...rest } = box;
+    const order = transitOrder ?? outboundOrder;
     return {
       ...rest,
-      orderNo: transitOrder?.orderNo ?? null,
-      customerName: transitOrder?.customer?.name ?? null,
+      orderNo: order?.orderNo ?? null,
+      customerName: order?.customer?.name ?? null,
     };
   }
 
@@ -45,14 +49,30 @@ export class BoxesService {
     status?: string;
     boxNo?: string;
     transitOrderId?: string;
+    outboundOrderId?: string;
+    ownerType?: string;
   }) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
 
+    const wh = scopedWarehouseId();
     const where: any = {};
     if (query.status) where.status = query.status;
     if (query.boxNo) where.boxNo = query.boxNo;
     if (query.transitOrderId) where.transitOrderId = query.transitOrderId;
+    if (query.outboundOrderId) where.outboundOrderId = query.outboundOrderId;
+    const andClauses: any[] = [];
+    if (query.ownerType === 'TRANSIT') {
+      andClauses.push({ transitOrderId: { not: null } }, { outboundOrderId: null });
+    } else if (query.ownerType === 'OUTBOUND') {
+      andClauses.push({ outboundOrderId: { not: null } });
+    }
+    if (wh) {
+      andClauses.push({
+        OR: [{ transitOrder: { warehouseId: wh } }, { outboundOrder: { warehouseId: wh } }],
+      });
+    }
+    if (andClauses.length > 0) where.AND = andClauses;
 
     const [rows, total] = await Promise.all([
       this.prisma.box.findMany({
@@ -78,6 +98,7 @@ export class BoxesService {
       include: { customer: true },
     });
     if (!order) throw new NotFoundException('中转单不存在');
+    assertWarehouseAccess(order.warehouseId);
 
     // Per-day sequential boxNo (BOX-YYMMDD-NNNN) from the highest existing number for
     // today's prefix — delete-safe, matching how OutboundOrdersService derives orderNo.
@@ -141,6 +162,7 @@ export class BoxesService {
     return this.prisma.$transaction(async (tx) => {
       const box = await tx.box.findUnique({ where: { boxNo }, include: withOrder });
       if (!box) throw new NotFoundException(`箱号不存在: ${boxNo}`);
+      assertWarehouseAccess(box.transitOrder?.warehouseId ?? box.outboundOrder?.warehouseId);
 
       assertTransition(box.status, 'MEASURED', BOX_TRANSITIONS, `箱子 ${boxNo} 的`);
 
@@ -149,8 +171,8 @@ export class BoxesService {
       const volWeight = round3((dto.length * dto.width * dto.height) / VOL_DIVISOR);
       const chargeWeight = round3(Math.max(volWeight, dto.actualWeight));
 
-      const updated = await tx.box.update({
-        where: { boxNo },
+      const claimed = await tx.box.updateMany({
+        where: { id: box.id, status: 'PENDING' },
         data: {
           length: dto.length,
           width: dto.width,
@@ -161,8 +183,12 @@ export class BoxesService {
           status: 'MEASURED',
           measuredAt: new Date(),
         },
-        include: withOrder,
       });
+      if (claimed.count === 0) {
+        throw new StaleStateException(`箱子 ${boxNo} 状态已变更，无法重复测量。请刷新页面。`);
+      }
+
+      const updated = await tx.box.findUniqueOrThrow({ where: { id: box.id }, include: withOrder });
 
       await this.opLog.log(
         {
@@ -202,6 +228,14 @@ export class BoxesService {
       // Validate the whole batch before writing anything — a partially signed-out
       // shipment is worse than a rejected one.
       for (const b of boxes) {
+        assertWarehouseAccess(b.transitOrder?.warehouseId ?? b.outboundOrder?.warehouseId);
+        // An outbound order's box leaves when the order ships; signing it out here
+        // would leave the order unshipped and unbilled.
+        if (b.outboundOrder) {
+          throw new BadRequestException(
+            `箱子 ${b.boxNo} 属于出库单 ${b.outboundOrder.orderNo}，请在该出库单发货时签出`,
+          );
+        }
         assertTransition(b.status, 'SIGNED_OUT', BOX_TRANSITIONS, `箱子 ${b.boxNo} 的`);
       }
 
@@ -209,16 +243,19 @@ export class BoxesService {
       const updated: any[] = [];
 
       for (const b of boxes) {
-        const row = await tx.box.update({
-          where: { boxNo: b.boxNo },
+        const claimed = await tx.box.updateMany({
+          where: { id: b.id, status: 'MEASURED' },
           data: {
             status: 'SIGNED_OUT',
             signedOutAt,
             trackingNo: dto.trackingNo,
             ...(dto.courier ? { courier: dto.courier } : {}),
           },
-          include: withOrder,
         });
+        if (claimed.count === 0) {
+          throw new StaleStateException(`箱子 ${b.boxNo} 状态已变更，无法重复签出。请刷新页面。`);
+        }
+        const row = await tx.box.findUniqueOrThrow({ where: { id: b.id }, include: withOrder });
 
         await this.opLog.log(
           {

@@ -1,9 +1,12 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import { BadRequestException, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
 import { Role } from '@prisma/client';
 import { jwtRefreshSecret, jwtSecret } from '../common/secrets';
+import { OperationLogService } from '../common/operation-log.service';
+import { currentActor } from '../common/actor-context';
 
 /**
  * Cost factor for password hashing. 10 is the common default — ~50ms per hash on
@@ -17,6 +20,7 @@ import { jwtRefreshSecret, jwtSecret } from '../common/secrets';
  * unhashed values indefinitely and negate the fix.
  */
 const BCRYPT_ROUNDS = 10;
+const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * A syntactically valid bcrypt digest that no password matches, used to keep login
@@ -25,26 +29,37 @@ const BCRYPT_ROUNDS = 10;
  */
 const DUMMY_HASH = bcrypt.hashSync('__no_such_password__', BCRYPT_ROUNDS);
 
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
 type SafeUser = {
   id: string;
   email: string;
   name: string;
   role: Role;
   warehouseId: string | null;
+  customerId?: string | null;
+  mustChangePassword?: boolean;
 };
 
 @Injectable()
 export class AuthService {
-  private readonly refreshTokens = new Map<string, string>();
-
   constructor(
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly opLog?: OperationLogService,
   ) {}
 
   async login(email: string, password: string) {
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+    if (!cleanEmail || !cleanPassword) {
+      throw new UnauthorizedException('邮箱或密码错误');
+    }
+
     const user = await this.prisma.user.findUnique({
-      where: { email: email.trim().toLowerCase() },
+      where: { email: cleanEmail },
     });
 
     // A disabled account reports exactly the same failure as a wrong password —
@@ -52,8 +67,18 @@ export class AuthService {
     // bcrypt.compare still runs against a fixed dummy digest when there is no user,
     // so response timing does not reveal account existence either.
     const hash = user?.passwordHash ?? DUMMY_HASH;
-    const passwordOk = await bcrypt.compare(password, hash);
+    const passwordOk = await bcrypt.compare(cleanPassword, hash);
     if (!user || !user.isActive || !passwordOk) {
+      const reason = !user ? 'UNKNOWN_USER' : !user.isActive ? 'INACTIVE_USER' : 'INVALID_PASSWORD';
+      await this.opLog?.log({
+        entityType: 'USER',
+        entityId: user?.id ?? cleanEmail,
+        action: 'LOGIN_FAILED',
+        operatorId: user?.id,
+        operatorName: cleanEmail,
+        afterData: { email: cleanEmail, reason },
+        description: `用户登录失败 ${cleanEmail}`,
+      });
       throw new UnauthorizedException('邮箱或密码错误');
     }
 
@@ -68,9 +93,27 @@ export class AuthService {
       email: user.email,
       role: user.role,
       warehouseId: user.warehouseId,
+      tokenVersion: user.tokenVersion,
     });
-    const refreshToken = this.signRefreshToken(user.id);
-    this.refreshTokens.set(refreshToken, user.id);
+    const refreshToken = this.signRefreshToken(user.id, user.tokenVersion);
+    await this.prisma.refreshToken.create({
+      data: {
+        id: randomUUID(),
+        tokenHash: hashToken(refreshToken),
+        userId: user.id,
+        expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
+      },
+    });
+
+    await this.opLog?.log({
+      entityType: 'USER',
+      entityId: user.id,
+      action: 'LOGIN',
+      operatorId: user.id,
+      operatorName: user.email,
+      afterData: { email: user.email, role: user.role },
+      description: `用户登录 ${user.email}`,
+    });
 
     return {
       accessToken,
@@ -81,50 +124,113 @@ export class AuthService {
         name: user.name,
         role: user.role,
         warehouseId: user.warehouseId,
+        customerId: user.customerId,
+        mustChangePassword: user.mustChangePassword,
       }),
     };
   }
 
   async refresh(refreshToken: string) {
-    const userId = this.refreshTokens.get(refreshToken);
-    if (!userId) {
+    if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
+      throw new UnauthorizedException('refresh_token 无效');
+    }
+    let payload: { sub?: string; type?: string; tv?: number };
+    try {
+      payload = this.jwtService.verify(refreshToken, { secret: jwtRefreshSecret() });
+    } catch {
+      throw new UnauthorizedException('refresh_token 无效');
+    }
+    if (payload?.type !== 'refresh') {
       throw new UnauthorizedException('refresh_token 无效');
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-    });
-    if (!user || !user.isActive) {
-      throw new UnauthorizedException('用户不存在');
+    const tokenHash = hashToken(refreshToken);
+    const stored = await this.prisma.refreshToken.findUnique({ where: { tokenHash } });
+    if (!stored || stored.revokedAt || stored.expiresAt <= new Date()) {
+      throw new UnauthorizedException('refresh_token 无效');
     }
 
-    const accessToken = this.signAccessToken({
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      warehouseId: user.warehouseId,
-    });
-    const newRefreshToken = this.signRefreshToken(user.id);
+    return this.prisma.$transaction(async (tx) => {
+      const lockKey = `user_auth:${stored.userId}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
 
-    this.refreshTokens.delete(refreshToken);
-    this.refreshTokens.set(newRefreshToken, user.id);
+      const user = await tx.user.findUnique({
+        where: { id: stored.userId },
+      });
+      if (!user || !user.isActive) {
+        throw new UnauthorizedException('用户不存在');
+      }
+      if ((payload.tv ?? 0) !== user.tokenVersion) {
+        throw new UnauthorizedException('refresh_token 无效');
+      }
 
-    return {
-      accessToken,
-      refreshToken: newRefreshToken,
-      user: this.toSafeUser({
+      const revoked = await tx.refreshToken.updateMany({
+        where: { id: stored.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      if (revoked.count === 0) {
+        throw new UnauthorizedException('refresh_token 无效');
+      }
+
+      const accessToken = this.signAccessToken({
         id: user.id,
         email: user.email,
-        name: user.name,
         role: user.role,
         warehouseId: user.warehouseId,
-      }),
-    };
+        tokenVersion: user.tokenVersion,
+      });
+      const newRefreshToken = this.signRefreshToken(user.id, user.tokenVersion);
+
+      await tx.refreshToken.create({
+        data: {
+          id: randomUUID(),
+          tokenHash: hashToken(newRefreshToken),
+          userId: user.id,
+          expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
+        },
+      });
+
+      return {
+        accessToken,
+        refreshToken: newRefreshToken,
+        user: this.toSafeUser({
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          warehouseId: user.warehouseId,
+        }),
+      };
+    });
   }
 
-  logout(refreshToken?: string) {
+  async logout(refreshToken?: string) {
+    let tokenUserId: string | undefined;
     if (refreshToken) {
-      this.refreshTokens.delete(refreshToken);
+      const tokenHash = hashToken(refreshToken);
+      const stored = await this.prisma.refreshToken.findUnique({
+        where: { tokenHash },
+        select: { id: true, userId: true },
+      });
+      if (stored) {
+        tokenUserId = stored.userId;
+        await this.prisma.refreshToken.updateMany({
+          where: { id: stored.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+    }
+    const actor = currentActor();
+    const userId = actor?.sub ?? tokenUserId;
+    if (userId) {
+      await this.opLog?.log({
+        entityType: 'USER',
+        entityId: userId,
+        action: 'LOGOUT',
+        operatorId: userId,
+        operatorName: actor?.email,
+        description: `用户登出 ${actor?.email ?? userId}`,
+      });
     }
     return true;
   }
@@ -135,15 +241,23 @@ export class AuthService {
     }
 
     const token = authorization.replace('Bearer ', '');
-    const payload = this.jwtService.verify(token, {
-      secret: jwtSecret(),
-    });
+    let payload: { sub?: string; tv?: number };
+    try {
+      payload = this.jwtService.verify(token, {
+        secret: jwtSecret(),
+      });
+    } catch {
+      throw new UnauthorizedException('token 无效或已过期');
+    }
 
     const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub as string },
+      where: { id: payload.sub ?? '' },
     });
-    if (!user) {
-      throw new UnauthorizedException('用户不存在');
+    if (!user || !user.isActive) {
+      throw new UnauthorizedException('账号已停用或不存在');
+    }
+    if ((payload.tv ?? 0) !== user.tokenVersion) {
+      throw new UnauthorizedException('登录状态已失效，请重新登录');
     }
 
     return this.toSafeUser({
@@ -152,6 +266,8 @@ export class AuthService {
       name: user.name,
       role: user.role,
       warehouseId: user.warehouseId,
+      customerId: user.customerId,
+      mustChangePassword: user.mustChangePassword,
     });
   }
 
@@ -160,6 +276,9 @@ export class AuthService {
     oldPassword: string,
     newPassword: string,
   ) {
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      throw new BadRequestException('新密码长度不能少于 8 位');
+    }
     const me = await this.me(authorization);
 
     const user = await this.prisma.user.findUnique({
@@ -168,13 +287,37 @@ export class AuthService {
     if (!user) {
       throw new UnauthorizedException('用户不存在');
     }
-    if (!(await bcrypt.compare(oldPassword, user.passwordHash))) {
+    if (!(await bcrypt.compare(oldPassword ?? '', user.passwordHash))) {
       throw new UnauthorizedException('旧密码错误');
     }
 
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { passwordHash: await bcrypt.hash(newPassword, BCRYPT_ROUNDS) },
+    const nextHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+    await this.prisma.$transaction(async (tx) => {
+      const lockKey = `user_auth:${user.id}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash: nextHash,
+          mustChangePassword: false,
+          tokenVersion: { increment: 1 },
+        },
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await this.opLog?.log(
+        {
+          entityType: 'USER',
+          entityId: user.id,
+          action: 'CHANGE_PASSWORD',
+          operatorId: user.id,
+          operatorName: user.email,
+          description: `用户修改密码 ${user.email}`,
+        },
+        tx,
+      );
     });
 
     return true;
@@ -185,6 +328,7 @@ export class AuthService {
     email: string;
     role: Role;
     warehouseId: string | null;
+    tokenVersion?: number;
   }) {
     return this.jwtService.sign(
       {
@@ -192,6 +336,7 @@ export class AuthService {
         email: user.email,
         role: user.role,
         warehouseId: user.warehouseId,
+        tv: user.tokenVersion ?? 0,
       },
       {
         secret: jwtSecret(),
@@ -200,11 +345,13 @@ export class AuthService {
     );
   }
 
-  private signRefreshToken(userId: string) {
+  private signRefreshToken(userId: string, tokenVersion = 0) {
     return this.jwtService.sign(
       {
         sub: userId,
         type: 'refresh',
+        tv: tokenVersion,
+        jti: randomUUID(),
       },
       {
         secret: jwtRefreshSecret(),
@@ -220,6 +367,8 @@ export class AuthService {
       name: user.name,
       role: user.role,
       warehouseId: user.warehouseId,
+      customerId: user.customerId ?? null,
+      mustChangePassword: Boolean(user.mustChangePassword),
     };
   }
 }

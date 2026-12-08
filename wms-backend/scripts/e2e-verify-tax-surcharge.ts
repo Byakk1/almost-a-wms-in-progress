@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OperationLogService } from '../src/common/operation-log.service';
 import { TaxRatesService } from '../src/tax-rates/tax-rates.service';
@@ -31,7 +32,7 @@ const TAX_CC = 'ZZ';
 const TAX_JUR = 'E2E';
 const SUR_PREFIX = 'E2E_';
 
-const SEEDED_TAX_ROWS = 21;
+const SEEDED_TAX_ROWS = 23; // 21 original + TR-AU-GST + TR-NZ-GST
 
 const taxWhere = { countryCode: TAX_CC, jurisdiction: { startsWith: TAX_JUR } };
 const surWhere = { code: { startsWith: SUR_PREFIX } };
@@ -77,7 +78,7 @@ async function main() {
   // Seed baseline — read BEFORE any fixture is written.
   const taxTotalBefore = await prisma.taxRate.count();
   const fuelBefore = await prisma.surcharge.findUnique({ where: { code: 'FUEL' }, select: { value: true } });
-  push('seed baseline: TaxRate total is 21 before', taxTotalBefore === SEEDED_TAX_ROWS);
+  push('seed baseline: TaxRate total is 23 before', taxTotalBefore === SEEDED_TAX_ROWS);
   push('seed baseline: FUEL exists with value NULL before', !!fuelBefore && fuelBefore.value === null);
 
   let allOk = false;
@@ -288,7 +289,7 @@ async function main() {
     // ═══════════════════ Seeds untouched ════════════════════════════════
     const fixturesNow = await prisma.taxRate.count({ where: taxWhere });
     const taxTotalNow = await prisma.taxRate.count();
-    push('seed: TaxRate total == 21 + fixtures during run', taxTotalNow === SEEDED_TAX_ROWS + fixturesNow && fixturesNow === 2);
+    push('seed: TaxRate total == 23 + fixtures during run', taxTotalNow === SEEDED_TAX_ROWS + fixturesNow && fixturesNow === 2);
     const fuelNow = await prisma.surcharge.findUnique({ where: { code: 'FUEL' }, select: { value: true } });
     push('seed: FUEL value still NULL during run', !!fuelNow && fuelNow.value === null);
 
@@ -308,7 +309,7 @@ async function main() {
     push('cleanup: 0 E2E_* surcharge rows remain', surLeft === 0);
     push('cleanup: 0 TaxRate OperationLog rows remain', taxLogLeft === 0);
     push('cleanup: 0 Surcharge OperationLog rows remain', surLogLeft === 0);
-    push('seed: TaxRate total is 21 after', taxTotalAfter === SEEDED_TAX_ROWS);
+    push('seed: TaxRate total is 23 after', taxTotalAfter === SEEDED_TAX_ROWS);
     push('seed: FUEL value NULL after', !!fuelAfter && fuelAfter.value === null);
 
     // ── report ────────────────────────────────────────────────────────

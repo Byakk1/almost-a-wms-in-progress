@@ -27,9 +27,21 @@ import { RateCardsModule } from './rate-cards/rate-cards.module';
 import { UsersModule } from './users/users.module';
 import { TaxRatesModule } from './tax-rates/tax-rates.module';
 import { SurchargesModule } from './surcharges/surcharges.module';
+import { StorageModule } from './storage/storage.module';
+import { StockCountsModule } from './stock-counts/stock-counts.module';
+import { ReturnsModule } from './returns/returns.module';
+import { ShipmentsModule } from './shipments/shipments.module';
+import { ApiKeysModule } from './api-keys/api-keys.module';
+import { PortalModule } from './portal/portal.module';
+import { ReplenishmentModule } from './replenishment/replenishment.module';
+import { IntegrationsModule } from './integrations/integrations.module';
+import { CarriersModule } from './carriers/carriers.module';
+import { WcsModule } from './wcs/wcs.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ActorContextInterceptor } from './common/interceptors/actor-context.interceptor';
+import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
+import { IdempotencyInterceptor } from './integrations/idempotency.interceptor';
 import { jwtSecret } from './common/secrets';
 
 @Module({
@@ -66,6 +78,16 @@ import { jwtSecret } from './common/secrets';
     TransitOrdersModule,
     BoxesModule,
     RateCardsModule,
+    StorageModule,
+    StockCountsModule,
+    ReturnsModule,
+    ShipmentsModule,
+    ApiKeysModule,
+    PortalModule,
+    ReplenishmentModule,
+    IntegrationsModule,
+    CarriersModule,
+    WcsModule,
     UsersModule,
     TaxRatesModule,
     SurchargesModule,
@@ -75,6 +97,10 @@ import { jwtSecret } from './common/secrets';
     AppService,
     {
       provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+    {
+      provide: APP_GUARD,
       useClass: JwtAuthGuard,
     },
     {
@@ -82,12 +108,16 @@ import { jwtSecret } from './common/secrets';
       useClass: RolesGuard,
     },
     {
-      provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      provide: APP_INTERCEPTOR,
+      useClass: RequestLoggingInterceptor,
     },
     {
       provide: APP_INTERCEPTOR,
       useClass: ActorContextInterceptor,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: IdempotencyInterceptor,
     },
   ],
 })

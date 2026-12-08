@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
+import './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { BillsService } from '../src/bills/bills.service';
 import { RateCardsService } from '../src/rate-cards/rate-cards.service';
@@ -57,9 +58,19 @@ async function wipe(prisma: PrismaService, custId: string) {
     where: { entityType: 'CustomerBill', entityId: { in: bills.map((b) => b.id) } },
   });
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
-  const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true } });
+  const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true, orderNo: true } });
+  const orderIds = orders.map((o) => o.id);
+  const boxes = orderIds.length
+    ? await prisma.box.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } })
+    : [];
   await prisma.operationLog.deleteMany({
-    where: { entityType: 'OUTBOUND_ORDER', entityId: { in: orders.map((o) => o.id) } },
+    where: {
+      OR: [
+        { entityType: 'OUTBOUND_ORDER', entityId: { in: orderIds } },
+        ...(boxes.length ? [{ entityType: 'BOX', entityId: { in: boxes.map((b) => b.id) } }] : []),
+        ...(orders.length ? orders.map((o) => ({ entityType: 'BOX', description: { contains: o.orderNo } })) : []),
+      ],
+    },
   });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   const recv = await prisma.receivingOrder.findMany({ where: { customerId: custId }, select: { id: true } });
@@ -339,8 +350,8 @@ async function main() {
   push('S3 finalize: QST recomputed too (28 × 9.975 % = 2.79)', Number(lf('QST_QC')?.totalAmount) === 2.79);
   push('S3 finalize: EXPORT line stays 0.00 but is no longer provisional after confirmation',
     Number(lf('EXPORT_AU')?.totalAmount) === 0 && lf('EXPORT_AU')?.isProvisional === false);
-  push('S3 finalize: bill is final (isProvisional false, finalizedAt set)',
-    fin.isProvisional === false && fin.finalizedAt !== null);
+  push('S3 finalize: bill is final (isProvisional false, finalizedAt set) and re-opened to partially_paid on positive delta',
+    fin.isProvisional === false && fin.finalizedAt !== null && fin.status === 'partially_paid');
   push('S3 finalize: warnings record the confirmations given',
     (fin.warnings as string[]).some((w) => w.includes('已于 finalize 人工确认') && w.includes('EXPORT_ZERO_RATED')));
   const expectedFinal = r2(90 + 50 + 3.64 + r2(28 * 0.05) + r2(28 * 0.05) + 2.79);
@@ -354,6 +365,14 @@ async function main() {
       .reduce((s, t) => s + Number(t.amount), 0)) === balFin);
   push('S3 finalize: again → refused (no longer provisional)',
     has(await expectErr(() => svc.finalize(b.id, [{ code: 'FUEL', amount: 10 }])), '不是待确认状态'));
+
+  // Settle the remaining delta on the partially_paid bill → status returns to paid
+  const settled: any = await svc.markPaid(b.id);
+  const balSettled = Number((await prisma.customer.findUniqueOrThrow({ where: { id: cust.id } })).balance);
+  push('S4 mark-paid (tail settlement): collects exact unpaid delta and moves partially_paid → paid',
+    settled.status === 'paid' && settled.paidDelta === delta && balSettled === balPaid);
+  push('S4 mark-paid: after full settlement again → 409',
+    (await expectStatus(() => svc.markPaid(b.id))) === 409);
   const finLogs = await prisma.operationLog.findMany({ where: { entityType: 'CustomerBill', entityId: b.id } });
   push('audit: GENERATE + MARK_PAID + FINALIZE rows exist for bill B',
     ['GENERATE', 'MARK_PAID', 'FINALIZE'].every((a) => finLogs.some((l) => l.action === a)));

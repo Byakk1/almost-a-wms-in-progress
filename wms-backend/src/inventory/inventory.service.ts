@@ -1,8 +1,9 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { AdjustInventoryDto } from './dto/adjust-inventory.dto';
+import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
 
 interface ListInventoryQuery {
   page?: number;
@@ -10,40 +11,46 @@ interface ListInventoryQuery {
   sku?: string;
   customerName?: string;
   locationCode?: string;
+  lowStockOnly?: boolean;
 }
 
 // Flattened row shape consumed by the frontend (matches the legacy InventoryRecord).
 function toRow(r: {
   id: string;
+  productId?: string;
   batchNo: string | null;
   availableQty: number;
   frozenQty: number;
   totalQty: number;
   safetyStock: number;
   unit: string;
+  inventoryStatus?: string;
   updatedAt: Date;
-  product?: { sku: string; name: string } | null;
+  product?: { id?: string; sku: string; name: string; safetyStock?: number } | null;
   location?: { code: string } | null;
   warehouse?: { code: string } | null;
 }) {
+  const skuSafety = r.product?.safetyStock ?? 0;
   return {
     id: r.id,
+    productId: r.product?.id ?? r.productId ?? '',
     sku: r.product?.sku ?? '',
     productName: r.product?.name ?? '',
     warehouseCode: r.warehouse?.code ?? '',
     locationCode: r.location?.code ?? '',
     batchNo: r.batchNo ?? '',
+    inventoryStatus: r.inventoryStatus ?? 'QUALIFIED',
     availableQty: r.availableQty,
     frozenQty: r.frozenQty,
     totalQty: r.totalQty,
-    safetyStock: r.safetyStock,
+    safetyStock: skuSafety > 0 ? skuSafety : r.safetyStock,
     unit: r.unit,
     lastUpdated: r.updatedAt.toISOString().slice(0, 19).replace('T', ' '),
   };
 }
 
 const ROW_INCLUDE = {
-  product: { select: { sku: true, name: true } },
+  product: { select: { id: true, sku: true, name: true, safetyStock: true } },
   location: { select: { code: true } },
   warehouse: { select: { code: true } },
 } as const;
@@ -56,11 +63,170 @@ export class InventoryService {
     private readonly invTx: InventoryTransactionService,
   ) {}
 
+  private async computeLowStockRows(
+    wh: string | null | undefined,
+    filters?: { sku?: string; customerId?: string },
+  ) {
+    if (wh === NO_WAREHOUSE_SENTINEL) return [];
+
+    const productWhere: any = { safetyStock: { gt: 0 } };
+    if (filters?.sku?.trim()) {
+      productWhere.sku = { contains: filters.sku.trim(), mode: 'insensitive' };
+    }
+    if (filters?.customerId?.trim()) {
+      productWhere.customerId = filters.customerId.trim();
+    }
+
+    const products = await this.prisma.product.findMany({
+      where: productWhere,
+      select: {
+        id: true,
+        sku: true,
+        name: true,
+        safetyStock: true,
+        customerId: true,
+        customer: { select: { code: true, name: true } },
+      },
+      orderBy: { sku: 'asc' },
+    });
+    if (products.length === 0) return [];
+
+    const [warehouses, invRows] = await Promise.all([
+      this.prisma.warehouse.findMany({
+        where: { isActive: true, ...(wh ? { id: wh } : {}) },
+        select: { id: true, code: true, name: true },
+        orderBy: { code: 'asc' },
+      }),
+      this.prisma.inventory.findMany({
+        where: {
+          ...(wh ? { warehouseId: wh } : {}),
+          inventoryStatus: 'QUALIFIED',
+          productId: { in: products.map((p) => p.id) },
+        },
+        select: { warehouseId: true, productId: true, availableQty: true, frozenQty: true },
+      }),
+    ]);
+
+    const whById = new Map(warehouses.map((w) => [w.id, w]));
+    if (wh && !whById.has(wh)) return [];
+    const aggByWhProd = new Map<string, { avail: number; frozen: number }>();
+    const warehousesWithProd = new Map<string, Set<string>>();
+
+    for (const r of invRows) {
+      if (!whById.has(r.warehouseId)) continue;
+      const key = `${r.warehouseId}:${r.productId}`;
+      const prev = aggByWhProd.get(key) ?? { avail: 0, frozen: 0 };
+      prev.avail += r.availableQty;
+      prev.frozen += r.frozenQty;
+      aggByWhProd.set(key, prev);
+
+      if (!warehousesWithProd.has(r.productId)) {
+        warehousesWithProd.set(r.productId, new Set());
+      }
+      warehousesWithProd.get(r.productId)!.add(r.warehouseId);
+    }
+
+    const alerts: Array<{
+      key: string;
+      warehouseId: string | null;
+      warehouseCode: string;
+      warehouseName: string;
+      productId: string;
+      sku: string;
+      productName: string;
+      customerId: string;
+      customerName: string;
+      safetyStock: number;
+      availableQty: number;
+      frozenQty: number;
+      deficit: number;
+      outOfStock: boolean;
+    }> = [];
+
+    for (const p of products) {
+      if (wh) {
+        const w = whById.get(wh);
+        const cur = aggByWhProd.get(`${wh}:${p.id}`) ?? { avail: 0, frozen: 0 };
+        if (cur.avail < p.safetyStock) {
+          alerts.push({
+            key: `${wh}:${p.id}`,
+            warehouseId: wh,
+            warehouseCode: w?.code ?? wh,
+            warehouseName: w?.name ?? '',
+            productId: p.id,
+            sku: p.sku,
+            productName: p.name,
+            customerId: p.customerId,
+            customerName: p.customer?.name ?? 'Unknown',
+            safetyStock: p.safetyStock,
+            availableQty: cur.avail,
+            frozenQty: cur.frozen,
+            deficit: p.safetyStock - cur.avail,
+            outOfStock: cur.avail === 0,
+          });
+        }
+      } else {
+        const heldWhIds = warehousesWithProd.get(p.id);
+        if (!heldWhIds || heldWhIds.size === 0) {
+          alerts.push({
+            key: `ALL:${p.id}`,
+            warehouseId: null,
+            warehouseCode: '全仓无库存',
+            warehouseName: '暂无在库记录',
+            productId: p.id,
+            sku: p.sku,
+            productName: p.name,
+            customerId: p.customerId,
+            customerName: p.customer?.name ?? 'Unknown',
+            safetyStock: p.safetyStock,
+            availableQty: 0,
+            frozenQty: 0,
+            deficit: p.safetyStock,
+            outOfStock: true,
+          });
+        } else {
+          for (const wId of heldWhIds) {
+            const w = whById.get(wId);
+            const cur = aggByWhProd.get(`${wId}:${p.id}`) ?? { avail: 0, frozen: 0 };
+            if (cur.avail < p.safetyStock) {
+              alerts.push({
+                key: `${wId}:${p.id}`,
+                warehouseId: wId,
+                warehouseCode: w?.code ?? wId,
+                warehouseName: w?.name ?? '',
+                productId: p.id,
+                sku: p.sku,
+                productName: p.name,
+                customerId: p.customerId,
+                customerName: p.customer?.name ?? 'Unknown',
+                safetyStock: p.safetyStock,
+                availableQty: cur.avail,
+                frozenQty: cur.frozen,
+                deficit: p.safetyStock - cur.avail,
+                outOfStock: cur.avail === 0,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    alerts.sort((a, b) => {
+      if (a.outOfStock !== b.outOfStock) return a.outOfStock ? -1 : 1;
+      if (a.deficit !== b.deficit) return b.deficit - a.deficit;
+      return a.sku.localeCompare(b.sku);
+    });
+
+    return alerts;
+  }
+
   async list(query: ListInventoryQuery) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
+    const wh = scopedWarehouseId();
 
     const where: any = {};
+    if (wh) where.warehouseId = wh;
     if (query.sku) {
       where.product = { sku: { contains: query.sku, mode: 'insensitive' } };
     }
@@ -69,6 +235,24 @@ export class InventoryService {
     }
     if (query.locationCode) {
       where.location = { code: { contains: query.locationCode, mode: 'insensitive' } };
+    }
+    if (query.lowStockOnly) {
+      where.inventoryStatus = 'QUALIFIED';
+      const lowRows = await this.computeLowStockRows(wh);
+      const pairMap = new Map<string, { warehouseId: string; productId: string }>();
+      for (const r of lowRows) {
+        if (!r.warehouseId) continue;
+        pairMap.set(`${r.warehouseId}:${r.productId}`, {
+          warehouseId: r.warehouseId,
+          productId: r.productId,
+        });
+      }
+      const pairs = [...pairMap.values()];
+      if (pairs.length === 0) {
+        where.id = '__NONE__';
+      } else {
+        where.AND = [...(where.AND ?? []), { OR: pairs }];
+      }
     }
 
     const [rows, total] = await Promise.all([
@@ -85,15 +269,58 @@ export class InventoryService {
     return { data: rows.map(toRow), pagination: { page, pageSize, total } };
   }
 
+  async lowStock(query: { sku?: string; customerId?: string }) {
+    const wh = scopedWarehouseId();
+    return this.computeLowStockRows(wh, query);
+  }
+
+  /** P2-09: Expiring and already-expired QUALIFIED inventory lots within `days` days. */
+  async expiring(days = 30) {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) return [];
+    const windowDays = Math.min(365, Math.max(1, Math.trunc(days) || 30));
+    const now = new Date();
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const cutoff = new Date(todayStart.getTime() + windowDays * 86_400_000);
+
+    const rows = await this.prisma.inventory.findMany({
+      where: {
+        ...(wh ? { warehouseId: wh } : {}),
+        inventoryStatus: 'QUALIFIED',
+        totalQty: { gt: 0 },
+        expiryDate: { not: null, lte: cutoff },
+      },
+      include: ROW_INCLUDE,
+      orderBy: [{ expiryDate: 'asc' }, { inboundDate: 'asc' }],
+    });
+
+    return rows.map((r) => {
+      const exp = r.expiryDate!;
+      const daysUntilExpiry = Math.floor((exp.getTime() - todayStart.getTime()) / 86_400_000);
+      return {
+        ...toRow(r),
+        expiryDate: exp.toISOString(),
+        daysUntilExpiry,
+        isExpired: daysUntilExpiry < 0,
+      };
+    });
+  }
+
   async summary() {
-    const [agg, distinctProducts, lowStockCount] = await Promise.all([
+    const wh = scopedWarehouseId();
+    const whFilter = wh ? { warehouseId: wh } : {};
+
+    const [agg, distinctProducts, lowRows] = await Promise.all([
       this.prisma.inventory.aggregate({
+        where: whFilter,
         _sum: { totalQty: true, availableQty: true, frozenQty: true },
       }),
-      this.prisma.inventory.findMany({ distinct: ['productId'], select: { productId: true } }),
-      this.prisma.inventory.count({
-        where: { availableQty: { lt: this.prisma.inventory.fields.safetyStock } },
+      this.prisma.inventory.findMany({
+        where: whFilter,
+        distinct: ['productId'],
+        select: { productId: true },
       }),
+      this.computeLowStockRows(wh),
     ]);
 
     return {
@@ -101,59 +328,114 @@ export class InventoryService {
       totalQty: agg._sum.totalQty ?? 0,
       availableQty: agg._sum.availableQty ?? 0,
       frozenQty: agg._sum.frozenQty ?? 0,
-      lowStockCount,
+      lowStockCount: lowRows.length,
     };
   }
 
   async adjust(body: AdjustInventoryDto) {
-    const row = await this.prisma.inventory.findFirst({
-      where: { product: { sku: body.sku }, location: { code: body.locationCode } },
-    });
-    if (!row) {
-      return false;
-    }
-
-    // deltaQty is validated as a finite integer by AdjustInventoryDto (@IsInt).
+    // deltaQty is validated as a non-zero finite integer by AdjustInventoryDto;
+    // re-check here so direct service calls (bypassing ValidationPipe) are safe too.
     const deltaQty = body.deltaQty;
-
-    // Negative-stock guard: an adjustment must not drive available (or total) below 0.
-    const nextAvailable = row.availableQty + deltaQty;
-    const nextTotal = row.totalQty + deltaQty;
-    if (nextAvailable < 0 || nextTotal < 0) {
-      throw new BadRequestException(
-        `调整后库存为负：可用 ${row.availableQty}→${nextAvailable}，总量 ${row.totalQty}→${nextTotal}`,
-      );
+    if (!Number.isInteger(deltaQty) || deltaQty === 0) {
+      throw new BadRequestException('调整数量必须为非零整数（deltaQty）');
     }
 
-    const reason = body.reason?.trim() || '手工调整';
+    const reasonCode = body.reasonCode?.trim();
+    if (!reasonCode) {
+      throw new BadRequestException('调整原因码不能为空（reasonCode）');
+    }
+    const dict = await this.prisma.dictionary.findUnique({
+      where: { category_code: { category: 'ADJUST_REASON', code: reasonCode } },
+    });
+    if (!dict || !dict.isActive) {
+      throw new BadRequestException(`无效的调整原因码：${reasonCode}`);
+    }
+    const note = body.reason?.trim();
+    const reason = note ? `${reasonCode}: ${note}` : `${reasonCode}: ${dict.label}`;
+    const wh = scopedWarehouseId();
 
-    // The mutation and both audit writes share one transaction, so stock can never
-    // move without leaving a trace (manual adjustment is the most audit-sensitive
-    // operation here — it is the only one with no source document behind it).
+    // The target lookup, atomic guarded increment/decrement, and both audit
+    // writes share one transaction so concurrent adjustments queue on the row
+    // lock and stock can never move without leaving a trace or going negative.
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.inventory.update({
+      let row;
+      if (body.inventoryId) {
+        row = await tx.inventory.findUnique({
+          where: { id: body.inventoryId },
+          include: ROW_INCLUDE,
+        });
+      } else {
+        const where: any = {
+          ...(wh ? { warehouseId: wh } : {}),
+          product: { sku: body.sku },
+          location: { code: body.locationCode },
+        };
+        if (body.batchNo !== undefined) {
+          where.batchNo = body.batchNo;
+        }
+        row = await tx.inventory.findFirst({
+          where,
+          orderBy: { inboundDate: 'asc' },
+          include: ROW_INCLUDE,
+        });
+      }
+      if (!row) {
+        throw new NotFoundException('未找到匹配的库存记录');
+      }
+      assertWarehouseAccess(row.warehouseId);
+
+      if (deltaQty < 0) {
+        const need = -deltaQty;
+        const claimed = await tx.inventory.updateMany({
+          where: {
+            id: row.id,
+            availableQty: { gte: need },
+            totalQty: { gte: need },
+          },
+          data: {
+            availableQty: { increment: deltaQty },
+            totalQty: { increment: deltaQty },
+          },
+        });
+        if (claimed.count === 0) {
+          const latest = await tx.inventory.findUnique({ where: { id: row.id } });
+          const curAvail = latest?.availableQty ?? row.availableQty;
+          const curTotal = latest?.totalQty ?? row.totalQty;
+          throw new BadRequestException(
+            `调整后库存为负：可用 ${curAvail}→${curAvail + deltaQty}，总量 ${curTotal}→${curTotal + deltaQty}`,
+          );
+        }
+      } else {
+        await tx.inventory.update({
+          where: { id: row.id },
+          data: {
+            availableQty: { increment: deltaQty },
+            totalQty: { increment: deltaQty },
+          },
+        });
+      }
+
+      const updated = await tx.inventory.findUniqueOrThrow({
         where: { id: row.id },
-        data: {
-          availableQty: nextAvailable,
-          totalQty: nextTotal,
-        },
         include: ROW_INCLUDE,
       });
+      const beforeAvailable = updated.availableQty - deltaQty;
+      const beforeTotal = updated.totalQty - deltaQty;
 
       // qtyBefore/qtyAfter track availableQty, matching the FREEZE/OUTBOUND rows
       // already written elsewhere so the 库存流水 columns mean the same thing
       // regardless of transaction type.
       await this.invTx.record(
         {
-          warehouseId: row.warehouseId,
-          customerId: row.customerId ?? undefined,
-          productId: row.productId,
-          locationId: row.locationId ?? undefined,
-          batchNo: row.batchNo ?? undefined,
+          warehouseId: updated.warehouseId,
+          customerId: updated.customerId ?? undefined,
+          productId: updated.productId,
+          locationId: updated.locationId ?? undefined,
+          batchNo: updated.batchNo ?? undefined,
           type: 'ADJUST',
-          qtyBefore: row.availableQty,
+          qtyBefore: beforeAvailable,
           qtyChange: deltaQty,
-          qtyAfter: nextAvailable,
+          qtyAfter: updated.availableQty,
           refType: 'MANUAL_ADJUST',
           reason,
         },
@@ -163,16 +445,16 @@ export class InventoryService {
       await this.opLog.log(
         {
           entityType: 'INVENTORY',
-          entityId: row.id,
+          entityId: updated.id,
           action: 'ADJUST',
-          beforeData: { availableQty: row.availableQty, totalQty: row.totalQty },
-          afterData: { availableQty: nextAvailable, totalQty: nextTotal },
-          description: `库存调整 ${body.sku} @ ${body.locationCode}：${deltaQty > 0 ? '+' : ''}${deltaQty}（${reason}）`,
+          beforeData: { availableQty: beforeAvailable, totalQty: beforeTotal },
+          afterData: { availableQty: updated.availableQty, totalQty: updated.totalQty, reasonCode },
+          description: `库存调整 ${updated.product?.sku ?? body.sku ?? ''} @ ${updated.location?.code ?? body.locationCode ?? ''}：${deltaQty > 0 ? '+' : ''}${deltaQty}（${reason}）`,
         },
         tx,
       );
 
-      return { ...toRow(updated), reason };
+      return { ...toRow(updated), reasonCode, reason };
     });
   }
 }

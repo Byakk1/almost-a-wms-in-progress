@@ -3,20 +3,20 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 /**
  * Who is acting right now.
  *
- * The operation log and the inventory ledger are written from some sixty places.
- * Handing the caller to each of them by parameter is how most of them came to
- * record no operator at all: every new endpoint had to remember, and nothing
- * failed when one forgot. So the operator travels with the request instead:
- * ActorContextInterceptor opens a scope for each authenticated request, and the
- * two audit services read it when the caller names nobody.
+ * The operation log, inventory ledger, and M11 warehouse scoping all travel with
+ * the request through AsyncLocalStorage: ActorContextInterceptor opens a scope for
+ * each authenticated request from the verified JWT + live User row.
  *
- * Outside a request (scripts, jobs, direct service calls) there is no scope and
- * currentActor() is undefined — those rows are written with no operator, never
- * with one left over from an earlier request.
+ * Outside a request (scripts, cron jobs, direct service calls) there is no scope and
+ * currentActor() is undefined — audit rows leave operator empty and queries remain
+ * unscoped unless explicitly passed a filter.
  */
 export interface RequestActor {
   sub: string;
   email?: string;
+  role?: string;
+  warehouseId?: string | null;
+  customerId?: string | null;
 }
 
 const storage = new AsyncLocalStorage<RequestActor>();
