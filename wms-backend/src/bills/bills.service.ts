@@ -6,11 +6,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { isUniqueViolation, nextDocNo } from '../common/doc-no';
+import { assertTransition, BILL_TRANSITIONS } from '../common/state-machine';
 import { normalizeDestination, parseWarehouseAddress } from '../common/destination';
 import {
   assembleCharges, SurchargeDef, TaxRateDef, ActualCost, SurchargeCalcType,
 } from '../billing-charges/charge-calculator';
 import { ActualDto, ConfirmationCode, ListBillsQueryDto } from './dto/bill.dto';
+import { addDays, isoDay, STORAGE_ITEM_CODE, StorageType, utcDay } from '../storage/storage-types';
 
 /**
  * Monthly customer billing.
@@ -47,14 +49,18 @@ import { ActualDto, ConfirmationCode, ListBillsQueryDto } from './dto/bill.dto';
  * against an escrow-style amount — decision 6); finalize then posts only the
  * delta, so the ledger always sums to the balance.
  *
- * ── What is deliberately NOT billed ──────────────────────────────────
+ * ── Storage (M10) ────────────────────────────────────────────────────
  *
- * STORAGE. The card prices it per CBM·day (STORAGE_DROPSHIP, tierBasis
- * STORAGE_DAYS), which needs the volume held on each day of the period. Nothing
- * in the schema records that: Inventory holds only a CURRENT snapshot, and
- * multiplying today's stock by the days in the month would bill a customer who
- * cleared their inventory on the 2nd for a full month. Closing this needs a
- * daily snapshot table (E7). The bill says so, verbatim, in `warnings`.
+ * Priced per CBM·day by age band (STORAGE_DROPSHIP / STORAGE_FBA, tierBasis
+ * STORAGE_DAYS) from the daily stock snapshots: each snapshot row is one lot on
+ * one day, charged at the band its age falls in. Taxed at the warehouse's
+ * province, like inbound handling.
+ *
+ * Only days that have a snapshot are charged. A month that ended before the
+ * first snapshot ever taken is not billed for storage and says so. Inside the
+ * covered range, a day without a snapshot keeps the bill provisional: a day that
+ * has not come yet clears itself once its snapshot exists; a day that passed
+ * without one needs the STORAGE_GAPS_ACCEPTED confirmation at finalize.
  *
  * ── Unpriceable events are surfaced, never dropped ───────────────────
  *
@@ -95,18 +101,74 @@ type Computed = {
   pendingCodes: string[];
   /** Confirmation codes still required to clear review flags. */
   pendingConfirmations: ConfirmationCode[];
-  sourceEvents: { outboundOrders: number; receivingOrders: number };
+  /** Reasons nothing supplied at finalize can clear yet (the month is not over). */
+  blockers: string[];
+  sourceEvents: { outboundOrders: number; receivingOrders: number; returnOrders: number };
 };
 
 const LABEL: Record<string, string> = {
   OUTBOUND_HANDLING: '出库操作费',
   SHIPPING: '基础运费',
   INBOUND_HANDLING: '入库操作费',
+  FBA_INBOUND_HANDLING: '入库操作费（FBA转运）',
+  RETURN_RECEIVE: '退货回仓处理费',
+  STORAGE_DROPSHIP: '仓储费（一件代发）',
+  STORAGE_FBA: '仓储费（FBA转运）',
 };
 
-const STORAGE_WAIVER =
-  '仓储费未计入：价卡按 CBM·天 计价，而系统没有逐日库存快照，' +
-  '用当前库存乘以账期天数会对月初即清仓的客户超收。需补日快照表后另行结算。';
+const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
+
+function localPeriodOf(date: Date, timeZone: string): string {
+  const tz = timeZone?.trim() || 'UTC';
+  if (tz.toUpperCase() === 'UTC') {
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+  }
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+    })
+      .formatToParts(date)
+      .map((p) => [p.type, p.value]),
+  );
+  return `${parts.year}-${parts.month}`;
+}
+
+function zonedMidnightToUtc(year: number, month1: number, day: number, timeZone: string): Date {
+  if (!timeZone || timeZone.toUpperCase() === 'UTC') {
+    return new Date(Date.UTC(year, month1 - 1, day));
+  }
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const targetUtcMs = Date.UTC(year, month1 - 1, day, 0, 0, 0);
+  let guess = targetUtcMs;
+  for (let i = 0; i < 2; i++) {
+    const parts = Object.fromEntries(
+      fmt.formatToParts(new Date(guess)).map((p) => [p.type, p.value]),
+    );
+    const asUtcMs = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour === '24' ? 0 : parts.hour),
+      Number(parts.minute),
+      Number(parts.second),
+    );
+    const diff = targetUtcMs - asUtcMs;
+    guess += diff;
+    if (diff === 0) break;
+  }
+  return new Date(guess);
+}
 
 @Injectable()
 export class BillsService {
@@ -198,7 +260,6 @@ export class BillsService {
         // a bill, a concurrent generate won and that is final; otherwise the billNo
         // collided with another customer's bill for the period, and a retry fixes it.
         await refuseIfBilled();
-        if (attempt === 4) throw e;
       }
     }
     throw new BadRequestException('账单号生成冲突，请重试');
@@ -227,6 +288,7 @@ export class BillsService {
       const parts: string[] = [];
       if (c.pendingCodes.length) parts.push(`仍缺实报实销金额：${c.pendingCodes.join('、')}`);
       if (c.pendingConfirmations.length) parts.push(`仍需人工确认：${c.pendingConfirmations.join('、')}`);
+      parts.push(...c.blockers);
       throw new BadRequestException(`无法完成 finalize —— ${parts.join('；')}`);
     }
 
@@ -245,14 +307,33 @@ export class BillsService {
       });
       if (claimed.count === 0) throw notProvisional();
 
+      // Re-read status AFTER acquiring the row lock so a concurrent markPaid()
+      // is strictly serialized with this finalize(). If the bill was already paid
+      // against the provisional amount and finalize() adds a positive delta,
+      // re-open it to `partially_paid` so finance never sees an unpaid balance
+      // labelled as settled.
+      const locked = await tx.customerBill.findUniqueOrThrow({
+        where: { id },
+        select: { status: true },
+      });
+      const reopenedToPartial = locked.status === 'paid' && delta > 0;
+      if (reopenedToPartial) {
+        assertTransition(locked.status, 'partially_paid', BILL_TRANSITIONS, '账单');
+      }
+      const nextStatus = reopenedToPartial ? 'partially_paid' : locked.status;
+      const partialNote = reopenedToPartial
+        ? `已付暂估账单补录增额 ${delta}，状态转为部分已付（待补收尾款）`
+        : null;
+
       await tx.billItem.deleteMany({ where: { billId: id } });
       const updated = await tx.customerBill.update({
         where: { id },
         data: {
           amount: c.total,
+          status: nextStatus,
           isProvisional: false,
           finalizedAt: new Date(),
-          warnings: [...c.warnings, confirmedNote],
+          warnings: partialNote ? [...c.warnings, confirmedNote, partialNote] : [...c.warnings, confirmedNote],
           items: { create: c.lines },
         },
         include: { items: true, customer: { select: { code: true, name: true } } },
@@ -270,9 +351,11 @@ export class BillsService {
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'FINALIZE',
-        beforeData: { amount: oldAmount, isProvisional: true, balance: before },
-        afterData: { amount: c.total, isProvisional: false, balance: after, delta },
-        description: `finalize ${bill.period} 账单 ${bill.billNo}：${oldAmount} → ${c.total}（差额 ${delta}）；${confirmedNote}`,
+        beforeData: { status: locked.status, amount: oldAmount, isProvisional: true, balance: before },
+        afterData: { status: nextStatus, amount: c.total, isProvisional: false, balance: after, delta },
+        description:
+          `finalize ${bill.period} 账单 ${bill.billNo}：${oldAmount} → ${c.total}（差额 ${delta}）` +
+          `${reopenedToPartial ? '，状态 paid → partially_paid' : ''}；${confirmedNote}`,
       }, tx);
 
       return {
@@ -289,38 +372,58 @@ export class BillsService {
   // ─── Mark paid ──────────────────────────────────────────────────────
 
   /**
-   * Record receipt of payment. Allowed on a provisional bill (decision 6): the
-   * customer pays the knowable amount; finalize later posts only the delta.
+   * Record receipt of payment (full payment for `unpaid`, or remaining tail
+   * settlement for `partially_paid` after a paid provisional bill was finalized
+   * upward). Allowed on a provisional bill: the customer pays the knowable
+   * amount; if finalize() later increases the bill, status moves to
+   * `partially_paid` and a second markPaid() collects ONLY the unpaid delta.
    */
   async markPaid(id: string) {
     const bill = await this.getOrThrow(id);
-    if (bill.status === 'paid') {
-      throw new ConflictException(`账单 ${bill.billNo} 已结清（${bill.paidAt?.toISOString().slice(0, 10) ?? ''}）`);
-    }
+    assertTransition(bill.status, 'paid', BILL_TRANSITIONS, '账单');
 
     return this.prisma.$transaction(async (tx) => {
       // The check above read the bill outside this transaction, so two callers can
       // both pass it. This conditional update is the real guard: a second caller
       // waits on the row lock, then matches nothing.
       const claimed = await tx.customerBill.updateMany({
-        where: { id, status: { not: 'paid' } },
+        where: { id, status: { in: ['unpaid', 'partially_paid'] } },
         data: { status: 'paid', paidAt: new Date() },
       });
-      if (claimed.count === 0) throw new ConflictException(`账单 ${bill.billNo} 已结清`);
+      if (claimed.count === 0) {
+        const latest = await tx.customerBill.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? bill.status, 'paid', BILL_TRANSITIONS, '账单');
+      }
 
       const updated = await tx.customerBill.findUniqueOrThrow({
         where: { id },
         include: { items: true, customer: { select: { code: true, name: true } } },
       });
+
       // Read after the claim, not from `bill`: a finalize() that committed in
-      // between has changed the amount, and the payment must match what is owed.
-      const amount = Number(updated.amount);
+      // between may have changed `amount`, and `paidAmount` carries the exact
+      // amount already settled on a `partially_paid` bill so the customer is
+      // never double-credited.
+      const alreadyPaid = round2(Number(updated.paidAmount ?? 0));
+      const billAmount = round2(Number(updated.amount));
+      const amount = round2(Math.max(0, billAmount - alreadyPaid));
+
+      const settled = await tx.customerBill.update({
+        where: { id },
+        data: { paidAmount: billAmount },
+        include: { items: true, customer: { select: { code: true, name: true } } },
+      });
 
       if (amount !== 0) {
         await tx.customerTransaction.create({
           data: {
-            customerId: bill.customerId, type: 'payment', amount,
-            description: `${bill.period} 账单 ${bill.billNo} 收款`,
+            customerId: bill.customerId,
+            type: 'payment',
+            amount,
+            description:
+              alreadyPaid > 0
+                ? `${bill.period} 账单 ${bill.billNo} 尾款收款`
+                : `${bill.period} 账单 ${bill.billNo} 收款`,
           },
         });
       }
@@ -328,12 +431,15 @@ export class BillsService {
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'MARK_PAID',
-        beforeData: { status: 'unpaid', balance: before },
-        afterData: { status: 'paid', balance: after, amount, isProvisional: updated.isProvisional },
-        description: `账单 ${bill.billNo} 标记已付 ${amount}${updated.isProvisional ? '（账单仍待确认）' : ''}`,
+        beforeData: { status: bill.status, paidAmount: alreadyPaid, balance: before },
+        afterData: { status: 'paid', paidAmount: billAmount, balance: after, amount, billAmount, isProvisional: settled.isProvisional },
+        description:
+          alreadyPaid > 0
+            ? `账单 ${bill.billNo} 补收尾款 ${amount}（累计已付 ${billAmount}，状态结清）`
+            : `账单 ${bill.billNo} 标记已付 ${amount}${settled.isProvisional ? '（账单仍待确认）' : ''}`,
       }, tx);
 
-      return { ...updated, balanceBefore: before, balanceAfter: after };
+      return { ...settled, paidDelta: amount, remainingAmount: 0, balanceBefore: before, balanceAfter: after };
     });
   }
 
@@ -369,16 +475,42 @@ export class BillsService {
     });
     if (!bill) throw new NotFoundException('账单不存在');
 
-    const { from, to } = this.window(bill.period);
-    const [outboundOrders, receivingOrders] = await Promise.all([
-      this.prisma.outboundOrder.count({
-        where: { customerId: bill.customerId, status: { in: BILLABLE_OUTBOUND as any }, shippedAt: { gte: from, lt: to } },
+    const { queryFrom, queryTo } = this.periodBounds(bill.period);
+    const [rawOutbound, rawReceiving, rawReturns] = await Promise.all([
+      this.prisma.outboundOrder.findMany({
+        where: { customerId: bill.customerId, status: { in: BILLABLE_OUTBOUND as any }, shippedAt: { gte: queryFrom, lt: queryTo } },
+        select: { shippedAt: true, warehouse: { select: { timezone: true } } },
       }),
-      this.prisma.receivingOrder.count({
-        where: { customerId: bill.customerId, status: { in: BILLABLE_RECEIVING as any }, updatedAt: { gte: from, lt: to } },
+      this.prisma.receivingOrder.findMany({
+        where: {
+          customerId: bill.customerId,
+          status: { in: BILLABLE_RECEIVING as any },
+          OR: [
+            { completedAt: { gte: queryFrom, lt: queryTo } },
+            { completedAt: null, updatedAt: { gte: queryFrom, lt: queryTo } },
+          ],
+        },
+        select: { completedAt: true, updatedAt: true, warehouse: { select: { timezone: true } } },
+      }),
+      this.prisma.returnOrder.findMany({
+        where: {
+          customerId: bill.customerId,
+          status: 'COMPLETED',
+          completedAt: { gte: queryFrom, lt: queryTo },
+        },
+        select: { completedAt: true, warehouse: { select: { timezone: true } } },
       }),
     ]);
-    return { ...bill, sourceEvents: { outboundOrders, receivingOrders } };
+    const outboundOrders = rawOutbound.filter(
+      (o) => o.shippedAt && localPeriodOf(o.shippedAt, this.resolveEventTz(o.warehouse)) === bill.period,
+    ).length;
+    const receivingOrders = rawReceiving.filter(
+      (r) => localPeriodOf(r.completedAt ?? r.updatedAt, this.resolveEventTz(r.warehouse)) === bill.period,
+    ).length;
+    const returnOrders = rawReturns.filter(
+      (r) => r.completedAt && localPeriodOf(r.completedAt, this.resolveEventTz(r.warehouse)) === bill.period,
+    ).length;
+    return { ...bill, sourceEvents: { outboundOrders, receivingOrders, returnOrders } };
   }
 
   // ─── The engine ─────────────────────────────────────────────────────
@@ -395,7 +527,7 @@ export class BillsService {
     actualsIn: ActualDto[],
     confirmations: ConfirmationCode[],
   ): Promise<Computed> {
-    const { from, to } = this.window(period);
+    const { to, utcFrom, utcTo, queryFrom, queryTo } = this.periodBounds(period);
     // Prices (and tax rates, and surcharge windows) are resolved AS OF the end of
     // the period, so re-running a past month uses what was in force then.
     const at = new Date(to.getTime() - 1);
@@ -423,70 +555,151 @@ export class BillsService {
     let unresolvedReview = 0;
     const pendingCodes = new Set<string>();
 
-    const surchargeRows = await this.prisma.surcharge.findMany({
-      where: {
-        isActive: true,
-        effectiveFrom: { lte: at },
-        // HALF-OPEN windows [effectiveFrom, effectiveTo): effectiveTo is the first
-        // instant the row NO LONGER applies. Exclusive here, and the period-end `at`
-        // is the last instant of the month (23:59:59.999Z), so a row ending on the
-        // month's last DAY covers it. An inclusive `gte` let the row's midnight
-        // end-date fall short of the period-end instant — the NS 15→14 % boundary
-        // bug the adversarial audit found (E4; see e4_billing_tax_additive.sql).
-        OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
-      },
-    });
-    const taxCache = new Map<string, TaxRateDef[]>();
-    const taxesFor = async (countryCode: string, jurisdiction: string): Promise<TaxRateDef[]> => {
-      const key = `${countryCode}/${jurisdiction}`;
-      if (!taxCache.has(key)) {
-        const rows = await this.prisma.taxRate.findMany({
+    const [surchargeRows, activeTaxRows, originDictRows, rawOrders, rawReceipts, rawReturns] =
+      await Promise.all([
+        this.prisma.surcharge.findMany({
           where: {
-            countryCode, jurisdiction, isActive: true,
+            isActive: true,
             effectiveFrom: { lte: at },
-            // Same half-open rule as surcharges above.
+            // HALF-OPEN windows [effectiveFrom, effectiveTo): effectiveTo is the first
+            // instant the row NO LONGER applies. Exclusive here, and the period-end `at`
+            // is the last instant of the month (23:59:59.999Z), so a row ending on the
+            // month's last DAY covers it. An inclusive `gte` let the row's midnight
+            // end-date fall short of the period-end instant — the NS 15→14 % boundary
+            // bug the adversarial audit found (E4; see e4_billing_tax_additive.sql).
+            OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
+          },
+        }),
+        this.prisma.taxRate.findMany({
+          where: {
+            isActive: true,
+            effectiveFrom: { lte: at },
             OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
           },
           orderBy: { taxType: 'asc' },
-        });
-        taxCache.set(key, rows.map((r) => ({
-          jurisdiction: r.jurisdiction, taxType: r.taxType, ratePercent: Number(r.ratePercent),
-        })));
+        }),
+        this.prisma.dictionary.findMany({
+          where: { category: 'SHIPPING_ORIGIN_MAP', isActive: true },
+          select: { code: true, label: true },
+        }),
+        this.prisma.outboundOrder.findMany({
+          where: {
+            customerId,
+            status: { in: BILLABLE_OUTBOUND as any },
+            shippedAt: { gte: queryFrom, lt: queryTo },
+          },
+          include: {
+            warehouse: { select: { code: true, address: true, timezone: true } },
+            boxes: { orderBy: { createdAt: 'asc' } },
+          },
+        }),
+        this.prisma.receivingOrder.findMany({
+          where: {
+            customerId,
+            status: { in: BILLABLE_RECEIVING as any },
+            OR: [
+              { completedAt: { gte: queryFrom, lt: queryTo } },
+              { completedAt: null, updatedAt: { gte: queryFrom, lt: queryTo } },
+            ],
+          },
+          include: {
+            items: { include: { product: true } },
+            warehouse: { select: { address: true, timezone: true } },
+          },
+        }),
+        this.prisma.returnOrder.findMany({
+          where: {
+            customerId,
+            status: 'COMPLETED',
+            completedAt: { gte: queryFrom, lt: queryTo },
+          },
+          include: {
+            items: { include: { product: true } },
+            warehouse: { select: { address: true, timezone: true } },
+          },
+        }),
+      ]);
+
+    // Pre-index all active TaxRates in memory once (0 per-event tax DB round-trips).
+    const taxByKey = new Map<string, TaxRateDef[]>();
+    for (const r of activeTaxRows) {
+      const def: TaxRateDef = {
+        jurisdiction: r.jurisdiction,
+        taxType: r.taxType,
+        ratePercent: Number(r.ratePercent),
+      };
+      const modes: Array<'DOMESTIC' | 'EXPORT' | 'ANY'> =
+        r.taxType === 'EXPORT' ? ['EXPORT', 'ANY'] : ['DOMESTIC', 'ANY'];
+      for (const m of modes) {
+        const k = `${r.countryCode}/${r.jurisdiction}/${m}`;
+        let list = taxByKey.get(k);
+        if (!list) {
+          list = [];
+          taxByKey.set(k, list);
+        }
+        list.push(def);
       }
-      return taxCache.get(key)!;
-    };
+    }
+    const taxesFor = (
+      countryCode: string,
+      jurisdiction: string,
+      mode: 'DOMESTIC' | 'EXPORT' | 'ANY',
+    ): TaxRateDef[] => taxByKey.get(`${countryCode}/${jurisdiction}/${mode}`) ?? [];
+
+    // Pre-normalize SurchargeDef objects once outside fold().
+    const preparedSurcharges = surchargeRows.map((s) => ({
+      appliesTo: s.appliesTo,
+      carrier: s.carrier,
+      def: {
+        code: s.code,
+        name: s.name,
+        calcType: s.calcType as SurchargeCalcType,
+        value: s.value === null ? null : Number(s.value),
+        taxable: s.taxable,
+        note: s.note,
+      } satisfies SurchargeDef,
+    }));
 
     /**
      * Run one event's priced lines through the charge assembler and fold the result
-     * into the monthly buckets. `dest` decides the tax rows; a null jurisdiction is
-     * the unresolvable case.
+     * into the monthly buckets. `dest` decides the tax rows; `originCountry` (when
+     * known) separates domestic supply from cross-border zero-rated exports.
      */
-    const fold = async (args: {
+    const fold = (args: {
       freight: number | null; freightCard?: string;
       handling: { feeType: string; amount: number; card?: string } | null;
+      originCountry?: string | null;
       dest: { countryCode: string | null; jurisdiction: string | null };
       carrier: string | null;
-      appliesTo: Array<'SHIPPING' | 'HANDLING'>;
+      appliesTo: Array<'SHIPPING' | 'HANDLING' | 'STORAGE'>;
     }) => {
-      const { freight, handling, dest } = args;
+      const { freight, handling, dest, originCountry } = args;
       if (freight !== null) addBase('SHIPPING', freight, args.freightCard);
       if (handling) addBase(handling.feeType, handling.amount, handling.card);
 
       let taxes: TaxRateDef[] = [];
       if (dest.countryCode && dest.jurisdiction) {
-        taxes = await taxesFor(dest.countryCode, dest.jurisdiction);
-        if (taxes.some((t) => t.taxType === 'EXPORT')) exportReview += 1;
+        const mode: 'DOMESTIC' | 'EXPORT' | 'ANY' = originCountry
+          ? originCountry === dest.countryCode
+            ? 'DOMESTIC'
+            : 'EXPORT'
+          : 'ANY';
+        taxes = taxesFor(dest.countryCode, dest.jurisdiction, mode);
+        if (mode === 'EXPORT' && taxes.length === 0) {
+          taxes = [{ jurisdiction: dest.jurisdiction, taxType: 'EXPORT', ratePercent: 0 }];
+        }
+        if (mode === 'EXPORT' || taxes.some((t) => t.taxType === 'EXPORT')) exportReview += 1;
       } else {
         unresolvedReview += 1;
       }
 
-      const defs: SurchargeDef[] = surchargeRows
-        .filter((s) => (s.appliesTo === 'ALL' || args.appliesTo.includes(s.appliesTo as any)))
-        .filter((s) => !s.carrier || s.carrier === args.carrier)
-        .map((s) => ({
-          code: s.code, name: s.name, calcType: s.calcType as SurchargeCalcType,
-          value: s.value === null ? null : Number(s.value), taxable: s.taxable, note: s.note,
-        }));
+      const defs: SurchargeDef[] = [];
+      for (let i = 0; i < preparedSurcharges.length; i++) {
+        const ps = preparedSurcharges[i];
+        if (ps.appliesTo !== 'ALL' && !args.appliesTo.includes(ps.appliesTo as any)) continue;
+        if (ps.carrier && ps.carrier !== args.carrier) continue;
+        defs.push(ps.def);
+      }
 
       const bd = assembleCharges({
         base: freight ?? 0,
@@ -514,14 +727,27 @@ export class BillsService {
       }
     };
 
+    const originMap = new Map(
+      originDictRows.map((r) => [r.code.trim().toUpperCase(), r.label.trim()]),
+    );
+    const resolveOrigin = (wh?: { code?: string | null; address?: string | null } | null): string | undefined => {
+      if (!wh) return undefined;
+      if (wh.code) {
+        const byCode = originMap.get(wh.code.trim().toUpperCase());
+        if (byCode) return byCode;
+      }
+      const dest = parseWarehouseAddress(wh.address);
+      if (dest.countryCode && dest.jurisdiction) {
+        const byRegion = originMap.get(`${dest.countryCode}/${dest.jurisdiction}`.toUpperCase());
+        if (byRegion) return byRegion;
+      }
+      return undefined;
+    };
+
     // ─── Outbound: handling + freight + surcharges + tax ──────────────
-    const orders = await this.prisma.outboundOrder.findMany({
-      where: {
-        customerId,
-        status: { in: BILLABLE_OUTBOUND as any },
-        shippedAt: { gte: from, lt: to },
-      },
-    });
+    const orders = rawOrders.filter(
+      (o) => o.shippedAt && localPeriodOf(o.shippedAt, this.resolveEventTz(o.warehouse)) === period,
+    );
 
     for (const o of orders) {
       const weight = this.chargeableWeight(o);
@@ -542,13 +768,41 @@ export class BillsService {
         if (!o.recipientZip) {
           bump('出库单缺少收件邮编，无法匹配运费分区');
         } else {
-          const f = await this.tryQuote({
-            customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
-            destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-            value: weight, quantity: 1, at: atIso,
-          });
-          if (f.amount === null) bump(`基础运费无法计价：${f.reason}`);
-          else { freight = f.amount; freightCard = f.card; }
+          const origin = resolveOrigin(o.warehouse);
+          if (o.multiPackage && o.boxes && o.boxes.length > 1) {
+            let boxFreightSum = 0;
+            let allBoxesPriced = true;
+            for (let idx = 0; idx < o.boxes.length; idx++) {
+              const b = o.boxes[idx];
+              const boxWeight = Number(b.chargeWeight ?? b.actualWeight ?? 0);
+              if (boxWeight <= 0) {
+                bump('出库单多箱包裹缺少重量，无法按箱计费');
+                allBoxesPriced = false;
+                break;
+              }
+              const f = await this.tryQuote({
+                customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
+                origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
+                value: boxWeight, quantity: 1, at: atIso,
+              });
+              if (f.amount === null) {
+                bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`);
+                allBoxesPriced = false;
+                break;
+              }
+              boxFreightSum += f.amount;
+              freightCard ??= f.card;
+            }
+            if (allBoxesPriced) freight = round2(boxFreightSum);
+          } else {
+            const f = await this.tryQuote({
+              customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
+              origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
+              value: weight, quantity: 1, at: atIso,
+            });
+            if (f.amount === null) bump(`基础运费无法计价：${f.reason}`);
+            else { freight = f.amount; freightCard = f.card; }
+          }
         }
       }
 
@@ -558,6 +812,7 @@ export class BillsService {
 
       await fold({
         freight, freightCard, handling,
+        originCountry: parseWarehouseAddress(o.warehouse?.address).countryCode,
         dest: normalizeDestination(o.recipientCountry, o.recipientProvince),
         carrier: o.carrier ?? null,
         appliesTo: ['SHIPPING', 'HANDLING'],
@@ -565,14 +820,9 @@ export class BillsService {
     }
 
     // ─── Inbound: handling (+ tax at the warehouse's province) ────────
-    const receipts = await this.prisma.receivingOrder.findMany({
-      where: {
-        customerId,
-        status: { in: BILLABLE_RECEIVING as any },
-        updatedAt: { gte: from, lt: to },
-      },
-      include: { items: { include: { product: true } }, warehouse: { select: { address: true } } },
-    });
+    const receipts = rawReceipts.filter(
+      (r) => localPeriodOf(r.completedAt ?? r.updatedAt, this.resolveEventTz(r.warehouse)) === period,
+    );
 
     for (const r of receipts) {
       const weight = r.items.reduce(
@@ -582,25 +832,99 @@ export class BillsService {
         bump('入库单商品未登记重量，无法按重量档计费');
         continue;
       }
+      const inboundFeeType = r.storageType === 'FBA' ? 'FBA_INBOUND_HANDLING' : 'INBOUND_HANDLING';
       const q = await this.tryQuote({
-        customerId, type: 'FULFILLMENT', itemCode: 'INBOUND_HANDLING',
+        customerId, type: 'FULFILLMENT', itemCode: inboundFeeType,
         tierBasis: 'WEIGHT_KG', value: weight, quantity: 1, at: atIso,
       });
       if (q.amount === null) { bump(`入库操作费无法计价：${q.reason}`); continue; }
 
+      const rxDest = parseWarehouseAddress(r.warehouse?.address);
       await fold({
         freight: null,
-        handling: { feeType: 'INBOUND_HANDLING', amount: q.amount, card: q.card },
-        dest: parseWarehouseAddress(r.warehouse?.address),
+        handling: { feeType: inboundFeeType, amount: q.amount, card: q.card },
+        originCountry: rxDest.countryCode,
+        dest: rxDest,
         carrier: null,
         appliesTo: ['HANDLING'],
       });
     }
 
+    // ─── Returns: RETURN_RECEIVE handling (+ tax at warehouse province) ──
+    const returns = rawReturns.filter(
+      (r) => r.completedAt && localPeriodOf(r.completedAt, this.resolveEventTz(r.warehouse)) === period,
+    );
+
+    for (const ret of returns) {
+      const explicitWeight = Number(ret.totalWeightKg ?? 0);
+      const itemWeight = ret.items.reduce(
+        (s, i) => s + Number(i.product?.weight ?? 0) * (i.receivedQty ?? 0),
+        0,
+      );
+      const weight = explicitWeight > 0 ? explicitWeight : itemWeight;
+      if (weight <= 0) {
+        bump('退货单未登记重量，无法按重量档计费');
+        continue;
+      }
+      const q = await this.tryQuote({
+        customerId,
+        type: 'EXTRA',
+        itemCode: 'RETURN_RECEIVE',
+        tierBasis: 'WEIGHT_KG',
+        value: weight,
+        quantity: 1,
+        at: atIso,
+      });
+      if (q.amount === null) {
+        bump(`退货回仓处理费无法计价：${q.reason}`);
+        continue;
+      }
+
+      const retDest = parseWarehouseAddress(ret.warehouse?.address);
+      await fold({
+        freight: null,
+        handling: { feeType: 'RETURN_RECEIVE', amount: q.amount, card: q.card },
+        originCountry: retDest.countryCode,
+        dest: retDest,
+        carrier: null,
+        appliesTo: ['HANDLING'],
+      });
+    }
+
+    // ─── Storage: CBM·day by age band, from the daily snapshots ───────
+    const storage = await this.storageCharges(customerId, utcFrom, utcTo, atIso, bump);
+    for (const g of storage.groups) {
+      const stDest = parseWarehouseAddress(g.warehouseAddress);
+      await fold({
+        freight: null,
+        handling: { feeType: g.feeType, amount: g.amount, card: g.card },
+        originCountry: stDest.countryCode,
+        dest: stDest,
+        carrier: null,
+        appliesTo: ['STORAGE'],
+      });
+    }
+    const storageGapsOpen = storage.gapDays.length > 0 && !confirmed.has('STORAGE_GAPS_ACCEPTED');
+    const storageOpen = storageGapsOpen || storage.pendingDays.length > 0;
+
     // ─── Assemble the lines ───────────────────────────────────────────
     const lines: Line[] = [];
 
     for (const [feeType, b] of base) {
+      const cbmDays = storage.cbmDays.get(feeType);
+      if (cbmDays !== undefined) {
+        lines.push({
+          feeType,
+          description:
+            `${LABEL[feeType] ?? feeType} · ${round4(cbmDays)} CBM·天 · ` +
+            `按价卡「${b.card ?? '—'}」按库龄分档逐日计价（单价为均价）`,
+          qty: round4(cbmDays),
+          unitPrice: cbmDays > 0 ? round4(b.total / cbmDays) : 0,
+          totalAmount: round2(b.total),
+          kind: 'BASE', isProvisional: storageOpen,
+        });
+        continue;
+      }
       lines.push({
         feeType,
         // unitPrice is an AVERAGE: each event was priced on its own weight band,
@@ -658,24 +982,190 @@ export class BillsService {
       if (confirmed.has('TAX_REVIEW_ACCEPTED')) warnings.push(`目的地无法识别、按未计税处理已人工确认（${unresolvedReview} 笔）`);
       else { warnings.push(`目的地省份/国家无法识别，该单未计税（${unresolvedReview} 笔）`); pendingConfirmations.push('TAX_REVIEW_ACCEPTED'); }
     }
-    warnings.push(STORAGE_WAIVER);
+    warnings.push(...storage.notes);
+    const blockers: string[] = [];
+    if (storage.gapDays.length) {
+      const days = `${storage.gapDays.length} 天：${storage.gapDays.join('、')}`;
+      if (storageGapsOpen) {
+        warnings.push(`仓储费缺少库存快照的日期未计入，待人工确认（${days}）`);
+        pendingConfirmations.push('STORAGE_GAPS_ACCEPTED');
+      } else {
+        warnings.push(`仓储费缺少库存快照的日期未计入，已人工确认（${days}）`);
+      }
+    }
+    if (storage.pendingDays.length) {
+      const msg =
+        `仓储费尚未计完：${storage.pendingDays[0]} 至 ${storage.pendingDays[storage.pendingDays.length - 1]} ` +
+        `的库存快照还未产生（${storage.pendingDays.length} 天），账期结束后再 finalize`;
+      warnings.push(msg);
+      blockers.push(msg);
+    }
 
     const total = round2(lines.reduce((s, l) => s + l.totalAmount, 0));
-    const isProvisional = pendingCodes.size > 0 || pendingConfirmations.length > 0;
+    const isProvisional =
+      pendingCodes.size > 0 || pendingConfirmations.length > 0 || blockers.length > 0;
 
     return {
       lines, total, warnings, isProvisional,
-      pendingCodes: [...pendingCodes], pendingConfirmations,
-      sourceEvents: { outboundOrders: orders.length, receivingOrders: receipts.length },
+      pendingCodes: [...pendingCodes], pendingConfirmations, blockers,
+      sourceEvents: {
+        outboundOrders: orders.length,
+        receivingOrders: receipts.length,
+        returnOrders: returns.length,
+      },
     };
+  }
+
+  /**
+   * Storage for one customer-month, from the daily snapshots.
+   *
+   *   groups       one priced total per (warehouse, service line) — the taxable supply
+   *   cbmDays      volume·days behind each fee type, for the line's quantity
+   *   gapDays      past days inside the covered range with no snapshot
+   *   pendingDays  today or later: their snapshot does not exist yet
+   *   notes        warnings to print as they are
+   *
+   * A customer who provably held nothing all month gets no storage section at all,
+   * so a missed snapshot does not hold up the bill of someone it cannot affect.
+   */
+  private async storageCharges(
+    customerId: string, from: Date, to: Date, atIso: string, bump: (reason: string) => void,
+  ) {
+    const out = {
+      groups: [] as Array<{ feeType: string; amount: number; card?: string; warehouseAddress: string | null }>,
+      cbmDays: new Map<string, number>(),
+      gapDays: [] as string[],
+      pendingDays: [] as string[],
+      notes: [] as string[],
+    };
+
+    const first = await this.prisma.inventorySnapshotRun.findFirst({ orderBy: { snapshotDate: 'asc' } });
+    if (!first || first.snapshotDate >= to) {
+      out.notes.push(
+        '仓储费未计入：本账期早于逐日库存快照的启用日' +
+        `${first ? `（${isoDay(first.snapshotDate)}）` : ''}，当时的在库体积无法追溯。`,
+      );
+      return out;
+    }
+    const coveredFrom = first.snapshotDate > from ? first.snapshotDate : from;
+
+    const [rows, moved, lastBefore] = await Promise.all([
+      this.prisma.inventoryDailySnapshot.findMany({
+        where: { customerId, snapshotDate: { gte: from, lt: to } },
+      }),
+      this.prisma.inventoryTransaction.count({ where: { customerId, createdAt: { gte: from, lt: to } } }),
+      this.prisma.inventorySnapshotRun.findFirst({
+        where: { snapshotDate: { lt: from } }, orderBy: { snapshotDate: 'desc' },
+      }),
+    ]);
+    const carriedIn = lastBefore
+      ? await this.prisma.inventoryDailySnapshot.count({ where: { customerId, snapshotDate: lastBefore.snapshotDate } })
+      : 0;
+    if (!rows.length && !moved && !carriedIn) return out;
+
+    if (coveredFrom > from) {
+      out.notes.push(`仓储费自 ${isoDay(coveredFrom)} 起计：此前没有库存快照，无法追溯。`);
+    }
+
+    const runs = await this.prisma.inventorySnapshotRun.findMany({
+      where: { snapshotDate: { gte: coveredFrom, lt: to } }, select: { snapshotDate: true },
+    });
+    const taken = new Set(runs.map((r) => isoDay(r.snapshotDate)));
+    const today = utcDay(new Date());
+    for (let d = coveredFrom; d < to; d = addDays(d, 1)) {
+      if (taken.has(isoDay(d))) continue;
+      (d >= today ? out.pendingDays : out.gapDays).push(isoDay(d));
+    }
+
+    // One quote per age band, not per lot-day: the quote reports the band it hit.
+    // The band's unit price is used as is — a minimum fee per lot per day would
+    // not be a floor on anything a customer recognises, and the storage cards carry none.
+    type Band = { lo: number; hi: number; unitPrice: number | null; card?: string; reason: string };
+    const bands = new Map<string, Band[]>();
+    const priceFor = async (type: StorageType, age: number): Promise<Band> => {
+      const known = (bands.get(type) ?? []).find((b) => age >= b.lo && age < b.hi);
+      if (known) return known;
+      let band: Band;
+      try {
+        const q = await this.rateCards.quote({
+          customerId, type: 'STORAGE', itemCode: STORAGE_ITEM_CODE[type],
+          tierBasis: 'STORAGE_DAYS', value: age, quantity: 1, at: atIso,
+        } as any);
+        band = {
+          lo: q.rangeStart === null ? 0 : Number(q.rangeStart),
+          hi: q.rangeEnd === null ? Infinity : Number(q.rangeEnd),
+          unitPrice: q.quoteOnRequest || q.unitPrice === null ? null : q.unitPrice,
+          card: q.rateCardName, reason: '该库龄区间为面议价',
+        };
+      } catch (e: any) {
+        band = { lo: age, hi: age + 1, unitPrice: null, reason: e?.message ?? '未知错误' };
+      }
+      bands.set(type, [...(bands.get(type) ?? []), band]);
+      return band;
+    };
+
+    const groups = new Map<string, { warehouseId: string; feeType: string; amount: number; cbmDays: number; card?: string }>();
+    for (const r of rows) {
+      if (r.storageType !== 'DROPSHIP' && r.storageType !== 'FBA') {
+        bump('在库库存未标注业务线（一件代发 / FBA转运），无法确定仓储费率');
+        continue;
+      }
+      if (r.volumeCbm === null) {
+        bump('在库商品未登记尺寸，无法计算仓储体积');
+        continue;
+      }
+      const band = await priceFor(r.storageType, r.ageDays);
+      if (band.unitPrice === null) {
+        bump(`仓储费无法计价：${band.reason}`);
+        continue;
+      }
+      const feeType = STORAGE_ITEM_CODE[r.storageType];
+      const key = `${r.warehouseId}/${feeType}`;
+      const g = groups.get(key) ?? { warehouseId: r.warehouseId, feeType, amount: 0, cbmDays: 0, card: band.card };
+      const cbm = Number(r.volumeCbm);
+      g.amount += band.unitPrice * cbm;
+      g.cbmDays += cbm;
+      groups.set(key, g);
+    }
+
+    const warehouses = await this.prisma.warehouse.findMany({
+      where: { id: { in: [...groups.values()].map((g) => g.warehouseId) } },
+      select: { id: true, address: true },
+    });
+    const address = new Map(warehouses.map((w) => [w.id, w.address]));
+    for (const g of groups.values()) {
+      out.groups.push({
+        feeType: g.feeType, amount: round2(g.amount), card: g.card,
+        warehouseAddress: address.get(g.warehouseId) ?? null,
+      });
+      out.cbmDays.set(g.feeType, (out.cbmDays.get(g.feeType) ?? 0) + g.cbmDays);
+    }
+    return out;
   }
 
   // ─── helpers ────────────────────────────────────────────────────────
 
+  private resolveEventTz(wh?: { timezone?: string | null } | null): string {
+    const fallback = (process.env.BILLING_TIMEZONE ?? 'UTC').trim() || 'UTC';
+    return wh?.timezone && wh.timezone !== 'UTC' ? wh.timezone : fallback;
+  }
+
+  private periodBounds(period: string) {
+    const [y, m] = period.split('-').map(Number);
+    const { from, to } = this.window(period);
+    const utcFrom = new Date(Date.UTC(y, m - 1, 1));
+    const utcTo = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1));
+    // Envelope covering UTC-12 .. UTC+14 around the calendar month before per-warehouse filtering.
+    const queryFrom = new Date(Math.min(from.getTime(), utcFrom.getTime()) - 14 * 3600_000);
+    const queryTo = new Date(Math.max(to.getTime(), utcTo.getTime()) + 14 * 3600_000);
+    return { from, to, utcFrom, utcTo, queryFrom, queryTo };
+  }
+
   private window(period: string) {
     const [y, m] = period.split('-').map(Number);
-    const from = new Date(Date.UTC(y, m - 1, 1));
-    const to = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1));
+    const tz = (process.env.BILLING_TIMEZONE ?? 'UTC').trim() || 'UTC';
+    const from = zonedMidnightToUtc(y, m, 1, tz);
+    const to = zonedMidnightToUtc(m === 12 ? y + 1 : y, m === 12 ? 1 : m + 1, 1, tz);
     return { from, to };
   }
 

@@ -33,9 +33,29 @@ export function dailyPrefix(code: string, date: Date = new Date()): string {
  * lexical ordering that produced `lastNo` keeps holding.
  */
 export function nextDocNo(prefix: string, lastNo: string | null, width = 4): string {
-  const seq = lastNo ? Number(lastNo.slice(prefix.length)) + 1 : 1;
-  if (!Number.isFinite(seq)) {
-    throw new Error(`无法从单号解析序号: ${lastNo} (prefix ${prefix})`);
+  if (!Number.isInteger(width) || width < 1 || width > 12) {
+    throw new Error(`单号序号位宽无效: ${width}`);
+  }
+  let seq = 1;
+  if (lastNo !== null) {
+    if (!lastNo.startsWith(prefix)) {
+      throw new Error(`单号前缀不匹配: ${lastNo} (expected prefix ${prefix})`);
+    }
+    const raw = lastNo.slice(prefix.length);
+    if (!/^\d+$/.test(raw)) {
+      throw new Error(`无法从单号解析序号: ${lastNo} (prefix ${prefix})`);
+    }
+    const prev = Number(raw);
+    if (!Number.isSafeInteger(prev) || prev < 0) {
+      throw new Error(`单号序号超出安全整数范围: ${lastNo}`);
+    }
+    seq = prev + 1;
+  }
+  const maxSeq = 10 ** width - 1;
+  if (seq > maxSeq) {
+    throw new Error(
+      `单号序号已达位宽上限 (${maxSeq})，继续递增将破坏按字典序取最大值的不变量 (prefix ${prefix})`,
+    );
   }
   return `${prefix}${String(seq).padStart(width, '0')}`;
 }

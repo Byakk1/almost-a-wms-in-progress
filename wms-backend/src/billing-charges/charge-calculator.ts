@@ -174,6 +174,10 @@ export function assembleCharges(input: {
   // Tax applies to base + taxable surcharges. A pending pass-through is NOT in
   // here, so the tax will need recomputing once its actual arrives — which is why
   // the result is flagged provisional rather than quietly under-taxed.
+  const preTaxSubtotal = round2(
+    lines.filter((l) => l.amount !== null && l.kind !== 'TAX')
+      .reduce((s, l) => s + l.amount!, 0),
+  );
   const taxableSubtotal = round2(
     lines.filter((l) => l.taxable && l.amount !== null && l.kind !== 'TAX')
       .reduce((s, l) => s + l.amount!, 0),
@@ -200,7 +204,9 @@ export function assembleCharges(input: {
     surcharges: surchargeTotal,
     taxableSubtotal,
     tax: taxTotal,
-    total: round2(taxableSubtotal + taxTotal),
+    // Pre-tax subtotal includes both taxable and non-taxable surcharges so
+    // non-taxable fees are never silently dropped from the invoice total.
+    total: round2(preTaxSubtotal + taxTotal),
     pending,
     isProvisional: pending.length > 0,
     warnings,

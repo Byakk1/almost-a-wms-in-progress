@@ -31,7 +31,7 @@ const identityOf = (r: { countryCode: string; jurisdiction: string; taxType: str
  * forced a one-day gap between a rate and its successor — the same boundary bug,
  * found by the adversarial tax audit as a month with NO applicable rate.)
  */
-function windowsIntersect(
+export function windowsIntersect(
   aFrom: Date, aTo: Date | null,
   bFrom: Date, bTo: Date | null,
 ): boolean {

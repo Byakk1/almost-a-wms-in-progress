@@ -50,9 +50,9 @@ export const OUTBOUND_TRANSITIONS: TransitionMap<string> = {
   PICKED:         ['PACKING', 'EXCEPTION'],
   PACKING:        ['PACKED', 'EXCEPTION'],
   PACKED:         ['SHIPPED', 'EXCEPTION'],
-  SHIPPED:        ['SIGNED'],
+  SHIPPED:        ['SIGNED', 'EXCEPTION'],
   SIGNED:         [],  // terminal
-  EXCEPTION:      ['PENDING', 'CANCELLED'],  // can retry or cancel
+  EXCEPTION:      ['PENDING', 'CANCELLED', 'SHIPPED', 'SIGNED'],
   CANCELLED:      [],  // terminal
 };
 
@@ -84,6 +84,93 @@ export const RATE_CARD_TRANSITIONS: TransitionMap<string> = {
   ARCHIVED:  [],  // terminal
 };
 
+// ─── Transit Order State Machine ────────────────────────────────────
+
+export const TRANSIT_TRANSITIONS: TransitionMap<string> = {
+  PENDING:  ['RECEIVED'],
+  RECEIVED: ['SHIPPED'],
+  SHIPPED:  [],  // terminal
+};
+
+// ─── Stock Count State Machine (Phase B · P1-01) ────────────────────
+
+export const STOCK_COUNT_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:     ['COUNTING', 'CANCELLED'],
+  COUNTING:  ['REVIEW', 'CANCELLED'],
+  REVIEW:    ['COUNTING', 'APPROVED', 'CANCELLED'],
+  APPROVED:  [],  // terminal
+  CANCELLED: [],  // terminal
+};
+
+// ─── Return Order State Machine (Phase C · P1-04) ───────────────────
+
+export const RETURN_ORDER_TRANSITIONS: TransitionMap<string> = {
+  EXPECTED:   ['RECEIVED', 'CANCELLED'],
+  RECEIVED:   ['INSPECTING', 'COMPLETED', 'CANCELLED'],
+  INSPECTING: ['COMPLETED', 'CANCELLED'],
+  COMPLETED:  [],  // terminal
+  CANCELLED:  [],  // terminal
+};
+
+// ─── Shipment Manifest State Machine (Phase C · P1-09) ──────────────
+
+export const SHIPMENT_MANIFEST_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:       ['READY', 'HANDED_OVER', 'CANCELLED'],
+  READY:       ['HANDED_OVER', 'CANCELLED'],
+  HANDED_OVER: [],  // terminal
+  CANCELLED:   [],  // terminal
+};
+
+// ─── Customer Bill State Machine ─────────────────────────────────────
+// A paid provisional bill whose finalize() discovers a positive delta
+// re-opens once from `paid` -> `partially_paid` (while `isProvisional`
+// flips true -> false irreversibly), then settles via `partially_paid` -> `paid`.
+
+export const BILL_TRANSITIONS: TransitionMap<string> = {
+  unpaid:         ['paid'],
+  partially_paid: ['paid'],
+  paid:           ['partially_paid'],
+};
+
+// ─── Putaway Task State Machine ──────────────────────────────────────
+
+export const PUTAWAY_TASK_TRANSITIONS: TransitionMap<string> = {
+  PENDING:     ['IN_PROGRESS', 'COMPLETED'],
+  IN_PROGRESS: ['COMPLETED'],
+  COMPLETED:   [],  // terminal
+};
+
+// ─── Replenishment Task State Machine (P2-06) ────────────────────────
+
+export const REPLENISHMENT_TRANSITIONS: TransitionMap<string> = {
+  PENDING:     ['IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  IN_PROGRESS: ['COMPLETED', 'CANCELLED'],
+  COMPLETED:   [],  // terminal
+  CANCELLED:   [],  // terminal
+};
+
+// ─── WCS / AGV Equipment Task State Machine (P2-07) ──────────────────
+
+export const EQUIPMENT_TASK_TRANSITIONS: TransitionMap<string> = {
+  PENDING:     ['DISPATCHED', 'FAILED'],
+  DISPATCHED:  ['ACKED', 'COMPLETED', 'TIMEOUT', 'FAILED', 'COMPENSATED'],
+  ACKED:       ['COMPLETED', 'TIMEOUT', 'FAILED', 'COMPENSATED'],
+  TIMEOUT:     ['COMPENSATED'],
+  FAILED:      ['COMPENSATED'],
+  COMPLETED:   [],  // terminal
+  COMPENSATED: [],  // terminal
+};
+
+// ─── Exception Case State Machine ────────────────────────────────────
+
+export const EXCEPTION_CASE_TRANSITIONS: TransitionMap<string> = {
+  OPEN:        ['IN_PROGRESS', 'RESOLVED', 'CANCELLED'],
+  IN_PROGRESS: ['RESOLVED', 'CANCELLED'],
+  RESOLVED:    ['CLOSED', 'CANCELLED'],
+  CLOSED:      [],  // terminal
+  CANCELLED:   [],  // terminal
+};
+
 // ─── Status labels (operator-facing messages) ───────────────────────
 // Same wording as the status tags on the frontend list pages.
 
@@ -100,6 +187,20 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
   [WAVE_TRANSITIONS, { PENDING: '待发放', RELEASED: '已发放', COMPLETED: '已完成', CANCELLED: '已取消' }],
   [BOX_TRANSITIONS, { PENDING: '待测量', MEASURED: '已测量', SIGNED_OUT: '已签出' }],
   [RATE_CARD_TRANSITIONS, { DRAFT: '草稿', ACTIVE: '已启用', ARCHIVED: '已归档' }],
+  [TRANSIT_TRANSITIONS, { PENDING: '待收货', RECEIVED: '已收货', SHIPPED: '已发出' }],
+  [STOCK_COUNT_TRANSITIONS, { DRAFT: '草稿', COUNTING: '盘点中', REVIEW: '待审批', APPROVED: '已审批', CANCELLED: '已取消' }],
+  [RETURN_ORDER_TRANSITIONS, { EXPECTED: '预报中', RECEIVED: '已收货', INSPECTING: '质检中', COMPLETED: '已完成', CANCELLED: '已取消' }],
+  [SHIPMENT_MANIFEST_TRANSITIONS, { DRAFT: '草稿', READY: '待交接', HANDED_OVER: '已交接', CANCELLED: '已取消' }],
+  [BILL_TRANSITIONS, { unpaid: '待付款', partially_paid: '部分已付', paid: '已结清' }],
+  [PUTAWAY_TASK_TRANSITIONS, { PENDING: '待上架', IN_PROGRESS: '上架中', COMPLETED: '已完成' }],
+  [REPLENISHMENT_TRANSITIONS, { PENDING: '待补货', IN_PROGRESS: '补货中', COMPLETED: '已完成', CANCELLED: '已取消' }],
+  [EQUIPMENT_TASK_TRANSITIONS, {
+    PENDING: '待下发', DISPATCHED: '已下发', ACKED: '已回执',
+    TIMEOUT: '已超时', FAILED: '已失败', COMPLETED: '已完成', COMPENSATED: '已补偿',
+  }],
+  [EXCEPTION_CASE_TRANSITIONS, {
+    OPEN: '待处理', IN_PROGRESS: '处理中', RESOLVED: '已解决', CLOSED: '已关闭', CANCELLED: '已取消',
+  }],
 ]);
 
 /** Chinese label for a status of the given machine; unknown values fall back to the raw code. */

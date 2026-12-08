@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
+import { assertWarehouseAccess } from '../common/warehouse-scope';
 import { CalculateFeeDto } from './dto/calculate-fee.dto';
 
 /**
@@ -45,6 +46,9 @@ export class FeeService {
   ) {}
 
   async calculateFee(body: CalculateFeeBody) {
+    if (body.warehouseId) {
+      assertWarehouseAccess(body.warehouseId);
+    }
     const { totalWeight, totalVolume } = await this.measure(body);
 
     const chargeableWeight = Math.max(totalWeight, totalVolume / VOLUMETRIC_DIVISOR);

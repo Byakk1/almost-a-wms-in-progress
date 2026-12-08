@@ -6,11 +6,17 @@ import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
+import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
-import { CompletePackingDto } from './dto/complete-packing.dto';
+import { PackOutboundItemDto } from './dto/pack-outbound-item.dto';
+import { CompletePackingDto, PackingParcelDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
+
+// cm³ → volumetric kg; the divisor BoxesService.measure and billing use.
+const BOX_VOL_DIVISOR = 5000;
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 /** Same roles as POST /outbound-orders/:id/cancel. */
 const ORDER_CANCEL_ROLES = ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'];
@@ -25,13 +31,18 @@ export class OutboundOrdersService {
 
   // ─── List ───────────────────────────────────────────────────────────
 
-  async list(query: { page?: number; pageSize?: number; status?: string; channel?: string }) {
+  async list(query: { page?: number; pageSize?: number; status?: string; channel?: string; trackingNo?: string }) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
 
+    const wh = scopedWarehouseId();
     const where: any = {};
+    if (wh) where.warehouseId = wh;
     if (query.status) {
       where.status = query.status as OutboundOrderStatus;
+    }
+    if (query.trackingNo?.trim()) {
+      where.trackingNo = { contains: query.trackingNo.trim(), mode: 'insensitive' };
     }
 
     const [rows, total] = await Promise.all([
@@ -70,31 +81,41 @@ export class OutboundOrdersService {
 
   // ─── Create (建单) ──────────────────────────────────────────────────
 
-  async create(body: CreateOutboundOrderDto) {
+  private async validateCreateInputs(body: CreateOutboundOrderDto) {
     const { items, ...fields } = body;
+    const warehouseId = resolveScopedWarehouseForWrite(fields.warehouseId) ?? fields.warehouseId;
 
-    // Validate relations up front → clean 4xx instead of a raw Prisma FK violation.
     const [customer, warehouse] = await Promise.all([
       this.prisma.customer.findUnique({ where: { id: fields.customerId } }),
-      this.prisma.warehouse.findUnique({ where: { id: fields.warehouseId } }),
+      this.prisma.warehouse.findUnique({ where: { id: warehouseId } }),
     ]);
     if (!customer) throw new NotFoundException('客户不存在');
     if (!warehouse) throw new NotFoundException('仓库不存在');
 
     const productIds = [...new Set(items.map((i) => i.productId))];
+    if (productIds.length !== items.length) {
+      throw new BadRequestException('出库明细包含重复商品');
+    }
     const products = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
-      select: { id: true },
+      select: { id: true, customerId: true },
     });
     if (products.length !== productIds.length) {
       const found = new Set(products.map((p) => p.id));
       const missing = productIds.filter((id) => !found.has(id));
       throw new BadRequestException(`商品不存在: ${missing.join(', ')}`);
     }
+    const foreign = products.find((p) => p.customerId !== fields.customerId);
+    if (foreign) {
+      throw new BadRequestException(`商品 ${foreign.id} 不属于该客户`);
+    }
 
-    // Per-day sequential orderNo (OB-YYMMDD-NNNN) derived from the highest existing
-    // number for today's prefix — delete-safe, unlike the old count()+1. The bounded
-    // retry covers the rare concurrent clash on the orderNo unique constraint.
+    return { items, fields, warehouseId };
+  }
+
+  async create(body: CreateOutboundOrderDto) {
+    const { items, fields, warehouseId } = await this.validateCreateInputs(body);
+
     const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, '');
     const prefix = `OB-${datePart}-`;
     const MAX_TRIES = 5;
@@ -113,6 +134,8 @@ export class OutboundOrdersService {
           data: {
             orderNo,
             ...fields, // customerId, warehouseId + whitelisted fulfillment scalars
+            warehouseId,
+            submittedAt: new Date(),
             status: 'PENDING',
             items: {
               create: items.map((i) => ({ productId: i.productId, requiredQty: i.requiredQty })),
@@ -129,36 +152,158 @@ export class OutboundOrdersService {
 
         return order;
       } catch (e) {
-        // Concurrent insert grabbed this number first → recompute and retry.
         if ((e as { code?: string }).code === 'P2002' && attempt < MAX_TRIES) continue;
         throw e;
       }
     }
 
-    // All retries collided on the unique constraint (extremely unlikely).
     throw new BadRequestException('生成出库单号冲突，请重试');
   }
 
-  // ─── Bulk create (JSON 批量导入) ────────────────────────────────────
+  private async createIdempotent(body: CreateOutboundOrderDto): Promise<{
+    duplicate: boolean;
+    order: { id: string; orderNo: string };
+    foreignWarehouse?: boolean;
+  }> {
+    const trimmedRef = body.customerRef?.trim() || '';
+    if (!trimmedRef) {
+      const order = await this.create(body);
+      return { duplicate: false, order: { id: order.id, orderNo: order.orderNo } };
+    }
 
-  async bulkCreate(orders: CreateOutboundOrderDto[]) {
-    let created = 0;
-    const orderNos: string[] = [];
-    const errors: string[] = [];
+    const { items, fields, warehouseId } = await this.validateCreateInputs(body);
+    const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+    const prefix = `OB-${datePart}-`;
+    const MAX_TRIES = 5;
 
-    // Sequential (not Promise.all): orderNo uses count()+1, which must see prior inserts.
-    for (let i = 0; i < orders.length; i++) {
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
       try {
-        const o = await this.create(orders[i]);
-        created++;
-        orderNos.push(o.orderNo);
-      } catch (err: any) {
-        const label = orders[i].customerRef ?? orders[i].recipientName ?? `#${i + 1}`;
-        errors.push(`第 ${i + 1} 单 [${label}]: ${err.message}`);
+        return await this.prisma.$transaction(async (tx) => {
+          // Serialize duplicate-customerRef checks per (customerId, customerRef) across concurrent bulk imports.
+          const lockKey = `ob_ref:${fields.customerId}:${trimmedRef}`;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+
+          const existing = await tx.outboundOrder.findFirst({
+            where: {
+              customerId: fields.customerId,
+              customerRef: trimmedRef,
+              status: { not: 'CANCELLED' },
+            },
+            select: { id: true, orderNo: true, warehouseId: true },
+            orderBy: { createdAt: 'asc' },
+          });
+          if (existing) {
+            const scopeWh = scopedWarehouseId();
+            const foreignWarehouse = Boolean(scopeWh && existing.warehouseId !== scopeWh);
+            return { duplicate: true, order: existing, foreignWarehouse };
+          }
+
+          const last = await tx.outboundOrder.findFirst({
+            where: { orderNo: { startsWith: prefix } },
+            orderBy: { orderNo: 'desc' },
+            select: { orderNo: true },
+          });
+          const nextSeq = last ? Number(last.orderNo.slice(prefix.length)) + 1 : 1;
+          const orderNo = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+
+          const order = await tx.outboundOrder.create({
+            data: {
+              orderNo,
+              ...fields,
+              customerRef: trimmedRef,
+              warehouseId,
+              submittedAt: new Date(),
+              status: 'PENDING',
+              items: {
+                create: items.map((i) => ({ productId: i.productId, requiredQty: i.requiredQty })),
+              },
+            },
+            select: { id: true, orderNo: true },
+          });
+
+          await this.opLog.log(
+            {
+              entityType: 'OUTBOUND_ORDER',
+              entityId: order.id,
+              action: 'CREATE',
+              beforeData: {},
+              afterData: { orderNo, customerRef: trimmedRef, status: 'PENDING', itemCount: items.length },
+              description: `出库单 ${orderNo} 批量导入创建（客户单号 ${trimmedRef}）`,
+            },
+            tx,
+          );
+
+          return { duplicate: false, order };
+        });
+      } catch (e) {
+        if ((e as { code?: string }).code === 'P2002' && attempt < MAX_TRIES) continue;
+        throw e;
       }
     }
 
-    return { created, total: orders.length, orderNos, errors };
+    throw new BadRequestException('生成出库单号冲突，请重试');
+  }
+
+  // ─── Bulk create (JSON 批量导入 · 按 customerRef 幂等) ──────────────
+
+  async bulkCreate(orders: CreateOutboundOrderDto[]) {
+    let created = 0;
+    let skipped = 0;
+    let failed = 0;
+    const orderNos: string[] = [];
+    const errors: string[] = [];
+    const results: Array<{
+      index: number;
+      customerRef: string | null;
+      status: 'CREATED' | 'DUPLICATE' | 'ERROR';
+      orderId?: string;
+      orderNo?: string;
+      message?: string;
+    }> = [];
+
+    for (let i = 0; i < orders.length; i++) {
+      const ref = orders[i].customerRef?.trim() || null;
+      try {
+        const res = await this.createIdempotent(orders[i]);
+        if (res.duplicate) {
+          skipped++;
+          results.push({
+            index: i,
+            customerRef: ref,
+            status: 'DUPLICATE',
+            ...(res.foreignWarehouse
+              ? {}
+              : { orderId: res.order.id, orderNo: res.order.orderNo }),
+            message: res.foreignWarehouse
+              ? `重复客户单号 ${ref}，已幂等跳过（该单号已存在于其他仓库）`
+              : `重复客户单号 ${ref}，已幂等跳过（原单 ${res.order.orderNo}）`,
+          });
+        } else {
+          created++;
+          orderNos.push(res.order.orderNo);
+          results.push({
+            index: i,
+            customerRef: ref,
+            status: 'CREATED',
+            orderId: res.order.id,
+            orderNo: res.order.orderNo,
+          });
+        }
+      } catch (err: any) {
+        failed++;
+        const label = orders[i].customerRef ?? orders[i].recipientName ?? `#${i + 1}`;
+        const msg = `第 ${i + 1} 单 [${label}]: ${err.message}`;
+        errors.push(msg);
+        results.push({
+          index: i,
+          customerRef: ref,
+          status: 'ERROR',
+          message: err.message,
+        });
+      }
+    }
+
+    return { created, skipped, failed, total: orders.length, orderNos, errors, results };
   }
 
   // ─── Detail ─────────────────────────────────────────────────────────
@@ -177,12 +322,14 @@ export class OutboundOrdersService {
           },
         },
         exceptions: true,
+        boxes: { orderBy: { createdAt: 'asc' } },
       },
     });
 
     if (!order) throw new NotFoundException('出库单不存在');
+    assertWarehouseAccess(order.warehouseId);
 
-    const { customer, warehouse, items, exceptions, ...fields } = order;
+    const { customer, warehouse, items, exceptions, boxes, ...fields } = order;
     return {
       ...fields, // all scalar columns, incl. the fulfillment fields
       customerName: customer?.name || 'Unknown',
@@ -203,6 +350,7 @@ export class OutboundOrdersService {
         })),
       })),
       exceptions,
+      boxes,
     };
   }
 
@@ -215,9 +363,23 @@ export class OutboundOrdersService {
         include: { items: { include: { product: true } } },
       });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
 
-      // Reserve stock for each line item, drawing from oldest inbound first (FIFO).
+      // Claim PENDING -> ALLOCATED first to hold the order row lock against concurrent calls.
+      const claimed = await tx.outboundOrder.updateMany({
+        where: { id, status: 'PENDING' },
+        data: { status: 'ALLOCATED', allocatedAt: new Date() },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.outboundOrder.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
+      }
+
+      // Reserve stock for each line item using FEFO (earliest non-expired expiryDate first),
+      // falling back to FIFO (oldest inboundDate, createdAt) for non-expiring stock.
+      const allocNow = new Date();
+      const todayStartUtc = new Date(Date.UTC(allocNow.getUTCFullYear(), allocNow.getUTCMonth(), allocNow.getUTCDate()));
       for (const item of order.items) {
         let remaining = item.requiredQty;
 
@@ -228,62 +390,95 @@ export class OutboundOrdersService {
             productId: item.productId,
             inventoryStatus: 'QUALIFIED',
             availableQty: { gt: 0 },
+            OR: [{ expiryDate: null }, { expiryDate: { gte: todayStartUtc } }],
           },
-          orderBy: [{ inboundDate: 'asc' }, { createdAt: 'asc' }],
+          orderBy: [
+            { expiryDate: { sort: 'asc', nulls: 'last' } },
+            { inboundDate: 'asc' },
+            { createdAt: 'asc' },
+          ],
         });
 
+        const MAX_LOT_RETRIES = 3;
         for (const inv of candidates) {
           if (remaining <= 0) break;
-          const take = Math.min(remaining, inv.availableQty);
 
-          // available → frozen (totalQty unchanged: stock is reserved, not gone)
-          await tx.inventory.update({
-            where: { id: inv.id },
-            data: {
-              availableQty: inv.availableQty - take,
-              frozenQty: inv.frozenQty + take,
-            },
-          });
+          // Retry partial-take on the same lot if a concurrent allocation shrunk
+          // availableQty between read and CAS (prevents spurious out-of-stock errors
+          // when remaining lot stock + later lots still satisfy requiredQty).
+          let attemptAvailable = inv.availableQty;
+          for (let attempt = 0; attempt < MAX_LOT_RETRIES && remaining > 0 && attemptAvailable > 0; attempt++) {
+            const take = Math.min(remaining, attemptAvailable);
 
-          await tx.outboundAllocation.create({
-            data: { outboundItemId: item.id, inventoryId: inv.id, qty: take },
-          });
+            // Atomic guarded decrement ensures concurrent allocations never over-reserve a lot.
+            const reserved = await tx.inventory.updateMany({
+              where: { id: inv.id, availableQty: { gte: take } },
+              data: {
+                availableQty: { decrement: take },
+                frozenQty: { increment: take },
+              },
+            });
+            if (reserved.count === 0) {
+              const fresh = await tx.inventory.findUnique({
+                where: { id: inv.id },
+                select: { availableQty: true },
+              });
+              attemptAvailable = fresh?.availableQty ?? 0;
+              continue;
+            }
 
-          await this.invTx.record(
-            {
-              warehouseId: order.warehouseId,
-              customerId: order.customerId,
-              productId: item.productId,
-              locationId: inv.locationId,
-              batchNo: inv.batchNo ?? undefined,
-              type: 'FREEZE',
-              qtyBefore: inv.availableQty,
-              qtyChange: -take,
-              qtyAfter: inv.availableQty - take,
-              refType: 'OUTBOUND_ORDER',
-              refId: order.id,
-              refNo: order.orderNo,
-              reason: `预留(available) 出库单 ${order.orderNo}`,
-            },
-            tx,
-          );
+            const postInv = await tx.inventory.findUniqueOrThrow({ where: { id: inv.id } });
 
-          remaining -= take;
+            await tx.outboundAllocation.create({
+              data: { outboundItemId: item.id, inventoryId: inv.id, qty: take },
+            });
+
+            await this.invTx.record(
+              {
+                warehouseId: order.warehouseId,
+                customerId: order.customerId,
+                productId: item.productId,
+                locationId: inv.locationId,
+                batchNo: inv.batchNo ?? undefined,
+                type: 'FREEZE',
+                qtyBefore: postInv.availableQty + take,
+                qtyChange: -take,
+                qtyAfter: postInv.availableQty,
+                refType: 'OUTBOUND_ORDER',
+                refId: order.id,
+                refNo: order.orderNo,
+                reason: `预留(available) 出库单 ${order.orderNo}`,
+              },
+              tx,
+            );
+
+            remaining -= take;
+            break;
+          }
         }
 
         // Fail-fast: cannot fully reserve → roll back the whole transaction.
         if (remaining > 0) {
-          const totalAvailable = candidates.reduce((s, c) => s + c.availableQty, 0);
+          const liveAgg = await tx.inventory.aggregate({
+            where: {
+              warehouseId: order.warehouseId,
+              customerId: order.customerId,
+              productId: item.productId,
+              inventoryStatus: 'QUALIFIED',
+              availableQty: { gt: 0 },
+              OR: [{ expiryDate: null }, { expiryDate: { gte: todayStartUtc } }],
+            },
+            _sum: { availableQty: true },
+          });
+          const allocatedSoFar = item.requiredQty - remaining;
+          const totalAvailable = allocatedSoFar + (liveAgg._sum.availableQty ?? 0);
           throw new BadRequestException(
             `SKU ${item.product.sku} 可用库存不足：需 ${item.requiredQty}，可用 ${totalAvailable}`,
           );
         }
       }
 
-      const updated = await tx.outboundOrder.update({
-        where: { id },
-        data: { status: 'ALLOCATED' },
-      });
+      const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
 
       await this.opLog.log(
         {
@@ -306,7 +501,7 @@ export class OutboundOrdersService {
 
     const updated = await this.prisma.outboundOrder.update({
       where: { id },
-      data: { status: 'PICKING' },
+      data: { status: 'PICKING', pickingStartedAt: order.pickingStartedAt ?? new Date() },
     });
 
     await this.opLog.log({
@@ -337,9 +532,17 @@ export class OutboundOrdersService {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
-        include: { items: { include: { product: true } } },
+        include: {
+          items: {
+            include: {
+              product: true,
+              allocations: { include: { inventory: { include: { location: { select: { code: true } } } } } },
+            },
+          },
+        },
       });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
 
       // Picking is only meaningful once the order is actually being picked; any other
       // status means the picker's screen is out of date.
@@ -351,6 +554,26 @@ export class OutboundOrdersService {
 
       const item = order.items.find((i) => i.product.sku === body.sku);
       if (!item) throw new NotFoundException(`订单中不存在 SKU: ${body.sku}`);
+
+      // P2-04: Bin barcode verification when PDA / scan workbench supplies locationCode.
+      const scannedLoc = (body.locationCode ?? '').trim();
+      if (scannedLoc) {
+        const allocatedCodes = [
+          ...new Set(
+            item.allocations
+              .map((a) => a.inventory?.location?.code)
+              .filter((c): c is string => Boolean(c)),
+          ),
+        ];
+        if (
+          allocatedCodes.length > 0 &&
+          !allocatedCodes.some((c) => c.toUpperCase() === scannedLoc.toUpperCase())
+        ) {
+          throw new BadRequestException(
+            `扫描库位 ${scannedLoc} 与分配库位不符（应拣库位：${allocatedCodes.join(' / ')}）`,
+          );
+        }
+      }
 
       const newPickedQty = item.pickedQty + Number(body.qty);
       if (newPickedQty > item.requiredQty) {
@@ -401,6 +624,7 @@ export class OutboundOrdersService {
         include: { items: true },
       });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'PICKED', OUTBOUND_TRANSITIONS, '出库单');
 
       // Verify all items have been picked
@@ -411,7 +635,7 @@ export class OutboundOrdersService {
 
       const updated = await tx.outboundOrder.update({
         where: { id },
-        data: { status: 'PICKED' },
+        data: { status: 'PICKED', pickedAt: new Date() },
       });
 
       await this.opLog.log({
@@ -432,7 +656,7 @@ export class OutboundOrdersService {
 
     const updated = await this.prisma.outboundOrder.update({
       where: { id },
-      data: { status: 'PACKING' },
+      data: { status: 'PACKING', packingStartedAt: order.packingStartedAt ?? new Date() },
     });
 
     await this.opLog.log({
@@ -446,7 +670,12 @@ export class OutboundOrdersService {
 
   // ─── Action: Pack item (打包扫码) ──────────────────────────────────
 
-  async pack(id: string, body: { sku: string; qty: number; boxNo?: string }) {
+  async pack(id: string, body: PackOutboundItemDto) {
+    const qty = Number(body?.qty);
+    if (!Number.isInteger(qty) || qty < 1) {
+      throw new BadRequestException('打包数量必须为正整数');
+    }
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
@@ -454,6 +683,7 @@ export class OutboundOrdersService {
       });
 
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
 
       if (order.status !== 'PACKING') {
         throw new StaleStateException(
@@ -464,13 +694,13 @@ export class OutboundOrdersService {
       const item = order.items.find((i) => i.product.sku === body.sku);
       if (!item) throw new NotFoundException('订单中不存在该 SKU');
 
-      if (item.packedQty + Number(body.qty) > item.requiredQty) {
+      if (item.packedQty + qty > item.requiredQty) {
         throw new BadRequestException('打包数量超出需求数量');
       }
 
       const updatedItem = await tx.outboundItem.update({
         where: { id: item.id },
-        data: { packedQty: item.packedQty + Number(body.qty) },
+        data: { packedQty: item.packedQty + qty },
       });
 
       await this.opLog.log(
@@ -478,7 +708,7 @@ export class OutboundOrdersService {
           entityType: 'OUTBOUND_ORDER', entityId: id, action: 'PACK',
           beforeData: { sku: body.sku, packedQty: item.packedQty },
           afterData: { sku: body.sku, packedQty: updatedItem.packedQty, requiredQty: item.requiredQty },
-          description: `出库单 ${order.orderNo} 打包 ${body.sku} × ${body.qty}（${updatedItem.packedQty}/${item.requiredQty}）`,
+          description: `出库单 ${order.orderNo} 打包 ${body.sku} × ${qty}（${updatedItem.packedQty}/${item.requiredQty}）`,
         },
         tx,
       );
@@ -489,7 +719,7 @@ export class OutboundOrdersService {
         sku: body.sku,
         packedQty: updatedItem.packedQty,
         requiredQty: item.requiredQty,
-        boxNo: body.boxNo ?? 'BOX-AUTO',
+        boxNo: body.boxNo ?? null,
         status: order.status,
       };
     });
@@ -497,12 +727,12 @@ export class OutboundOrdersService {
 
   // ─── Action: Complete Packing (打包完成) ────────────────────────────
 
-  async completePacking(id: string, body: CompletePackingDto) {
-    const weight = Number(body?.actualWeightKg);
+  private validateParcel(p: Partial<PackingParcelDto>) {
+    const weight = Number(p?.actualWeightKg);
     if (!Number.isFinite(weight) || weight <= 0) {
       throw new BadRequestException('请填写包裹实际重量（kg，大于 0）');
     }
-    const dims = [body.lengthCm, body.widthCm, body.heightCm].map((v) =>
+    const dims = [p?.lengthCm, p?.widthCm, p?.heightCm].map((v) =>
       v === undefined || v === null ? null : Number(v),
     );
     const given = dims.filter((v): v is number => v !== null);
@@ -512,14 +742,71 @@ export class OutboundOrdersService {
     if (given.some((v) => !Number.isFinite(v) || v <= 0)) {
       throw new BadRequestException('长、宽、高必须大于 0（cm）');
     }
+    let pieces: number | undefined;
+    if (p?.pieces !== undefined && p?.pieces !== null) {
+      const n = Number(p.pieces);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new BadRequestException('包裹件数必须为正整数');
+      }
+      pieces = n;
+    }
     const [lengthCm, widthCm, heightCm] = dims;
+    return { weight, lengthCm, widthCm, heightCm, pieces };
+  }
 
+  async completePacking(id: string, body: CompletePackingDto) {
+    let parcels: Array<{
+      weight: number;
+      lengthCm: number | null;
+      widthCm: number | null;
+      heightCm: number | null;
+      pieces?: number;
+    }>;
+
+    if (body?.packages !== undefined) {
+      if (!Array.isArray(body.packages) || body.packages.length === 0) {
+        throw new BadRequestException('请至少填写 1 个包裹');
+      }
+      parcels = body.packages.map((p) => this.validateParcel(p));
+    } else {
+      parcels = [
+        this.validateParcel({
+          actualWeightKg: body?.actualWeightKg,
+          lengthCm: body?.lengthCm,
+          widthCm: body?.widthCm,
+          heightCm: body?.heightCm,
+        }),
+      ];
+    }
+
+    // The box number is the one thing here that can collide with another request.
+    // The whole transaction is retried: a retry inside it would run on an aborted one.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.completePackingOnce(id, parcels);
+      } catch (e) {
+        if (!isUniqueViolation(e) || attempt >= 5) throw e;
+      }
+    }
+  }
+
+  private completePackingOnce(
+    id: string,
+    parcels: Array<{
+      weight: number;
+      lengthCm: number | null;
+      widthCm: number | null;
+      heightCm: number | null;
+      pieces?: number;
+    }>,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
         include: { items: true },
       });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
 
       const allPacked = order.items.every((i) => i.packedQty >= i.requiredQty);
@@ -527,30 +814,159 @@ export class OutboundOrdersService {
         throw new BadRequestException('尚有未打包完成的 SKU');
       }
 
-      // packageBillingWeight stays NULL on purpose: billing applies its own
-      // max(actual, volumetric) rule to what was measured here.
-      const updated = await tx.outboundOrder.update({
-        where: { id },
+      const totalPackedPieces = order.items.reduce((s, i) => s + i.packedQty, 0);
+      const isMulti = parcels.length > 1;
+      const parcelCalcs = parcels.map((p) => {
+        const volWeight = p.lengthCm !== null
+          ? round3((p.lengthCm * p.widthCm! * p.heightCm!) / BOX_VOL_DIVISOR)
+          : null;
+        const chargeWeight = round3(Math.max(volWeight ?? 0, p.weight));
+        return { ...p, volWeight, chargeWeight };
+      });
+      const totalActualWeight = round3(parcelCalcs.reduce((s, p) => s + p.weight, 0));
+      const totalChargeWeight = round3(parcelCalcs.reduce((s, p) => s + p.chargeWeight, 0));
+
+      // Conditional claim guard prevents concurrent double completePacking calls.
+      // Single box keeps packageBillingWeight NULL (billing applies its own rule);
+      // multi-box sets packageBillingWeight = sum of all boxes' chargeable weights.
+      const claimed = await tx.outboundOrder.updateMany({
+        where: { id, status: 'PACKING' },
         data: {
           status: 'PACKED',
-          packageActualWeight: weight,
-          ...(lengthCm !== null
-            ? { packageLength: lengthCm, packageWidth: widthCm, packageHeight: heightCm }
-            : {}),
+          packedAt: new Date(),
+          multiPackage: isMulti,
+          packageActualWeight: totalActualWeight,
+          ...(isMulti
+            ? {
+                packageLength: null,
+                packageWidth: null,
+                packageHeight: null,
+                packageBillingWeight: totalChargeWeight,
+              }
+            : {
+                packageBillingWeight: null,
+                ...(parcelCalcs[0].lengthCm !== null
+                  ? {
+                      packageLength: parcelCalcs[0].lengthCm,
+                      packageWidth: parcelCalcs[0].widthCm,
+                      packageHeight: parcelCalcs[0].heightCm,
+                    }
+                  : { packageLength: null, packageWidth: null, packageHeight: null }),
+              }),
         },
       });
+      if (claimed.count === 0) {
+        throw new StaleStateException('出库单当前状态已变更，无法重复完成打包。请刷新页面。');
+      }
+
+      // An order packed again after an exception replaces its earlier unshipped boxes,
+      // auditing each replaced box before deletion so no CREATE log becomes orphaned.
+      const staleBoxes = await tx.box.findMany({
+        where: { outboundOrderId: id, status: { not: 'SIGNED_OUT' } },
+      });
+      if (staleBoxes.length > 0) {
+        for (const sb of staleBoxes) {
+          await this.opLog.log(
+            {
+              entityType: 'BOX',
+              entityId: sb.id,
+              action: 'REPLACE_DELETE',
+              beforeData: {
+                boxNo: sb.boxNo,
+                status: sb.status,
+                actualWeight: sb.actualWeight,
+                chargeWeight: sb.chargeWeight,
+              },
+              afterData: {},
+              description: `箱子 ${sb.boxNo} 因出库单 ${order.orderNo} 重新打包被替换删除`,
+            },
+            tx,
+          );
+        }
+        await tx.box.deleteMany({
+          where: { id: { in: staleBoxes.map((b) => b.id) } },
+        });
+      }
+
+      const prefix = dailyPrefix('BOX');
+      const last = await tx.box.findFirst({
+        where: { boxNo: { startsWith: prefix } },
+        orderBy: { boxNo: 'desc' },
+        select: { boxNo: true },
+      });
+      let lastNo = last?.boxNo ?? null;
+      const destination = [order.recipientCountry, order.recipientProvince].filter(Boolean).join('/') || null;
+      const measuredAt = new Date();
+      const createdBoxes: any[] = [];
+
+      for (const p of parcelCalcs) {
+        const boxNo = nextDocNo(prefix, lastNo);
+        lastNo = boxNo;
+        const box = await tx.box.create({
+          data: {
+            boxNo,
+            outboundOrderId: id,
+            pieces: p.pieces ?? (isMulti ? 0 : totalPackedPieces),
+            length: p.lengthCm,
+            width: p.widthCm,
+            height: p.heightCm,
+            actualWeight: p.weight,
+            volWeight: p.volWeight,
+            chargeWeight: p.chargeWeight,
+            // Weighed at the packing bench, so it skips the measuring station.
+            status: 'MEASURED',
+            measuredAt,
+            destination,
+            courier: order.carrier,
+          },
+        });
+        await this.opLog.log(
+          {
+            entityType: 'BOX',
+            entityId: box.id,
+            action: 'CREATE',
+            beforeData: {},
+            afterData: {
+              boxNo: box.boxNo,
+              status: 'MEASURED',
+              actualWeight: p.weight,
+              chargeWeight: box.chargeWeight,
+            },
+            description: `箱子 ${box.boxNo} 创建于出库单 ${order.orderNo} 打包完成`,
+          },
+          tx,
+        );
+        createdBoxes.push(box);
+      }
 
       await this.opLog.log(
         {
-          entityType: 'OUTBOUND_ORDER', entityId: id, action: 'COMPLETE_PACKING',
+          entityType: 'OUTBOUND_ORDER',
+          entityId: id,
+          action: 'COMPLETE_PACKING',
           beforeData: { status: order.status },
-          afterData: { status: 'PACKED', actualWeightKg: weight, lengthCm, widthCm, heightCm },
-          description: `出库单 ${order.orderNo} 打包完成，重量 ${weight} kg`,
+          afterData: {
+            status: 'PACKED',
+            boxCount: createdBoxes.length,
+            boxNos: createdBoxes.map((b) => b.boxNo),
+            actualWeightKg: totalActualWeight,
+            billingWeightKg: isMulti ? totalChargeWeight : null,
+            lengthCm: isMulti ? null : parcelCalcs[0].lengthCm,
+            widthCm: isMulti ? null : parcelCalcs[0].widthCm,
+            heightCm: isMulti ? null : parcelCalcs[0].heightCm,
+          },
+          description: `出库单 ${order.orderNo} 打包完成，共 ${createdBoxes.length} 箱，总重 ${totalActualWeight} kg`,
         },
         tx,
       );
 
-      return updated;
+      const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
+      return {
+        ...updated,
+        boxNo: createdBoxes[0].boxNo,
+        boxNos: createdBoxes.map((b) => b.boxNo),
+        boxes: createdBoxes,
+      };
     });
   }
 
@@ -567,6 +983,7 @@ export class OutboundOrdersService {
         include: { items: { include: { allocations: true } } },
       });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'SHIPPED', OUTBOUND_TRANSITIONS, '出库单');
 
       const carrier = bodyCarrier ?? order.carrier;
@@ -580,31 +997,47 @@ export class OutboundOrdersService {
         throw new BadRequestException(`承运商「${bodyCarrier}」不在可选列表中，请从下拉列表选择`);
       }
 
+      // Claim PACKED -> SHIPPED first so concurrent ship() calls cannot double-deduct stock.
+      const shippedAt = new Date();
+      const claimed = await tx.outboundOrder.updateMany({
+        where: { id, status: 'PACKED' },
+        data: { status: 'SHIPPED', shippedAt, carrier, trackingNo },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.outboundOrder.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? order.status, 'SHIPPED', OUTBOUND_TRANSITIONS, '出库单');
+      }
+
       // Reserved stock physically leaves: frozen → gone (frozenQty & totalQty both decrease).
       for (const item of order.items) {
         for (const alloc of item.allocations) {
-          const inv = await tx.inventory.findUnique({ where: { id: alloc.inventoryId } });
-          if (!inv) continue;
-
-          await tx.inventory.update({
-            where: { id: inv.id },
+          const deducted = await tx.inventory.updateMany({
+            where: {
+              id: alloc.inventoryId,
+              frozenQty: { gte: alloc.qty },
+              totalQty: { gte: alloc.qty },
+            },
             data: {
-              frozenQty: inv.frozenQty - alloc.qty,
-              totalQty: inv.totalQty - alloc.qty,
+              frozenQty: { decrement: alloc.qty },
+              totalQty: { decrement: alloc.qty },
             },
           });
+          if (deducted.count === 0) {
+            throw new BadRequestException(`库存扣减失败（allocation ${alloc.id} 冻结数量不足）`);
+          }
+          const postInv = await tx.inventory.findUniqueOrThrow({ where: { id: alloc.inventoryId } });
 
           await this.invTx.record(
             {
-              warehouseId: inv.warehouseId,
-              customerId: inv.customerId,
-              productId: inv.productId,
-              locationId: inv.locationId,
-              batchNo: inv.batchNo ?? undefined,
+              warehouseId: postInv.warehouseId,
+              customerId: postInv.customerId,
+              productId: postInv.productId,
+              locationId: postInv.locationId,
+              batchNo: postInv.batchNo ?? undefined,
               type: 'OUTBOUND',
-              qtyBefore: inv.totalQty,
+              qtyBefore: postInv.totalQty + alloc.qty,
               qtyChange: -alloc.qty,
-              qtyAfter: inv.totalQty - alloc.qty,
+              qtyAfter: postInv.totalQty,
               refType: 'OUTBOUND_ORDER',
               refId: order.id,
               refNo: order.orderNo,
@@ -615,13 +1048,25 @@ export class OutboundOrdersService {
         }
       }
 
-      const updated = await tx.outboundOrder.update({
-        where: { id },
-        // shippedAt is stamped HERE because billing's window filter reads this
-        // column (BillsService, E4): before this fix nothing in production code
-        // ever wrote it, so every real month would have billed empty.
-        data: { status: 'SHIPPED', shippedAt: new Date(), carrier, trackingNo },
-      });
+      const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
+
+      // The order's box leaves with it.
+      const boxes = await tx.box.findMany({ where: { outboundOrderId: id, status: 'MEASURED' } });
+      for (const b of boxes) {
+        await tx.box.update({
+          where: { id: b.id },
+          data: { status: 'SIGNED_OUT', signedOutAt: new Date(), courier: carrier, trackingNo },
+        });
+        await this.opLog.log(
+          {
+            entityType: 'BOX', entityId: b.id, action: 'SIGN_OUT',
+            beforeData: { status: b.status },
+            afterData: { status: 'SIGNED_OUT', trackingNo, courier: carrier },
+            description: `箱子 ${b.boxNo} 随出库单 ${order.orderNo} 发货签出`,
+          },
+          tx,
+        );
+      }
 
       await this.opLog.log(
         {
@@ -645,7 +1090,7 @@ export class OutboundOrdersService {
 
     const updated = await this.prisma.outboundOrder.update({
       where: { id },
-      data: { status: 'SIGNED' },
+      data: { status: 'SIGNED', signedAt: new Date() },
     });
 
     await this.opLog.log({
@@ -669,10 +1114,39 @@ export class OutboundOrdersService {
         return await this.prisma.$transaction(async (tx) => {
           const order = await tx.outboundOrder.findUnique({ where: { id } });
           if (!order) throw new NotFoundException('出库单不存在');
+          assertWarehouseAccess(order.warehouseId);
           assertTransition(order.status, 'EXCEPTION', OUTBOUND_TRANSITIONS, '出库单');
 
-          // Release any reservations back to available before parking the order.
-          await this.releaseAllocations(tx, order);
+          const stage = order.status === 'SHIPPED' ? 'POST_SHIP' : 'PRE_SHIP';
+          const reasonText = body.reason?.trim() || body.type || null;
+
+          const claimed = await tx.outboundOrder.updateMany({
+            where: {
+              id,
+              status: { in: ['PENDING', 'ALLOCATED', 'WAVE_ASSIGNED', 'PICKING', 'PICKED', 'PACKING', 'PACKED', 'SHIPPED'] },
+            },
+            data: { status: 'EXCEPTION', exceptionReason: reasonText },
+          });
+          if (claimed.count === 0) {
+            const latest = await tx.outboundOrder.findUnique({ where: { id }, select: { status: true } });
+            if (!latest) throw new NotFoundException('出库单不存在');
+            throw new StaleStateException(
+              `出库单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, latest.status)}」，无法执行此操作。请刷新页面。`,
+            );
+          }
+
+          if (stage === 'PRE_SHIP') {
+            // Remove any wave membership (updating orderCount) & release reservations back to available stock.
+            const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: id } });
+            if (memberships.length) {
+              await tx.waveOrder.deleteMany({ where: { outboundOrderId: id } });
+              await tx.wave.updateMany({
+                where: { id: { in: memberships.map((m: { waveId: string }) => m.waveId) } },
+                data: { orderCount: { decrement: 1 } },
+              });
+            }
+            await this.releaseAllocations(tx, order);
+          }
 
           // Per-day sequential exceptionNo from the highest existing number for
           // today's prefix — delete-safe, unlike the old count()+1.
@@ -689,22 +1163,20 @@ export class OutboundOrdersService {
               exceptionNo,
               outboundOrderId: id,
               type: body.type,
+              stage,
               reason: body.reason,
               status: 'OPEN',
             },
           });
 
-          const updated = await tx.outboundOrder.update({
-            where: { id },
-            data: { status: 'EXCEPTION' },
-          });
+          const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
 
           await this.opLog.log(
             {
               entityType: 'OUTBOUND_ORDER', entityId: id, action: 'EXCEPTION',
               beforeData: { status: order.status },
-              afterData: { status: 'EXCEPTION', exceptionNo, type: body.type, reason: body.reason ?? null },
-              description: `出库单 ${order.orderNo} 标记异常 ${exceptionNo}（${body.type}${body.reason ? `：${body.reason}` : ''}）`,
+              afterData: { status: 'EXCEPTION', stage, exceptionNo, type: body.type, reason: body.reason ?? null },
+              description: `出库单 ${order.orderNo} 标记${stage === 'POST_SHIP' ? '发运后' : ''}异常 ${exceptionNo}（${body.type}${body.reason ? `：${body.reason}` : ''}）`,
             },
             tx,
           );
@@ -726,15 +1198,45 @@ export class OutboundOrdersService {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({ where: { id } });
       if (!order) throw new NotFoundException('出库单不存在');
+      assertWarehouseAccess(order.warehouseId);
+      if (order.shippedAt) {
+        throw new BadRequestException('已发运出库单不可取消，请通过发运后异常处理（恢复在途/理赔结案/转退货）');
+      }
+      const postShipEx = await tx.outboundException.findFirst({
+        where: { outboundOrderId: id, stage: 'POST_SHIP' },
+        select: { id: true },
+      });
+      if (postShipEx) {
+        throw new BadRequestException('存在发运后异常的出库单不可直接取消，请在异常管理中处理');
+      }
       assertTransition(order.status, 'CANCELLED', OUTBOUND_TRANSITIONS, '出库单');
+
+      const claimed = await tx.outboundOrder.updateMany({
+        where: { id, shippedAt: null, status: { in: ['PENDING', 'ALLOCATED', 'WAVE_ASSIGNED', 'EXCEPTION'] } },
+        data: { status: 'CANCELLED', cancelledAt: new Date() },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.outboundOrder.findUnique({ where: { id }, select: { status: true } });
+        if (!latest) throw new NotFoundException('出库单不存在');
+        throw new StaleStateException(
+          `出库单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, latest.status)}」，无法执行此操作。请刷新页面。`,
+        );
+      }
+
+      // Remove any wave link (updating orderCount) so wave release/cancel never deadlocks on a CANCELLED member.
+      const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: id } });
+      if (memberships.length) {
+        await tx.waveOrder.deleteMany({ where: { outboundOrderId: id } });
+        await tx.wave.updateMany({
+          where: { id: { in: memberships.map((m: { waveId: string }) => m.waveId) } },
+          data: { orderCount: { decrement: 1 } },
+        });
+      }
 
       // Release any reservations back to available stock.
       await this.releaseAllocations(tx, order);
 
-      const updated = await tx.outboundOrder.update({
-        where: { id },
-        data: { status: 'CANCELLED' },
-      });
+      const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
 
       await this.opLog.log(
         {
@@ -769,8 +1271,12 @@ export class OutboundOrdersService {
   }
 
   async pickingLists() {
+    const wh = scopedWarehouseId();
     const orders = await this.prisma.outboundOrder.findMany({
-      where: { status: { in: ['ALLOCATED', 'WAVE_ASSIGNED', 'PICKING'] } },
+      where: {
+        status: { in: ['ALLOCATED', 'WAVE_ASSIGNED', 'PICKING'] },
+        ...(wh ? { warehouseId: wh } : {}),
+      },
       include: { customer: true, items: true },
       orderBy: { createdAt: 'desc' },
     });
@@ -787,7 +1293,9 @@ export class OutboundOrdersService {
   }
 
   async exceptions() {
+    const wh = scopedWarehouseId();
     const exceptions = await this.prisma.outboundException.findMany({
+      where: wh ? { outboundOrder: { warehouseId: wh } } : undefined,
       include: { outboundOrder: true },
       orderBy: { createdAt: 'desc' },
     });
@@ -795,10 +1303,19 @@ export class OutboundOrdersService {
     return exceptions.map((ex) => ({
       id: ex.id,
       exceptionNo: ex.exceptionNo,
-      orderNo: ex.outboundOrder?.orderNo,
+      outboundOrderId: ex.outboundOrderId,
+      orderNo: ex.outboundOrder?.orderNo ?? null,
+      carrier: ex.outboundOrder?.carrier ?? null,
+      trackingNo: ex.outboundOrder?.trackingNo ?? null,
       type: ex.type,
+      stage: ex.stage,
       reason: ex.reason,
       status: ex.status,
+      resolutionAction: ex.resolutionAction,
+      resolution: ex.resolution,
+      resolvedAt: ex.resolvedAt,
+      resolvedBy: ex.resolvedBy,
+      claimAmount: ex.claimAmount !== null && ex.claimAmount !== undefined ? Number(ex.claimAmount) : null,
       createdAt: ex.createdAt,
     }));
   }
@@ -806,119 +1323,301 @@ export class OutboundOrdersService {
   /**
    * Handle an outbound exception: close it AND decide the order's fate in one step.
    *
-   * RETRY → order back to PENDING with pick/pack progress and package measurements
-   * reset, so it re-runs the whole flow (carrier/tracking kept: they describe the
-   * shipment, not the attempt). CANCEL → order CANCELLED. Stock is not touched by
-   * either: markException already released the reservations.
-   *
-   * Either way the order leaves its wave — a member stuck in the wrong status would
-   * make the wave's release/cancel fail.
-   *
-   * The note is recorded in the OperationLog (OutboundException has no resolution
-   * column); the audit row carries the actor and timestamp.
+   * PRE_SHIP:
+   *   RETRY  → order back to PENDING with pick/pack progress & measurements reset
+   *   CANCEL → order CANCELLED (admins only)
+   * POST_SHIP (P1-05):
+   *   RESUME_SHIPPED → order back to SHIPPED
+   *   CLAIM_CLOSED   → order SIGNED with optional claimAmount (admins only)
+   *   CREATE_RETURN  → creates a linked ReturnOrder (EXPECTED) and marks order SIGNED
    */
   async resolveException(
     exceptionId: string,
     body: ResolveExceptionDto,
-    actor: { role: string; sub?: string },
+    actor: { role: string; sub?: string; email?: string },
   ) {
     const action = body?.action;
-    if (action !== 'RETRY' && action !== 'CANCEL') {
-      throw new BadRequestException('请选择处理方式：重试或取消订单');
+    if (!['RETRY', 'CANCEL', 'RESUME_SHIPPED', 'CLAIM_CLOSED', 'CREATE_RETURN'].includes(action)) {
+      throw new BadRequestException('请选择有效的处理方式');
     }
     if (action === 'CANCEL' && !ORDER_CANCEL_ROLES.includes(actor.role)) {
       throw new ForbiddenException('只有仓库管理员可以取消订单，请选择重试或联系管理员');
     }
+    if (action === 'CLAIM_CLOSED' && !ORDER_CANCEL_ROLES.includes(actor.role)) {
+      throw new ForbiddenException('只有仓库管理员可以执行理赔结案');
+    }
     const resolution = body.resolution?.trim() || null;
+    const claimAmount =
+      action === 'CLAIM_CLOSED' && body.claimAmount !== undefined && body.claimAmount !== null
+        ? Number(body.claimAmount)
+        : null;
+    if (claimAmount !== null && (!Number.isFinite(claimAmount) || claimAmount < 0)) {
+      throw new BadRequestException('理赔金额不能为负数');
+    }
 
-    return this.prisma.$transaction(async (tx) => {
-      const ex = await tx.outboundException.findUnique({
-        where: { id: exceptionId },
-        include: { outboundOrder: true },
-      });
-      if (!ex) throw new NotFoundException('异常记录不存在');
-      if (ex.status !== 'OPEN') throw new StaleStateException('该异常已被处理，请刷新页面。');
-
-      const order = ex.outboundOrder;
-      let orderStatus = order.status;
-      if (order.status === 'CANCELLED') {
-        // Cancelled from the list while the exception stayed OPEN: CANCEL just closes it.
-        if (action === 'RETRY') throw new StaleStateException('该订单已被取消，无法重试。请刷新页面。');
-      } else if (order.status !== 'EXCEPTION') {
-        throw new StaleStateException(
-          `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，不在异常中。请刷新页面。`,
-        );
-      } else {
-        orderStatus = action === 'RETRY' ? 'PENDING' : 'CANCELLED';
-        assertTransition(order.status, orderStatus, OUTBOUND_TRANSITIONS, '出库单');
-        if (action === 'RETRY') {
-          await tx.outboundItem.updateMany({
-            where: { outboundOrderId: order.id },
-            data: { pickedQty: 0, packedQty: 0 },
+    const MAX_TRIES = 5;
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const ex = await tx.outboundException.findUnique({
+            where: { id: exceptionId },
+            include: { outboundOrder: { include: { items: true } } },
           });
-        }
-        await tx.outboundOrder.update({
-          where: { id: order.id },
-          data: action === 'RETRY'
-            ? {
-                status: 'PENDING',
-                packageActualWeight: null, packageLength: null, packageWidth: null,
-                packageHeight: null, packageBillingWeight: null,
+          if (!ex) throw new NotFoundException('异常记录不存在');
+          assertWarehouseAccess(ex.outboundOrder.warehouseId);
+          if (ex.status !== 'OPEN') throw new StaleStateException('该异常已被处理，请刷新页面。');
+
+          const stage = ex.stage || 'PRE_SHIP';
+          if (stage === 'PRE_SHIP' && action !== 'RETRY' && action !== 'CANCEL') {
+            throw new BadRequestException('发运前异常仅支持重试（RETRY）或取消订单（CANCEL）');
+          }
+          if (
+            stage === 'POST_SHIP' &&
+            action !== 'RESUME_SHIPPED' &&
+            action !== 'CLAIM_CLOSED' &&
+            action !== 'CREATE_RETURN'
+          ) {
+            throw new BadRequestException(
+              '发运后异常仅支持恢复在途（RESUME_SHIPPED）、理赔结案（CLAIM_CLOSED）或转退货单（CREATE_RETURN）',
+            );
+          }
+
+          const order = ex.outboundOrder;
+          let orderStatus = order.status;
+          let returnOrder: { id: string; returnNo: string } | null = null;
+          const now = new Date();
+
+          // Atomically claim the OPEN exception row first so concurrent resolutions serialize
+          // and at most one caller can mutate the order or create a ReturnOrder.
+          const claimedEx = await tx.outboundException.updateMany({
+            where: { id: exceptionId, status: 'OPEN' },
+            data: {
+              status: 'RESOLVED',
+              resolutionAction: action,
+              resolution,
+              resolvedAt: now,
+              resolvedBy: actor.email ?? actor.sub ?? null,
+              claimAmount,
+            },
+          });
+          if (claimedEx.count === 0) {
+            throw new StaleStateException('该异常已被处理，请刷新页面。');
+          }
+
+          if (stage === 'PRE_SHIP') {
+            if (order.status === 'CANCELLED') {
+              if (action === 'RETRY') throw new StaleStateException('该订单已被取消，无法重试。请刷新页面。');
+            } else if (order.status !== 'EXCEPTION') {
+              throw new StaleStateException(
+                `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，不在异常中。请刷新页面。`,
+              );
+            } else {
+              orderStatus = action === 'RETRY' ? 'PENDING' : 'CANCELLED';
+              assertTransition(order.status, orderStatus, OUTBOUND_TRANSITIONS, '出库单');
+              if (action === 'RETRY') {
+                await tx.outboundItem.updateMany({
+                  where: { outboundOrderId: order.id },
+                  data: { pickedQty: 0, packedQty: 0 },
+                });
               }
-            : { status: 'CANCELLED' },
+              const claimedOrd = await tx.outboundOrder.updateMany({
+                where: { id: order.id, status: 'EXCEPTION' },
+                data:
+                  action === 'RETRY'
+                    ? {
+                        status: 'PENDING',
+                        packageActualWeight: null,
+                        packageLength: null,
+                        packageWidth: null,
+                        packageHeight: null,
+                        packageBillingWeight: null,
+                        allocatedAt: null,
+                        pickingStartedAt: null,
+                        pickedAt: null,
+                        packingStartedAt: null,
+                        packedAt: null,
+                      }
+                    : { status: 'CANCELLED', cancelledAt: now },
+              });
+              if (claimedOrd.count === 0) {
+                const latestOrd = await tx.outboundOrder.findUnique({
+                  where: { id: order.id },
+                  select: { status: true },
+                });
+                throw new StaleStateException(
+                  `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, latestOrd?.status ?? order.status)}」，不在异常中。请刷新页面。`,
+                );
+              }
+            }
+
+            const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: order.id } });
+            if (memberships.length) {
+              await tx.waveOrder.deleteMany({ where: { outboundOrderId: order.id } });
+              await tx.wave.updateMany({
+                where: { id: { in: memberships.map((m: { waveId: string }) => m.waveId) } },
+                data: { orderCount: { decrement: 1 } },
+              });
+            }
+          } else {
+            // POST_SHIP
+            if (order.status !== 'EXCEPTION') {
+              throw new StaleStateException(
+                `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, order.status)}」，不在异常中。请刷新页面。`,
+              );
+            }
+            orderStatus = action === 'RESUME_SHIPPED' ? 'SHIPPED' : 'SIGNED';
+            assertTransition(order.status, orderStatus, OUTBOUND_TRANSITIONS, '出库单');
+
+            const claimedPostOrd = await tx.outboundOrder.updateMany({
+              where: { id: order.id, status: 'EXCEPTION' },
+              data:
+                action === 'RESUME_SHIPPED'
+                  ? { status: 'SHIPPED' }
+                  : { status: 'SIGNED', signedAt: now },
+            });
+            if (claimedPostOrd.count === 0) {
+              const latestOrd = await tx.outboundOrder.findUnique({
+                where: { id: order.id },
+                select: { status: true },
+              });
+              throw new StaleStateException(
+                `订单当前状态为「${statusLabel(OUTBOUND_TRANSITIONS, latestOrd?.status ?? order.status)}」，不在异常中。请刷新页面。`,
+              );
+            }
+
+            if (action === 'CREATE_RETURN') {
+              const prefix = dailyPrefix('RTN');
+              const lastRet = await tx.returnOrder.findFirst({
+                where: { returnNo: { startsWith: prefix } },
+                orderBy: { returnNo: 'desc' },
+                select: { returnNo: true },
+              });
+              const returnNo = nextDocNo(prefix, lastRet?.returnNo ?? null);
+              const expectedQty = order.items.reduce((s, i) => s + i.requiredQty, 0);
+              const createdRet = await tx.returnOrder.create({
+                data: {
+                  returnNo,
+                  warehouseId: order.warehouseId,
+                  customerId: order.customerId,
+                  outboundOrderId: order.id,
+                  originalOrderNo: order.orderNo,
+                  carrier: order.carrier,
+                  trackingNo: order.trackingNo,
+                  reason: resolution || ex.reason || ex.type,
+                  status: 'EXPECTED',
+                  expectedQty,
+                  createdBy: actor.email ?? actor.sub ?? null,
+                  items: {
+                    create: order.items.map((i) => ({
+                      productId: i.productId,
+                      expectedQty: i.requiredQty,
+                    })),
+                  },
+                },
+              });
+              returnOrder = { id: createdRet.id, returnNo: createdRet.returnNo };
+              await this.opLog.log(
+                {
+                  entityType: 'RETURN_ORDER',
+                  entityId: createdRet.id,
+                  action: 'CREATE',
+                  beforeData: {},
+                  afterData: {
+                    returnNo,
+                    outboundOrderId: order.id,
+                    originalOrderNo: order.orderNo,
+                    status: 'EXPECTED',
+                    expectedQty,
+                  },
+                  description: `发运后异常 ${ex.exceptionNo} 转生成退货单 ${returnNo}（原单 ${order.orderNo}）`,
+                  operatorId: actor.sub,
+                },
+                tx,
+              );
+            }
+          }
+
+          const updated = await tx.outboundException.findUniqueOrThrow({
+            where: { id: exceptionId },
+          });
+
+          const actionLabels: Record<string, string> = {
+            RETRY: '重试',
+            CANCEL: '取消订单',
+            RESUME_SHIPPED: '恢复在途',
+            CLAIM_CLOSED: '理赔结案',
+            CREATE_RETURN: '转退货单',
+          };
+          const actionLabel = actionLabels[action] ?? action;
+
+          await this.opLog.log(
+            {
+              entityType: 'OUTBOUND_EXCEPTION',
+              entityId: exceptionId,
+              action: 'RESOLVE',
+              beforeData: { status: 'OPEN', stage },
+              afterData: {
+                status: 'RESOLVED',
+                stage,
+                action,
+                resolution,
+                claimAmount,
+                returnNo: returnOrder?.returnNo ?? null,
+              },
+              description: `异常 ${ex.exceptionNo}（出库单 ${order.orderNo}）已处理：${actionLabel}${claimAmount !== null ? `，理赔 ${claimAmount}` : ''}${resolution ? `，${resolution}` : ''}`,
+              operatorId: actor.sub,
+            },
+            tx,
+          );
+          if (orderStatus !== order.status) {
+            await this.opLog.log(
+              {
+                entityType: 'OUTBOUND_ORDER',
+                entityId: order.id,
+                action: action === 'RETRY' ? 'EXCEPTION_RETRY' : action === 'CANCEL' ? 'CANCEL' : action,
+                beforeData: { status: order.status },
+                afterData: {
+                  status: orderStatus,
+                  stage,
+                  action,
+                  resolution,
+                  claimAmount,
+                  exceptionNo: ex.exceptionNo,
+                  returnNo: returnOrder?.returnNo ?? null,
+                },
+                description: `出库单 ${order.orderNo} 异常处理：${actionLabel}`,
+                operatorId: actor.sub,
+              },
+              tx,
+            );
+          }
+
+          return {
+            id: updated.id,
+            exceptionNo: updated.exceptionNo,
+            orderNo: order.orderNo,
+            stage,
+            type: updated.type,
+            reason: updated.reason,
+            status: updated.status,
+            resolutionAction: updated.resolutionAction,
+            resolution: updated.resolution,
+            resolvedAt: updated.resolvedAt,
+            resolvedBy: updated.resolvedBy,
+            claimAmount: claimAmount,
+            orderStatus,
+            returnOrderId: returnOrder?.id ?? null,
+            returnNo: returnOrder?.returnNo ?? null,
+            createdAt: updated.createdAt,
+          };
         });
+      } catch (e) {
+        if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;
+        throw e;
       }
+    }
 
-      const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: order.id } });
-      if (memberships.length) {
-        await tx.waveOrder.deleteMany({ where: { outboundOrderId: order.id } });
-        await tx.wave.updateMany({
-          where: { id: { in: memberships.map((m: { waveId: string }) => m.waveId) } },
-          data: { orderCount: { decrement: 1 } },
-        });
-      }
-
-      const updated = await tx.outboundException.update({
-        where: { id: exceptionId },
-        data: { status: 'RESOLVED' },
-      });
-
-      const actionLabel = action === 'RETRY' ? '重试' : '取消订单';
-      await this.opLog.log(
-        {
-          entityType: 'OUTBOUND_EXCEPTION', entityId: exceptionId, action: 'RESOLVE',
-          beforeData: { status: 'OPEN' },
-          afterData: { status: 'RESOLVED', action, resolution },
-          description: `异常 ${ex.exceptionNo}（出库单 ${order.orderNo}）已处理：${actionLabel}${resolution ? `，${resolution}` : ''}`,
-          operatorId: actor.sub,
-        },
-        tx,
-      );
-      if (orderStatus !== order.status) {
-        await this.opLog.log(
-          {
-            entityType: 'OUTBOUND_ORDER', entityId: order.id,
-            action: action === 'RETRY' ? 'EXCEPTION_RETRY' : 'CANCEL',
-            beforeData: { status: order.status },
-            afterData: { status: orderStatus, action, resolution, exceptionNo: ex.exceptionNo },
-            description: `出库单 ${order.orderNo} 异常处理：${actionLabel}`,
-            operatorId: actor.sub,
-          },
-          tx,
-        );
-      }
-
-      return {
-        id: updated.id,
-        exceptionNo: updated.exceptionNo,
-        orderNo: order.orderNo,
-        type: updated.type,
-        reason: updated.reason,
-        status: updated.status,
-        orderStatus,
-        createdAt: updated.createdAt,
-      };
-    });
+    throw new BadRequestException('生成退货单号冲突，请重试');
   }
 
   // ─── Helper ─────────────────────────────────────────────────────────
@@ -941,28 +1640,27 @@ export class OutboundOrdersService {
 
     for (const item of items) {
       for (const alloc of item.allocations) {
-        const inv = await tx.inventory.findUnique({ where: { id: alloc.inventoryId } });
-        if (inv) {
-          // frozen → available (totalQty unchanged: stock never left the building)
-          await tx.inventory.update({
-            where: { id: inv.id },
-            data: {
-              frozenQty: inv.frozenQty - alloc.qty,
-              availableQty: inv.availableQty + alloc.qty,
-            },
-          });
+        const released = await tx.inventory.updateMany({
+          where: { id: alloc.inventoryId, frozenQty: { gte: alloc.qty } },
+          data: {
+            frozenQty: { decrement: alloc.qty },
+            availableQty: { increment: alloc.qty },
+          },
+        });
+        if (released.count > 0) {
+          const postInv = await tx.inventory.findUniqueOrThrow({ where: { id: alloc.inventoryId } });
 
           await this.invTx.record(
             {
-              warehouseId: inv.warehouseId,
-              customerId: inv.customerId,
-              productId: inv.productId,
-              locationId: inv.locationId,
-              batchNo: inv.batchNo ?? undefined,
+              warehouseId: postInv.warehouseId,
+              customerId: postInv.customerId,
+              productId: postInv.productId,
+              locationId: postInv.locationId,
+              batchNo: postInv.batchNo ?? undefined,
               type: 'UNFREEZE',
-              qtyBefore: inv.availableQty,
+              qtyBefore: postInv.availableQty - alloc.qty,
               qtyChange: alloc.qty,
-              qtyAfter: inv.availableQty + alloc.qty,
+              qtyAfter: postInv.availableQty,
               refType: 'OUTBOUND_ORDER',
               refId: order.id,
               refNo: order.orderNo,
@@ -980,6 +1678,7 @@ export class OutboundOrdersService {
   private async findOrThrow(id: string) {
     const order = await this.prisma.outboundOrder.findUnique({ where: { id } });
     if (!order) throw new NotFoundException('出库单不存在');
+    assertWarehouseAccess(order.warehouseId);
     return order;
   }
 }

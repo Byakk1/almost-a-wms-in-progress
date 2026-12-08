@@ -9,7 +9,7 @@ import { Type } from 'class-transformer';
  * Each one maps to exactly one warning the engine raises; the engine refuses to
  * clear a flag that was not explicitly confirmed (PRD §10 decision 2 / §5.2).
  */
-export const CONFIRMATION_CODES = ['EXPORT_ZERO_RATED', 'TAX_REVIEW_ACCEPTED'] as const;
+export const CONFIRMATION_CODES = ['EXPORT_ZERO_RATED', 'TAX_REVIEW_ACCEPTED', 'STORAGE_GAPS_ACCEPTED'] as const;
 export type ConfirmationCode = (typeof CONFIRMATION_CODES)[number];
 
 /** A carrier-invoiced amount for a PASS_THROUGH surcharge (e.g. FUEL). */
@@ -66,7 +66,7 @@ export class ListBillsQueryDto {
   @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: '账期格式应为 YYYY-MM（period）' })
   period?: string;
 
-  @IsOptional() @IsIn(['unpaid', 'paid']) status?: 'unpaid' | 'paid';
+  @IsOptional() @IsIn(['unpaid', 'partially_paid', 'paid']) status?: 'unpaid' | 'partially_paid' | 'paid';
 
   /** Query strings arrive as text; parsed in the service. */
   @IsOptional() @IsIn(['true', 'false']) isProvisional?: 'true' | 'false';

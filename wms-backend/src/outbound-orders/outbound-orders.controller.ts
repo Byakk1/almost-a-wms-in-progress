@@ -5,9 +5,11 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { BulkImportOutboundDto } from './dto/bulk-import-outbound.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
+import { PackOutboundItemDto } from './dto/pack-outbound-item.dto';
 import { CompletePackingDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
+import { MarkExceptionDto } from './dto/mark-exception.dto';
 import type { Actor } from '../users/users.service';
 
 @Controller()
@@ -23,8 +25,9 @@ export class OutboundOrdersController {
     @Query('pageSize') pageSize?: number,
     @Query('status') status?: string,
     @Query('channel') channel?: string,
+    @Query('trackingNo') trackingNo?: string,
   ) {
-    const result = await this.svc.list({ page, pageSize, status, channel });
+    const result = await this.svc.list({ page, pageSize, status, channel, trackingNo });
     return ok(result.data, result.pagination);
   }
 
@@ -107,7 +110,7 @@ export class OutboundOrdersController {
   @Post('outbound-orders/:id/pack')
   async pack(
     @Param('id') id: string,
-    @Body() body: { sku: string; qty: number; boxNo?: string },
+    @Body() body: PackOutboundItemDto,
   ) {
     return ok(await this.svc.pack(id, body));
   }
@@ -142,7 +145,7 @@ export class OutboundOrdersController {
   @Post('outbound-orders/:id/exception')
   async markException(
     @Param('id') id: string,
-    @Body() body: { type: string; reason?: string },
+    @Body() body: MarkExceptionDto,
   ) {
     return ok(await this.svc.markException(id, body));
   }

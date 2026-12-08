@@ -1,0 +1,344 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { InventoryTransactionService } from '../common/inventory-transaction.service';
+import { OperationLogService } from '../common/operation-log.service';
+import { dailyPrefix, nextDocNo } from '../common/doc-no';
+import { assertTransition, REPLENISHMENT_TRANSITIONS } from '../common/state-machine';
+import {
+  assertWarehouseAccess,
+  NO_WAREHOUSE_SENTINEL,
+  resolveScopedWarehouseForWrite,
+  scopedWarehouseId,
+} from '../common/warehouse-scope';
+import { ExecuteReplenishmentDto, ScanReplenishmentDto } from './dto/replenishment.dto';
+
+/**
+ * P2-06: Dynamic Pick/Storage Replenishment.
+ * Scans PICK bins below `minQty`, pairs them with FEFO/FIFO STORAGE bins holding
+ * the same SKU/customer, and executes atomic bin-to-bin inventory transfers with
+ * paired REPLENISH_OUT / REPLENISH_IN ledger entries.
+ */
+@Injectable()
+export class ReplenishmentService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly invTx: InventoryTransactionService,
+    private readonly opLog: OperationLogService,
+  ) {}
+
+  async list(query: { page?: number; pageSize?: number; status?: string }) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) {
+      return { data: [], pagination: { page, pageSize, total: 0 } };
+    }
+    const where: any = {};
+    if (wh) where.warehouseId = wh;
+    if (query.status?.trim()) where.status = query.status.trim();
+
+    const [rows, total] = await Promise.all([
+      this.prisma.replenishmentTask.findMany({
+        where,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          warehouse: { select: { code: true, name: true } },
+          product: { select: { sku: true, name: true } },
+          customer: { select: { code: true, name: true } },
+          fromLocation: { select: { code: true, zone: true, locationType: true } },
+          toLocation: { select: { code: true, zone: true, locationType: true, minQty: true, maxQty: true } },
+        },
+      }),
+      this.prisma.replenishmentTask.count({ where }),
+    ]);
+
+    return { data: rows, pagination: { page, pageSize, total } };
+  }
+
+  /** Scan PICK locations below minQty and create replenishment tasks from STORAGE bins. */
+  async scanAndGenerate(dto: ScanReplenishmentDto, actor?: { sub?: string }) {
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId);
+    const pickLocations = await this.prisma.location.findMany({
+      where: {
+        ...(warehouseId ? { warehouseId } : {}),
+        locationType: 'PICK',
+        status: { not: 'DISABLED' },
+        minQty: { gt: 0 },
+      },
+      orderBy: [{ pickSeq: 'asc' }, { code: 'asc' }],
+    });
+
+    const created: any[] = [];
+    for (const pickLoc of pickLocations) {
+      const targetMax = Math.max(pickLoc.maxQty, pickLoc.minQty);
+      const pickStock = await this.prisma.inventory.findMany({
+        where: { locationId: pickLoc.id, inventoryStatus: 'QUALIFIED' },
+      });
+
+      // Group pick bin stock by (productId, customerId); if empty pick bin, skip unless product known
+      if (pickStock.length === 0) continue;
+      const bySku = new Map<string, { productId: string; customerId: string; qty: number }>();
+      for (const s of pickStock) {
+        const k = `${s.productId}@@${s.customerId}`;
+        const cur = bySku.get(k) ?? { productId: s.productId, customerId: s.customerId, qty: 0 };
+        cur.qty += s.availableQty;
+        bySku.set(k, cur);
+      }
+
+      for (const item of bySku.values()) {
+        if (item.qty >= pickLoc.minQty) continue;
+        const needed = targetMax - item.qty;
+        if (needed <= 0) continue;
+
+        const existingOpen = await this.prisma.replenishmentTask.findFirst({
+          where: {
+            warehouseId: pickLoc.warehouseId,
+            toLocationId: pickLoc.id,
+            productId: item.productId,
+            status: { in: ['PENDING', 'IN_PROGRESS'] },
+          },
+        });
+        if (existingOpen) continue;
+
+        // Find FEFO/FIFO STORAGE bin with available QUALIFIED stock for the same SKU & customer
+        const storageInv = await this.prisma.inventory.findFirst({
+          where: {
+            warehouseId: pickLoc.warehouseId,
+            productId: item.productId,
+            customerId: item.customerId,
+            inventoryStatus: 'QUALIFIED',
+            availableQty: { gt: 0 },
+            location: { locationType: 'STORAGE', status: { not: 'DISABLED' } },
+          },
+          orderBy: [
+            { expiryDate: { sort: 'asc', nulls: 'last' } },
+            { inboundDate: 'asc' },
+            { createdAt: 'asc' },
+          ],
+          include: { location: true },
+        });
+        if (!storageInv) continue;
+
+        const requestedQty = Math.min(needed, storageInv.availableQty);
+        const task = await this.prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('replenish_task_no'))`;
+          const prefix = dailyPrefix('RP');
+          const last = await tx.replenishmentTask.findFirst({
+            where: { taskNo: { startsWith: prefix } },
+            orderBy: { taskNo: 'desc' },
+            select: { taskNo: true },
+          });
+          const taskNo = nextDocNo(prefix, last?.taskNo ?? null);
+          const row = await tx.replenishmentTask.create({
+            data: {
+              taskNo,
+              warehouseId: pickLoc.warehouseId,
+              productId: item.productId,
+              customerId: item.customerId,
+              fromLocationId: storageInv.locationId,
+              toLocationId: pickLoc.id,
+              requestedQty,
+              status: 'PENDING',
+              triggerReason: `拣货位 ${pickLoc.code} 可用 ${item.qty} < 下限 ${pickLoc.minQty}（目标 ${targetMax}）`,
+              operatorId: actor?.sub ?? null,
+            },
+          });
+          await this.opLog.log(
+            {
+              entityType: 'REPLENISHMENT_TASK',
+              entityId: row.id,
+              action: 'CREATE',
+              afterData: { taskNo, from: storageInv.location.code, to: pickLoc.code, requestedQty },
+              description: `自动生成补货任务 ${taskNo}：${storageInv.location.code} → ${pickLoc.code} × ${requestedQty}`,
+              operatorId: actor?.sub,
+            },
+            tx,
+          );
+          return row;
+        });
+        created.push(task);
+      }
+    }
+
+    return { scannedPickLocations: pickLocations.length, createdCount: created.length, tasks: created };
+  }
+
+  /** Atomically execute a replenishment transfer from STORAGE bin to PICK bin. */
+  async execute(id: string, body: ExecuteReplenishmentDto, actor?: { sub?: string }) {
+    return this.prisma.$transaction(async (tx) => {
+      const task = await tx.replenishmentTask.findUnique({
+        where: { id },
+        include: { fromLocation: true, toLocation: true, product: true },
+      });
+      if (!task) throw new NotFoundException('补货任务不存在');
+      assertWarehouseAccess(task.warehouseId);
+      assertTransition(task.status, 'COMPLETED', REPLENISHMENT_TRANSITIONS, '补货任务');
+
+      const qty = body.movedQty ?? task.requestedQty;
+      if (!Number.isInteger(qty) || qty < 1 || qty > task.requestedQty) {
+        throw new BadRequestException(`补货数量必须为 1–${task.requestedQty} 的整数`);
+      }
+
+      const claimed = await tx.replenishmentTask.updateMany({
+        where: { id, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+        data: { status: 'COMPLETED', movedQty: qty, completedAt: new Date(), operatorId: actor?.sub ?? null },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.replenishmentTask.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? task.status, 'COMPLETED', REPLENISHMENT_TRANSITIONS, '补货任务');
+      }
+
+      const source = await tx.inventory.findFirst({
+        where: {
+          warehouseId: task.warehouseId,
+          productId: task.productId,
+          customerId: task.customerId,
+          locationId: task.fromLocationId,
+          inventoryStatus: 'QUALIFIED',
+          availableQty: { gte: qty },
+        },
+        orderBy: [{ expiryDate: { sort: 'asc', nulls: 'last' } }, { inboundDate: 'asc' }],
+      });
+      if (!source) {
+        throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存不足 ${qty}`);
+      }
+
+      const dec = await tx.inventory.updateMany({
+        where: { id: source.id, availableQty: { gte: qty }, totalQty: { gte: qty } },
+        data: { availableQty: { decrement: qty }, totalQty: { decrement: qty } },
+      });
+      if (dec.count === 0) {
+        throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存并发变更，请重试`);
+      }
+      const postSource = await tx.inventory.findUniqueOrThrow({ where: { id: source.id } });
+
+      // Move into destination PICK bin (preserving storageType, inboundDate, expiryDate, batchNo)
+      const destExisting = await tx.inventory.findFirst({
+        where: {
+          warehouseId: task.warehouseId,
+          productId: task.productId,
+          customerId: task.customerId,
+          locationId: task.toLocationId,
+          inventoryStatus: 'QUALIFIED',
+          storageType: source.storageType,
+          batchNo: source.batchNo,
+        },
+      });
+      let postDest;
+      if (destExisting) {
+        postDest = await tx.inventory.update({
+          where: { id: destExisting.id },
+          data: { availableQty: { increment: qty }, totalQty: { increment: qty } },
+        });
+      } else {
+        postDest = await tx.inventory.create({
+          data: {
+            warehouseId: task.warehouseId,
+            customerId: task.customerId,
+            productId: task.productId,
+            locationId: task.toLocationId,
+            batchNo: source.batchNo,
+            availableQty: qty,
+            totalQty: qty,
+            inboundDate: source.inboundDate ?? new Date(),
+            expiryDate: source.expiryDate,
+            storageType: source.storageType,
+            inventoryStatus: 'QUALIFIED',
+          },
+        });
+      }
+
+      await tx.location.update({ where: { id: task.toLocationId }, data: { status: 'OCCUPIED' } });
+      const remainingAtSource = await tx.inventory.aggregate({
+        where: { locationId: task.fromLocationId },
+        _sum: { totalQty: true },
+      });
+      if ((remainingAtSource._sum.totalQty ?? 0) === 0) {
+        await tx.location.update({ where: { id: task.fromLocationId }, data: { status: 'EMPTY' } });
+      }
+
+      await this.invTx.record(
+        {
+          warehouseId: task.warehouseId,
+          customerId: task.customerId,
+          productId: task.productId,
+          locationId: task.fromLocationId,
+          batchNo: source.batchNo ?? undefined,
+          type: 'TRANSFER',
+          qtyBefore: postSource.availableQty + qty,
+          qtyChange: -qty,
+          qtyAfter: postSource.availableQty,
+          refType: 'REPLENISHMENT_TASK',
+          refId: task.id,
+          refNo: task.taskNo,
+          reason: `补货移出至 ${task.toLocation.code}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      await this.invTx.record(
+        {
+          warehouseId: task.warehouseId,
+          customerId: task.customerId,
+          productId: task.productId,
+          locationId: task.toLocationId,
+          batchNo: source.batchNo ?? undefined,
+          type: 'TRANSFER',
+          qtyBefore: postDest.availableQty - qty,
+          qtyChange: qty,
+          qtyAfter: postDest.availableQty,
+          refType: 'REPLENISHMENT_TASK',
+          refId: task.id,
+          refNo: task.taskNo,
+          reason: `补货移入自 ${task.fromLocation.code}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      await this.opLog.log(
+        {
+          entityType: 'REPLENISHMENT_TASK',
+          entityId: task.id,
+          action: 'COMPLETE',
+          afterData: { taskNo: task.taskNo, movedQty: qty, from: task.fromLocation.code, to: task.toLocation.code },
+          description: `完成补货任务 ${task.taskNo}：${task.product.sku} × ${qty}（${task.fromLocation.code} → ${task.toLocation.code}）`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return tx.replenishmentTask.findUniqueOrThrow({ where: { id } });
+    });
+  }
+
+  async cancel(id: string, actor?: { sub?: string }) {
+    return this.prisma.$transaction(async (tx) => {
+      const task = await tx.replenishmentTask.findUnique({ where: { id } });
+      if (!task) throw new NotFoundException('补货任务不存在');
+      assertWarehouseAccess(task.warehouseId);
+      assertTransition(task.status, 'CANCELLED', REPLENISHMENT_TRANSITIONS, '补货任务');
+      const claimed = await tx.replenishmentTask.updateMany({
+        where: { id, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+        data: { status: 'CANCELLED' },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.replenishmentTask.findUnique({ where: { id }, select: { status: true } });
+        assertTransition(latest?.status ?? task.status, 'CANCELLED', REPLENISHMENT_TRANSITIONS, '补货任务');
+      }
+      await this.opLog.log(
+        {
+          entityType: 'REPLENISHMENT_TASK',
+          entityId: id,
+          action: 'CANCEL',
+          description: `取消补货任务 ${task.taskNo}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      return tx.replenishmentTask.findUniqueOrThrow({ where: { id } });
+    });
+  }
+}

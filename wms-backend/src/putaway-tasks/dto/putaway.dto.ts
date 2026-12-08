@@ -1,13 +1,14 @@
-import { IsInt, IsNotEmpty, IsString, Min } from 'class-validator';
+import { IsBoolean, IsInt, IsNotEmpty, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 
 /**
  * Body for PUT /putaway-tasks/:id/putaway — shelve a task's goods at one bin.
  *
- * `qty` is a confirmation, not an instruction: the service refuses anything other
- * than the task's own quantity (what was received). The checks here only reject
- * malformed input early; the service repeats them because scripts and jobs call it
- * without passing through the ValidationPipe.
+ * By default (`allowDiff` omitted or false), `qty` is a confirmation and the
+ * service refuses anything other than the task's own quantity (`task.qty >= 1`).
+ * When `allowDiff: true` is passed with `qty !== task.qty`, `diffReason` is
+ * required and the service opens an ExceptionCase (`PUTAWAY_TASK` /
+ * `QUANTITY_MISMATCH`) inside the same transaction.
  */
 export class PutawayDto {
   @IsString()
@@ -16,6 +17,22 @@ export class PutawayDto {
 
   @Type(() => Number)
   @IsInt({ message: '上架数量必须为整数' })
-  @Min(1, { message: '上架数量必须 ≥ 1' })
+  @Min(0, { message: '上架数量必须 ≥ 0' })
   qty!: number;
+
+  @IsOptional()
+  @IsBoolean()
+  allowDiff?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500, { message: '差异原因不能超过 500 字' })
+  diffReason?: string;
+}
+
+export class ResolvePutawayDiffDto {
+  @IsString()
+  @IsNotEmpty({ message: '平账备注不能为空（resolution）' })
+  @MaxLength(500, { message: '平账备注不能超过 500 字' })
+  resolution!: string;
 }
