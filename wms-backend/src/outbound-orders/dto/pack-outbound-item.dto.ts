@@ -1,9 +1,9 @@
 import { Type } from 'class-transformer';
-import { IsInt, IsNotEmpty, IsOptional, IsString, Min } from 'class-validator';
+import { IsArray, IsInt, IsNotEmpty, IsOptional, IsString, Min } from 'class-validator';
 
 /**
  * Body for POST /outbound-orders/:id/pack — records that `qty` units of `sku` were
- * packed for this order (optionally naming a carton `boxNo`).
+ * packed for this order (optionally naming a carton `boxNo` and binding `serialNos`).
  */
 export class PackOutboundItemDto {
   @IsString()
@@ -18,4 +18,9 @@ export class PackOutboundItemDto {
   @IsOptional()
   @IsString()
   boxNo?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  serialNos?: string[];
 }

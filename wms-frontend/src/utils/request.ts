@@ -12,8 +12,16 @@ const request = axios.create({
 // Single-flight refresh state so concurrent 401 responses share one /auth/refresh call.
 let refreshPromise: Promise<string | null> | null = null;
 let lastExpiredToastAt = 0;
+let lastServerErrorToastAt = 0;
 let lastRoleSyncAt = 0;
 let roleSyncInFlight = false;
+
+function showThrottledServerError(text: string) {
+  const now = Date.now();
+  if (now - lastServerErrorToastAt < 4000) return;
+  lastServerErrorToastAt = now;
+  message.error({ key: 'v4-global-server-error', content: text });
+}
 
 function syncProfileOnForbidden() {
   const now = Date.now();
@@ -174,7 +182,9 @@ request.interceptors.response.use(
           message.error(serverMessage(error) ?? 'Resource not found.');
           break;
         case 500:
-          message.error('Internal Server Error. Please contact support.');
+          showThrottledServerError(
+            serverMessage(error) ?? 'Backend service unavailable or server error (500). Please check API server.'
+          );
           break;
         case 400:
         case 409:
@@ -182,12 +192,12 @@ request.interceptors.response.use(
           message.error(serverMessage(error) ?? `Request Failed: ${error.message}`);
           break;
         default:
-          message.error(`Request Failed: ${error.message}`);
+          showThrottledServerError(`Request Failed: ${error.message}`);
       }
     } else if (error.request) {
-      message.error('Network Error. Please check your connection.');
+      showThrottledServerError('Network Error. Please check your connection.');
     } else {
-      message.error(`Error: ${error.message}`);
+      showThrottledServerError(`Error: ${error.message}`);
     }
     return Promise.reject(error);
   }

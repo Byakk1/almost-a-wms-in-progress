@@ -1,18 +1,21 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type UiVersion = 'modern' | 'legacy';
 export type ThemeMode = 'light' | 'dark';
+export type LocaleMode = 'en' | 'zh';
+export type WorkspaceMode = 'floor' | 'ops';
 
 interface UiState {
-  uiVersion: UiVersion;
   themeMode: ThemeMode;
+  locale: LocaleMode;
+  workspaceMode: WorkspaceMode;
   sidebarCollapsed: boolean;
   selectedWarehouse: string;
-  setUiVersion: (version: UiVersion) => void;
-  toggleUiVersion: () => void;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeMode: () => void;
+  setLocale: (locale: LocaleMode) => void;
+  toggleLocale: () => void;
+  setWorkspaceMode: (mode: WorkspaceMode) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebarCollapsed: () => void;
   setSelectedWarehouse: (code: string) => void;
@@ -21,18 +24,21 @@ interface UiState {
 export const useUiStore = create<UiState>()(
   persist(
     (set, get) => ({
-      uiVersion: 'modern',
-      themeMode: 'dark',
+      themeMode: 'light',
+      locale: 'en',
+      workspaceMode: 'ops',
       sidebarCollapsed: false,
       selectedWarehouse: '',
-
-      setUiVersion: (uiVersion) => set({ uiVersion }),
-      toggleUiVersion: () =>
-        set({ uiVersion: get().uiVersion === 'modern' ? 'legacy' : 'modern' }),
 
       setThemeMode: (themeMode) => set({ themeMode }),
       toggleThemeMode: () =>
         set({ themeMode: get().themeMode === 'light' ? 'dark' : 'light' }),
+
+      setLocale: (locale) => set({ locale }),
+      toggleLocale: () =>
+        set({ locale: get().locale === 'en' ? 'zh' : 'en' }),
+
+      setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
 
       setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
       toggleSidebarCollapsed: () =>
@@ -41,7 +47,7 @@ export const useUiStore = create<UiState>()(
       setSelectedWarehouse: (selectedWarehouse) => set({ selectedWarehouse }),
     }),
     {
-      name: 'cherry-wms-ui-preferences',
+      name: 'cherry-wms-v4-preferences',
     }
   )
 );

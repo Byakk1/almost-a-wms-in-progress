@@ -1,6 +1,12 @@
 import React from 'react';
 import { Modal } from 'antd';
-import { UploadOutlined, RocketOutlined, SwapOutlined } from '@ant-design/icons';
+import {
+  IconInbound,
+  IconOutbound,
+  IconPda,
+  IconWarehouse,
+} from '../v4/V4Icons';
+import { useI18n } from '../../i18n';
 
 export interface QuickOrderModalProps {
   readonly open: boolean;
@@ -8,71 +14,81 @@ export interface QuickOrderModalProps {
   readonly onNavigate: (path: string, title: string) => void;
 }
 
-const QUICK_ENTRY_OPTIONS = [
-  {
-    path: '/inbound/receiving/add',
-    title: '收货操作台',
-    subtitle: '创建 ASN 入库预报或现场扫码收货登记',
-    badge: 'INBOUND',
-    icon: <UploadOutlined />,
-  },
-  {
-    path: '/outbound/wave',
-    title: '波次管理',
-    subtitle: '新建出库拣货波次并分配至作业通道',
-    badge: 'OUTBOUND',
-    icon: <RocketOutlined />,
-  },
-  {
-    path: '/transit/list',
-    title: '中转单列表',
-    subtitle: '创建跨仓调拨或集货中转单据',
-    badge: 'TRANSIT',
-    icon: <SwapOutlined />,
-  },
-] as const;
-
 export const QuickOrderModal: React.FC<QuickOrderModalProps> = ({
   open,
   onClose,
   onNavigate,
 }) => {
+  const { tr } = useI18n();
+
+  const shortcuts = [
+    {
+      key: 'receiving',
+      path: '/inbound/receiving',
+      title: tr('Create Receiving Order', '新建入库收货单'),
+      desc: tr('Schedule ASN inbound arrival & dock receipt', '登记入库预约单并执行收货核验'),
+      icon: <IconInbound size={22} />,
+    },
+    {
+      key: 'outbound',
+      path: '/outbound/picking',
+      title: tr('Create Outbound Order', '新建出库发货单'),
+      desc: tr('Create or bulk-import customer fulfillment orders', '手工新建或批量导入出库订单'),
+      icon: <IconOutbound size={22} />,
+    },
+    {
+      key: 'wave',
+      path: '/outbound/wave',
+      title: tr('Release Picking Wave', '生成拣货波次'),
+      desc: tr('Batch orders into optimized warehouse waves', '按承运商与库区汇总生成波次'),
+      icon: <IconWarehouse size={22} />,
+    },
+    {
+      key: 'pda',
+      path: '/pda',
+      title: tr('Launch PDA Scanner', '打开 PDA 扫码作业台'),
+      desc: tr('Handheld barcode scan for pick, putaway & replenish', '进入手持终端库位条码扫码界面'),
+      icon: <IconPda size={22} />,
+    },
+  ];
+
   return (
     <Modal
       open={open}
       onCancel={onClose}
       footer={null}
-      title="新建入库 / 出库作业单"
-      width={480}
-      destroyOnHidden
+      width={540}
+      title={tr('Quick Warehouse Actions', '快捷仓储作业入口')}
+      destroyOnClose
     >
-      <div className="pt-2 space-y-2.5">
-        {QUICK_ENTRY_OPTIONS.map((opt) => (
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+        {shortcuts.map((item) => (
           <button
-            key={opt.path}
+            key={item.key}
             type="button"
             onClick={() => {
               onClose();
-              onNavigate(opt.path, opt.title);
+              onNavigate(item.path, item.title);
             }}
-            className="w-full text-left p-3.5 rounded-[6px] border border-wms-border-strong bg-wms-sunken hover:border-wms-accent hover:bg-wms-accent-tint transition-colors cursor-pointer flex items-center justify-between gap-3"
+            className="flex items-start gap-3.5 rounded-[18px] border border-v4-border bg-v4-elevated p-4 text-left transition-all hover:-translate-y-0.5 hover:border-v4-primary cursor-pointer"
           >
-            <div className="flex items-center gap-3 min-w-0">
-              <span className="h-9 w-9 rounded-[4px] bg-wms-accent text-white inline-flex items-center justify-center text-[16px] shrink-0">
-                {opt.icon}
-              </span>
-              <div className="min-w-0">
-                <div className="text-[14px] font-bold text-wms-ink">
-                  {opt.title}
-                </div>
-                <div className="text-[12px] text-wms-ink-secondary mt-0.5">
-                  {opt.subtitle}
-                </div>
+            <span
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
+              style={{
+                backgroundColor: 'var(--primary-tint)',
+                color: 'var(--primary)',
+              }}
+            >
+              {item.icon}
+            </span>
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-bold text-v4-heading">
+                {item.title}
+              </div>
+              <div className="mt-1 text-[11.5px] leading-snug text-v4-muted">
+                {item.desc}
               </div>
             </div>
-            <span className="wms-mono text-[10px] font-bold px-2 py-0.5 rounded-[3px] bg-wms-surface border border-wms-border text-wms-accent shrink-0">
-              {opt.badge}
-            </span>
           </button>
         ))}
       </div>

@@ -1,11 +1,6 @@
-@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Fira+Code:wght@400;500;600;700&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap");
 
-/* Tailwind v4. Preflight is intentionally NOT imported (antd ships its own
-   reset and the two fight) — this is the v4 equivalent of the old
-   `corePlugins: { preflight: false }`. There is deliberately no JS config:
-   v4 only reads one via an explicit `@config`, and the tokens below are the
-   single source of truth. Do not reintroduce tailwind.config.js.
-   Layer order follows import order: theme before utilities. */
+/* Tailwind v4 without Preflight so Ant Design Form/Modal/DatePicker primitives do not collide */
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 
@@ -14,958 +9,496 @@
 @source "../index.html";
 @source "./**/*.{js,ts,jsx,tsx}";
 
-/* Cherry design tokens. @theme both generates the utilities (bg-cherry-700,
-   text-ink-muted, rounded-lg ...) and emits plain CSS vars on :root, so the
-   hand-written antd overrides below can reference the same values. */
-@theme {
-  /* Brand ramp, derived from the exact brand red #E61B2B at step 500.
-     Measured on white: 500 = 4.61:1 (AA for text, little headroom),
-     600 = 6.04:1, 700 = 7.96:1. Steps 600/700 are the hover/pressed
-     states — the base is already near the AA floor, so interaction
-     states darken rather than lighten. */
-  --color-cherry-50: #fef3f4;
-  --color-cherry-100: #fde3e5;
-  --color-cherry-200: #fbc5c9;
-  --color-cherry-300: #f79aa1;
-  --color-cherry-400: #f05e6c;
-  --color-cherry-500: #e61b2b; /* BRAND — buttons, active state, highlights */
-  --color-cherry-600: #c41522; /* hover */
-  --color-cherry-700: #a2121c; /* pressed / active, dark chart stop */
-  --color-cherry-800: #851018;
-  --color-cherry-900: #6b0d14;
+/* ============================================================================
+   Cherry wms — V4 Minimalist SaaS Design System Tokens
+   - Light (Default): Warm Creamy Off-White #F5EFEA + Pure White #FFFFFF + Deep Navy #122E8A
+   - Dark:            Charcoal Black #1A1A1D + Elevated Dark #242429 + Sweet-Cool Pink #E6397C
+   ============================================================================ */
 
-  /* Semantic aliases */
-  --color-primary: var(--color-cherry-500);
-  --color-primary-hover: var(--color-cherry-600);
-  --color-primary-active: var(--color-cherry-700);
-  --color-on-primary: #ffffff;
-  --color-accent: var(--color-cherry-500);
+@theme inline {
+  --color-v4-canvas: var(--bg-canvas);
+  --color-v4-card: var(--bg-card);
+  --color-v4-elevated: var(--bg-elevated);
+  --color-v4-primary: var(--primary);
+  --color-v4-primary-hover: var(--primary-hover);
+  --color-v4-primary-tint: var(--primary-tint);
+  --color-v4-heading: var(--text-heading);
+  --color-v4-ink: var(--text-primary);
+  --color-v4-muted: var(--text-secondary);
+  --color-v4-border: var(--border-subtle);
+  --color-v4-green: var(--status-green);
+  --color-v4-amber: var(--status-amber);
+  --color-v4-red: var(--status-red);
 
-  /* Neutrals. Near-neutral greys (a trace of warmth, no slate-blue cast) so
-     they read crisp beside the saturated red without fighting it.
-     Contrast on --color-surface: ink 16.1:1, body 8.2:1, muted 5.9:1. */
-  --color-ink: #1b1d21;
-  --color-ink-body: #43474e;
-  --color-ink-muted: #6b7280;
-  --color-ink-faint: #9ca3af; /* placeholders only, never data */
-
-  /* Three surface tiers. Modules lift by tone as well as by shadow:
-     canvas (app shell) < surface-sunken (nested/secondary) < surface (cards). */
-  --color-surface: #ffffff; /* primary cards, main content */
-  --color-surface-sunken: #f8fafc; /* nested panels, table headers, tab strip */
-  --color-canvas: #f3f4f6; /* app shell behind everything */
-  --color-canvas-alt: var(--color-surface-sunken);
-
-  /* Borders: "barely there". Alpha rather than solid hex so they sit
-     correctly on white and on either off-white tier. */
-  --color-line: rgba(0, 0, 0, 0.06);
-  --color-line-strong: rgba(0, 0, 0, 0.1);
-
-  /* Status. The `-fg` twin exists because the fill colours fail AA as text.
-     danger-fg is deliberately deeper than the brand red: with the brand at
-     #E61B2B, a bright alert red would be indistinguishable from a primary
-     button, and the "one red on screen" alarm signal would stop working. */
-  --color-danger: #e5484d;
-  --color-danger-fg: #b42318; /* 6.57:1 on white, clearly deeper than brand */
-  --color-danger-bg: #fef3f2;
-  --color-success: #389e0d;
-  --color-success-fg: #237804;
-  --color-success-bg: #f6ffed;
-  --color-warning: #d46b08;
-  --color-warning-fg: #ad4e00;
-  --color-warning-bg: #fff7e6;
-  --color-info: #1677ff;
-  --color-info-fg: #0958d9;
-
-  /* Shape. Mirrors sinobuy's --radius: 0.75rem (12px) as the base card/panel
-     radius, with its md/sm steps derived the same way (base-2 / base-4).
-     Buttons stay at 8px rather than sinobuy's rounded-full: capsules fight the
-     input/select shapes packed into WMS table rows. */
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
-
-  /* Elevation: soft, low-opacity micro-shadows on a cool-neutral base rather
-     than hard borders. Two-layer stacks (tight contact shadow + wider
-     ambient) are what make a card read as lifted instead of outlined. */
-  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
-  --shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.06), 0 1px 2px rgba(16, 24, 40, 0.04);
-  --shadow-md: 0 4px 8px -2px rgba(16, 24, 40, 0.08), 0 2px 4px -2px rgba(16, 24, 40, 0.04);
-  --shadow-lg: 0 12px 16px -4px rgba(16, 24, 40, 0.08), 0 4px 6px -2px rgba(16, 24, 40, 0.03);
-  --shadow-xl: 0 20px 24px -4px rgba(16, 24, 40, 0.1), 0 8px 8px -4px rgba(16, 24, 40, 0.04);
-
-  /* Type. Inter for all UI text (sinobuy's sans). Playfair Display is
-     deliberately NOT adopted: it carries no CJK glyphs, so every Chinese
-     heading would silently fall back to a system font — the exact
-     inconsistency this alignment is meant to remove. Fira Code is retained
-     for numerals/codes only, matching sinobuy's own tabular-nums on prices. */
-  --font-body: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-heading: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "Fira Code", ui-monospace, monospace;
-
-  /* Line heights, from sinobuy: leading-relaxed body, leading-snug headings. */
-  --leading-body: 1.625;
-  --leading-heading: 1.375;
+  --font-v4-sans: "Plus Jakarta Sans", "Poppins", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-v4-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 :root {
-  --space-xs: 4px;
-  --space-sm: 8px;
-  --space-md: 16px;
-  --space-lg: 24px;
-  --space-xl: 32px;
-  --space-2xl: 48px;
-  --space-3xl: 64px;
-
-  --shadow-focus: 0 0 0 3px rgba(230, 27, 43, 0.24);
+  --bg-canvas: #F5EFEA;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #FAF7F4;
+  --primary: #122E8A;
+  --primary-hover: #0C226B;
+  --primary-tint: #E6EAF6;
+  --primary-tint-soft: rgba(18, 46, 138, 0.06);
+  --primary-glow: rgba(18, 46, 138, 0.16);
+  --chart-1: #122E8A;
+  --chart-2: #5C73C4;
+  --chart-3: #B7C2E6;
+  --chart-track: #EEF1F8;
+  --text-heading: #122E8A;
+  --text-primary: #1A2342;
+  --text-secondary: #8A8480;
+  --border-subtle: #EDE6DF;
+  --card-border: transparent;
+  --card-shadow: 0 18px 42px -14px rgba(18, 46, 138, 0.07), 0 4px 14px -4px rgba(18, 46, 138, 0.035);
+  --row-shadow: 0 6px 20px -8px rgba(18, 46, 138, 0.08);
+  --popover-shadow: 0 18px 40px -10px rgba(18, 46, 138, 0.16);
+  --tooltip-bg: #141B34;
+  --tooltip-text: #FFFFFF;
+  --status-green: #2FA37A;
+  --status-green-bg: rgba(47, 163, 122, 0.12);
+  --status-amber: #C9821E;
+  --status-amber-dot: #E8A33D;
+  --status-amber-bg: rgba(232, 163, 61, 0.15);
+  --status-red: #D64550;
+  --status-red-bg: rgba(214, 69, 80, 0.12);
+  --orbit-stroke: rgba(18, 46, 138, 0.12);
+  --promo-bg: linear-gradient(180deg, #F0F3FA 0%, #E6EAF6 100%);
+  --radius-shell: 28px;
+  --radius-card: 22px;
+  --radius-row: 16px;
+  --v4-transition: 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-body {
-  font-family: var(--font-body);
-  background-color: var(--color-canvas);
-  color: var(--color-ink);
-  line-height: var(--leading-body);
+html.dark {
+  --bg-canvas: #1A1A1D;
+  --bg-card: #242429;
+  --bg-elevated: #2B2B32;
+  --primary: #E6397C;
+  --primary-hover: #F24C8E;
+  --primary-tint: rgba(230, 57, 124, 0.15);
+  --primary-tint-soft: rgba(230, 57, 124, 0.09);
+  --primary-glow: rgba(230, 57, 124, 0.32);
+  --chart-1: #E6397C;
+  --chart-2: #F08AB0;
+  --chart-3: #6B2A44;
+  --chart-track: #2F2F36;
+  --text-heading: #F4F4F6;
+  --text-primary: #F4F4F6;
+  --text-secondary: #9A9AA5;
+  --border-subtle: #2F2F36;
+  --card-border: #2F2F36;
+  --card-shadow: 0 18px 40px -16px rgba(10, 10, 14, 0.52);
+  --row-shadow: 0 10px 24px -10px rgba(10, 10, 14, 0.58);
+  --popover-shadow: 0 20px 44px -10px rgba(10, 10, 14, 0.68);
+  --tooltip-bg: #121215;
+  --tooltip-text: #F4F4F6;
+  --status-green: #45B890;
+  --status-green-bg: rgba(69, 184, 144, 0.14);
+  --status-amber: #E5A94C;
+  --status-amber-dot: #E5A94C;
+  --status-amber-bg: rgba(229, 169, 76, 0.14);
+  --status-red: #E05E68;
+  --status-red-bg: rgba(224, 94, 104, 0.15);
+  --orbit-stroke: rgba(230, 57, 124, 0.14);
+  --promo-bg: linear-gradient(180deg, rgba(230, 57, 124, 0.13) 0%, rgba(107, 42, 68, 0.16) 100%);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
   margin: 0;
   padding: 0;
-  -webkit-font-smoothing: antialiased;
-  /* sinobuy enables these on body; keeps Inter's ligatures/alternates on. */
-  font-feature-settings: "rlig" 1, "calt" 1;
-}
-
-h1,
-h2,
-h3,
-h4,
-h5,
-h6 {
-  font-family: var(--font-heading);
-  line-height: var(--leading-heading);
-  letter-spacing: -0.01em;
-}
-
-/* Focus ring. sinobuy puts `focus-visible:ring-2 ring-offset-2` on every
-   interactive element; the WMS had no focus system at all, which is both an
-   a11y gap and the most visible inconsistency for keyboard/scanner operators. */
-:where(a, button, [role="button"], input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid var(--color-cherry-500);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
-}
-
-/* ProLayout emits a bare <h1></h1> wrapper even when `title={false}`. An empty
-   heading is announced as a blank heading by screen readers, so remove it from
-   the a11y tree. Scoped by :empty — a heading with content is never matched. */
-h1:empty {
-  display: none;
-}
-
-/* Data utilities are deliberately UNLAYERED, not in @layer utilities. antd
-   injects unlayered CSS (e.g. .ant-statistic-content sets its own font), and
-   unlayered always beats layered regardless of specificity — inside a layer
-   these silently lose on exactly the components that need them most. */
-.num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.num .ant-statistic-content-value,
-.num .ant-statistic-content {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-/* SKU / barcode / location codes: the operator's scan anchor. */
-.code {
-  font-family: var(--font-mono);
-  letter-spacing: 0.01em;
-  color: var(--color-ink);
-}
-
-/* sinobuy's eyebrow label (text-xs font-medium uppercase tracking-wider
-   text-muted-foreground) — used above card values and section titles. */
-.eyebrow {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.05em;
-  color: var(--color-ink-muted);
-}
-
-/* Ant Design overrides to match the brand */
-.ant-btn-primary {
-  background-color: var(--color-primary);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
-}
-
-.ant-btn-primary:not(:disabled):hover {
-  background-color: var(--color-primary-hover) !important;
-}
-
-.ant-btn-primary:not(:disabled):active {
-  background-color: var(--color-primary-active) !important;
-}
-
-.ant-layout-sider {
-  background-color: var(--color-surface) !important;
-  border-right: 1px solid var(--color-line);
-}
-
-.ant-menu {
-  background-color: var(--color-surface) !important;
-}
-
-.ant-menu-item-selected {
-  background-color: var(--color-cherry-50) !important;
-  color: var(--color-primary) !important;
-  font-weight: 500;
-}
-
-.ant-menu-submenu-selected {
-  color: var(--color-primary) !important;
-}
-
-/* Cards lift by shadow, not by a hard outline. The border is a hairline of
-   pure alpha so it reads as a soft edge on white and on either off-white
-   tier, rather than a drawn box. */
-.ant-card {
-  border: 1px solid var(--color-line) !important;
-  box-shadow: var(--shadow-sm);
-  transition: box-shadow 300ms ease;
-}
-
-.ant-card:hover {
-  box-shadow: var(--shadow-md);
-}
-
-/* Generous internal padding: content should never sit against the edge. */
-.ant-card > .ant-card-body {
-  padding: 20px;
-}
-
-.ant-card-small > .ant-card-body {
-  padding: 16px 18px;
-}
-
-.ant-card-small > .ant-card-head {
-  padding: 0 18px;
-  border-bottom: 1px solid var(--color-line);
-  min-height: 44px;
-}
-
-/* Custom UI/UX utilities */
-.glass-panel {
-  background: rgba(255, 255, 255, 0.9);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  box-shadow: var(--shadow-sm);
-}
-
-.card {
-  background: var(--color-surface);
-  border-radius: var(--radius-lg);
-  padding: 24px;
-  box-shadow: var(--shadow-sm);
-  /* sinobuy: transition-shadow duration-300 */
-  transition: box-shadow 300ms ease;
-  border: 1px solid var(--color-line);
-}
-
-.card:hover {
-  box-shadow: var(--shadow-md);
-}
-
-/* Secondary/nested container: one tone down from a white card, used to group
-   content inside a card without nesting another border. */
-.surface-sunken {
-  background: var(--color-surface-sunken);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
-}
-
-/* Alert card. Unlayered on purpose: `.ant-card` sets its own background
-   unlayered, so a Tailwind bg-* utility silently loses and the tint never
-   renders. This is the same layer-precedence trap as .num and the header link. */
-.card-alert {
-  background: var(--color-danger-bg) !important;
-  border-left: 4px solid var(--color-danger) !important;
-}
-
-.cursor-pointer {
-  cursor: pointer;
-}
-
-/* Custom Tabs styling */
-.custom-layout-tabs {
-  background: white;
-}
-
-.custom-layout-tabs .ant-tabs-nav {
-  margin-bottom: 0 !important;
-  background: var(--color-canvas);
-  padding-top: 8px;
-}
-
-.custom-layout-tabs .ant-tabs-tab {
-  background: var(--color-canvas-alt) !important;
-  border: 1px solid var(--color-line) !important;
-  border-bottom: none !important;
-  padding: 6px 16px !important;
-  transition: all 0.3s;
-  /* Required for smooth dnd */
-  z-index: 1;
-}
-
-.custom-layout-tabs .ant-tabs-tab-active {
-  background: #ffffff !important;
-  border-bottom-color: transparent !important;
-  z-index: 2;
-}
-
-.custom-layout-tabs .ant-tabs-tab-active .ant-tabs-tab-btn {
-  color: var(--color-primary) !important;
-  font-weight: 500;
-}
-
-.custom-layout-tabs .ant-tabs-content-holder {
-  background: var(--color-canvas);
-  flex: 1;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.custom-layout-tabs .ant-tabs-content {
-  flex: 1;
-  height: 100%;
-}
-
-.custom-layout-tabs .ant-tabs-tabpane {
-  height: 100%;
-}
-
-/* Page container should be able to scroll if it exceeds viewport */
-.tab-page-wrapper {
-  height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
-  background: var(--color-canvas);
-}
-
-.ant-pro-page-container {
   min-height: 100%;
-}
-
-/* Operations console: scoped, unlayered rules so Ant Design cannot silently
-   override the intended surface and density. Existing menu hierarchy is intact. */
-.console-shell .ant-pro-sider .ant-menu-item,
-.console-shell .ant-pro-sider .ant-menu-submenu-title {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-v4-sans);
   font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--v4-transition), color var(--v4-transition);
 }
 
-.console-shell .ant-menu-item-selected {
-  color: var(--color-primary-active) !important;
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-v4-sans);
+  color: var(--text-heading);
+  letter-spacing: -0.02em;
 }
 
-.console-shell .console-logout {
-  appearance: none;
-  border: 0;
+:where(a, button, [role="button"], input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.v4-mono, .num, .code {
+  font-family: var(--font-v4-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom thin scrollbars harmonized with V4 canvas */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
   background: transparent;
-  color: var(--color-on-primary);
-  font: inherit;
-  font-size: 13px;
-  padding: 8px;
-  margin-right: 8px;
-  cursor: pointer;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-secondary);
 }
 
-.console-shell .console-logout:hover { text-decoration: underline; }
-.console-shell .console-logout:focus-visible { outline-color: var(--color-on-primary); }
-.console-shell .custom-layout-tabs .ant-tabs-tab { transition: background-color 150ms ease; }
-
-.console-dashboard {
-  padding: 24px;
-  max-width: 1800px;
-  margin: 0 auto;
-  color: var(--color-ink);
+/* V4 Surface Primitives */
+.v4-card {
+  background: var(--bg-card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--card-shadow);
+  transition: background-color var(--v4-transition), border-color var(--v4-transition), box-shadow var(--v4-transition);
 }
 
-.console-dashboard *, .console-data-page, .console-workstation { box-sizing: border-box; }
-.console-page-heading, .console-heading-actions, .console-panel-heading {
-  display: flex;
+.v4-shell-panel {
+  background: var(--bg-card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-shell);
+  box-shadow: var(--card-shadow);
+  transition: background-color var(--v4-transition), border-color var(--v4-transition), box-shadow var(--v4-transition);
+}
+
+.v4-btn-primary {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  justify-content: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: none;
+  background: var(--primary);
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 10px 22px -8px var(--primary-glow);
+  transition: background-color var(--v4-transition), transform var(--v4-transition), opacity var(--v4-transition);
 }
-.console-page-heading { margin-bottom: 20px; flex-wrap: wrap; }
-.console-page-heading h1 { margin: 4px 0; font-size: 26px; font-weight: 600; }
-.console-page-heading .eyebrow, .console-panel-heading .eyebrow { margin: 0; font-size: 10px; letter-spacing: .12em; }
-.console-heading-actions { flex-wrap: wrap; gap: 12px; }
-.console-caption { margin: 0; color: var(--color-ink-muted); font-size: 12px; line-height: 1.5; }
-.console-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
-.console-metric {
-  min-width: 0;
-  padding: 16px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xs);
+.v4-btn-primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  transform: translateY(-1px);
 }
-.console-metric-label { display: flex; justify-content: space-between; gap: 6px; color: var(--color-ink-muted); font-size: 12px; }
-.console-metric-label > span:first-child { min-width: 0; }
-.console-metric-label > .anticon { font-size: 11px; margin-top: 4px; }
-.console-metric-value { margin-top: 14px; font-size: 28px; line-height: 1.2; font-weight: 500; letter-spacing: -.04em; }
-.console-metric-unit { font-family: var(--font-body); color: var(--color-ink-muted); font-size: 12px; margin-left: 6px; letter-spacing: 0; }
-.console-metric-alert { background: var(--color-danger-bg); box-shadow: inset 0 2px 0 var(--color-danger-fg); }
-.console-metric-alert .console-metric-value, .console-metric-alert .console-metric-label { color: var(--color-danger-fg); }
-.console-overview-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 20px; }
-.console-panel {
-  min-width: 0;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-  box-shadow: var(--shadow-sm);
-}
-.console-panel-heading { margin-bottom: 16px; }
-.console-panel-heading h2 { margin: 4px 0 0; font-size: 16px; font-weight: 600; }
-.console-muted-icon { color: var(--color-ink-muted); font-size: 16px; }
-.console-panel-note { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--color-line); font-size: 11px; line-height: 1.6; color: var(--color-ink-muted); }
-.console-panel-note .anticon { margin-right: 4px; }
-.console-task-list { list-style: none; padding: 0; margin: 0; }
-.console-task-row { display: flex; align-items: center; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--color-line); }
-.console-task-row:last-child { border-bottom: 0; }
-.console-task-icon { display: grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; border-radius: 8px; background: var(--color-surface-sunken); color: var(--color-ink-body); }
-.console-task-name { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.console-task-name strong { font-size: 13px; font-weight: 500; }
-.console-task-count { font-size: 20px; font-weight: 500; }
-.console-task-open, .console-task-open-placeholder { width: 32px; height: 32px; flex-shrink: 0; }
-.console-task-open { display: grid; place-items: center; border: 1px solid var(--color-line-strong); border-radius: var(--radius-sm); color: var(--color-primary-hover); }
-.console-task-open:hover { color: var(--color-primary-active); background: var(--color-cherry-50); border-color: var(--color-primary); }
-.console-capacity-summary { display: flex; justify-content: space-between; align-items: end; margin: 6px 0 20px; gap: 12px; }
-.console-capacity-value { font-size: 34px; letter-spacing: -.04em; line-height: 1.3; }
-.console-capacity-value small { font-size: 17px; margin-left: 3px; }
-.console-capacity-bar { display: flex; height: 10px; overflow: hidden; border-radius: 4px; background: var(--color-canvas); }
-.console-capacity-occupied { background: var(--color-primary); }
-.console-capacity-reserved { background: var(--color-cherry-200); }
-.console-capacity-empty { background: var(--color-canvas); }
-.console-capacity-legend { margin: 16px 0 0; }
-.console-capacity-legend > div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 12px; }
-.console-capacity-legend dt { display: flex; align-items: center; gap: 8px; color: var(--color-ink-body); }
-.console-capacity-legend dd { margin: 0; }
-.console-capacity-legend i { width: 8px; height: 8px; border: 1px solid var(--color-line); border-radius: 2px; }
-.console-shortcuts { display: flex; flex-direction: column; }
-.console-shortcuts a { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 11px 0; color: var(--color-ink-body); font-size: 13px; border-bottom: 1px solid var(--color-line); }
-.console-shortcuts a:last-child { border-bottom: 0; }
-.console-shortcuts a > span > .anticon { color: var(--color-ink-muted); margin-right: 8px; }
-.console-shortcuts a > .anticon { font-size: 11px; color: var(--color-ink-muted); }
-.console-shortcuts a:hover, .console-shortcuts a:hover > .anticon { color: var(--color-primary-hover); }
-.console-resource-error { margin-bottom: 16px; }
-
-.console-data-page .ant-page-header, .console-workstation .ant-page-header { padding-top: 20px; padding-bottom: 16px; }
-.console-data-page .ant-page-header-heading-title, .console-workstation .ant-page-header-heading-title { font-size: 24px; font-weight: 600; }
-.console-data-page .ant-pro-table-list-toolbar-title { font-size: 15px; font-weight: 600; }
-.console-data-page .ant-pro-table .ant-table { font-size: 13px; }
-.console-data-page .ant-table-cell { font-variant-numeric: tabular-nums; }
-.console-data-page .console-code-cell { font-family: var(--font-mono); font-size: 12px; }
-.console-data-page .console-danger-action { color: var(--color-danger-fg); }
-.console-data-page .console-primary-action { color: var(--color-primary-hover); }
-.console-detail-drawer .ant-descriptions-title { font-size: 14px; }
-.console-detail-drawer .ant-descriptions-item-content { overflow-wrap: anywhere; }
-.console-detail-drawer .ant-drawer-body { background: var(--color-surface); }
-.console-workstation .console-scan-panel { position: sticky; top: 16px; border-top: 2px solid var(--color-primary) !important; }
-.console-workstation .console-stage-label { display: block; margin-bottom: 8px; color: var(--color-ink-muted); font-size: 11px; font-weight: 500; letter-spacing: .06em; }
-.console-workstation .console-scan-input { font-family: var(--font-mono); }
-.console-workstation .console-scan-feedback { margin-top: 12px; }
-.console-workstation .console-complete-number { color: var(--color-success-fg); font-weight: 600; }
-.console-workstation .console-pending-number { color: var(--color-warning-fg); font-weight: 600; }
-.console-workstation .ant-statistic-content { font-variant-numeric: tabular-nums; }
-.console-workstation .ant-descriptions-item-content { overflow-wrap: anywhere; }
-
-@media (max-width: 1200px) {
-  .console-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .console-overview-grid { grid-template-columns: minmax(0, 1.4fr) minmax(250px, 1fr); gap: 16px; }
-}
-@media (max-width: 900px) {
-  .console-dashboard { padding: 16px; }
-  .console-overview-grid { grid-template-columns: minmax(0, 1fr); }
-  .console-trend { grid-row: auto; }
-}
-@media (max-width: 575px) {
-  .console-dashboard { padding: 16px 8px; }
-  .console-page-heading h1 { font-size: 24px; }
-  .console-page-heading { align-items: start; }
-  .console-heading-actions { width: 100%; justify-content: space-between; }
-  .console-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .console-metric { padding: 12px; }
-  .console-metric-value { font-size: 25px; }
-  .console-panel { padding: 16px; }
-  .console-data-page .ant-pro-page-container-children-container,
-  .console-workstation .ant-pro-page-container-children-container { padding-inline: 8px; }
-  .console-workstation .console-scan-panel { position: static; }
+.v4-btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
-/* Respect reduced-motion: warehouse terminals are low-powered and some
-   operators are motion-sensitive. */
+.v4-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--v4-transition), border-color var(--v4-transition), color var(--v4-transition);
+}
+.v4-btn-ghost:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-tint-soft);
+}
+.v4-btn-ghost:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.v4-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: var(--status-red-bg);
+  color: var(--status-red);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--v4-transition), opacity var(--v4-transition);
+}
+.v4-btn-danger:hover:not(:disabled) {
+  opacity: 0.85;
+}
+
+.v4-input {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color var(--v4-transition), background-color var(--v4-transition);
+}
+.v4-input::placeholder {
+  color: var(--text-secondary);
+}
+.v4-input:focus {
+  border-color: var(--primary);
+  background: var(--bg-card);
+}
+
+.v4-select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
+  height: 38px;
+  padding: 0 32px 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  transition: border-color var(--v4-transition), background-color var(--v4-transition);
+}
+.v4-select:focus {
+  border-color: var(--primary);
+  background-color: var(--bg-card);
+}
+
+/* V4 Floating-Row Borderless Data Table */
+.v4-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0 8px;
+  text-align: left;
+}
+.v4-table thead th {
+  padding: 2px 10px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  user-select: none;
+}
+.v4-table tbody tr {
+  background: var(--bg-elevated);
+  transition: transform var(--v4-transition), background-color var(--v4-transition), box-shadow var(--v4-transition);
+}
+.v4-table tbody tr:hover {
+  background: var(--bg-card);
+  box-shadow: var(--row-shadow);
+  transform: translateY(-1px);
+}
+.v4-table tbody tr.v4-row-selected {
+  background: var(--primary-tint);
+}
+.v4-table tbody td {
+  padding: 12px 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  vertical-align: middle;
+}
+.v4-table tbody td:first-child {
+  border-radius: var(--radius-row) 0 0 var(--radius-row);
+}
+.v4-table tbody td:last-child {
+  border-radius: 0 var(--radius-row) var(--radius-row) 0;
+}
+
+/* Ant Design V4 Harmonization (Modals, Drawers, Forms, Selects, DatePickers, Descriptions) */
+.ant-modal .ant-modal-content {
+  background-color: var(--bg-card) !important;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card) !important;
+  box-shadow: var(--popover-shadow) !important;
+  padding: 24px !important;
+}
+.ant-modal .ant-modal-header {
+  background-color: transparent !important;
+  margin-bottom: 16px !important;
+}
+.ant-modal .ant-modal-title {
+  color: var(--text-heading) !important;
+  font-weight: 700 !important;
+  font-size: 17px !important;
+}
+.ant-modal .ant-modal-close {
+  color: var(--text-secondary) !important;
+  border-radius: 999px !important;
+}
+
+.ant-drawer .ant-drawer-content {
+  background-color: var(--bg-card) !important;
+  color: var(--text-primary) !important;
+}
+.ant-drawer .ant-drawer-header {
+  background-color: var(--bg-card) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+.ant-drawer .ant-drawer-title {
+  color: var(--text-heading) !important;
+  font-weight: 700 !important;
+}
+
+.ant-btn {
+  border-radius: 999px !important;
+  font-weight: 600 !important;
+}
+.ant-btn-primary {
+  background-color: var(--primary) !important;
+  box-shadow: 0 8px 18px -6px var(--primary-glow) !important;
+}
+.ant-btn-primary:not(:disabled):hover {
+  background-color: var(--primary-hover) !important;
+}
+.ant-btn-default {
+  background-color: var(--bg-card) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+}
+.ant-btn-default:not(:disabled):hover {
+  border-color: var(--primary) !important;
+  color: var(--primary) !important;
+  background-color: var(--primary-tint-soft) !important;
+}
+
+.ant-input,
+.ant-input-affix-wrapper,
+.ant-input-number,
+.ant-select-selector,
+.ant-picker {
+  background-color: var(--bg-elevated) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+  border-radius: 12px !important;
+}
+.ant-input:focus,
+.ant-input-affix-wrapper-focused,
+.ant-input-number-focused,
+.ant-select-focused .ant-select-selector,
+.ant-picker-focused {
+  border-color: var(--primary) !important;
+  background-color: var(--bg-card) !important;
+  box-shadow: 0 0 0 3px var(--primary-tint) !important;
+}
+
+.ant-form-item-label > label {
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+  font-size: 12.5px !important;
+}
+
+.ant-select-dropdown,
+.ant-picker-dropdown .ant-picker-panel-container,
+.ant-dropdown .ant-dropdown-menu,
+.ant-popover .ant-popover-inner {
+  background-color: var(--bg-card) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 16px !important;
+  box-shadow: var(--popover-shadow) !important;
+}
+
+.ant-descriptions .ant-descriptions-view {
+  border-color: var(--border-subtle) !important;
+  border-radius: 14px !important;
+  overflow: hidden;
+}
+.ant-descriptions .ant-descriptions-item-label {
+  background-color: var(--bg-elevated) !important;
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+}
+.ant-descriptions .ant-descriptions-item-content {
+  background-color: var(--bg-card) !important;
+  color: var(--text-primary) !important;
+}
+
+.ant-card {
+  background-color: var(--bg-card) !important;
+  border: 1px solid var(--card-border) !important;
+  border-radius: var(--radius-card) !important;
+  box-shadow: var(--card-shadow) !important;
+  color: var(--text-primary) !important;
+}
+
+.ant-table-wrapper .ant-table {
+  background: transparent !important;
+  color: var(--text-primary) !important;
+}
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background: var(--bg-elevated) !important;
+  color: var(--text-secondary) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--border-subtle) !important;
+}
+
+.ant-tag {
+  border-radius: 999px !important;
+  font-weight: 600 !important;
+}
+
+.ant-segmented {
+  background-color: var(--bg-elevated) !important;
+  border-radius: 999px !important;
+  padding: 4px !important;
+}
+.ant-segmented .ant-segmented-item {
+  border-radius: 999px !important;
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+}
+.ant-segmented .ant-segmented-item-selected {
+  background-color: var(--primary) !important;
+  color: #FFFFFF !important;
+}
+
+.ant-tabs .ant-tabs-tab {
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+}
+.ant-tabs .ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: var(--primary) !important;
+}
+.ant-tabs .ant-tabs-ink-bar {
+  background: var(--primary) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-}
-
-/* ============================================================================
-   WMS-PRO Modern High-Contrast Industrial Theme Tokens
-   - Default (Light Mode / 污白茶花红): #F1DDDF canvas, #FFFFFF/#FAF0F1 cards, #E72D48 accent
-   - Dark Mode (炭黑甜酷粉):            #1A1A1D canvas, #232327 cards, #E6397C accent
-   ============================================================================ */
-
-@theme inline {
-  --color-wms-canvas: var(--wms-canvas);
-  --color-wms-surface: var(--wms-surface);
-  --color-wms-sunken: var(--wms-surface-sunken);
-  --color-wms-tertiary: var(--wms-surface-tertiary);
-  --color-wms-tab-tray: var(--wms-surface-tab-tray);
-  --color-wms-border: var(--wms-border);
-  --color-wms-border-strong: var(--wms-border-strong);
-  --color-wms-accent: var(--wms-accent);
-  --color-wms-accent-hover: var(--wms-accent-hover);
-  --color-wms-accent-active: var(--wms-accent-active);
-  --color-wms-accent-tint: var(--wms-accent-tint);
-  --color-wms-accent-tint-strong: var(--wms-accent-tint-strong);
-  --color-wms-ink: var(--wms-ink);
-  --color-wms-ink-secondary: var(--wms-ink-secondary);
-  --color-wms-ink-muted: var(--wms-ink-muted);
-  --color-wms-inbound: var(--wms-status-inbound);
-  --color-wms-picking: var(--wms-status-picking);
-  --color-wms-outbound: var(--wms-status-outbound);
-  --color-wms-exception: var(--wms-status-exception);
-
-  --font-wms-sans: "Geist", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  --font-wms-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
-}
-
-:root {
-  /* Light Mode (Default: 污白茶花红) */
-  --wms-canvas: #F1DDDF;
-  --wms-surface: #FFFFFF;
-  --wms-surface-sunken: #FAF0F1;
-  --wms-surface-tertiary: #FAF0F1;
-  --wms-surface-tab-tray: #E4CACE;
-  --wms-border: #DFC3C7;
-  --wms-border-strong: #C69FA5;
-
-  --wms-accent: #E72D48;
-  --wms-accent-hover: #C91E38;
-  --wms-accent-active: #A6152C;
-  --wms-accent-tint: rgba(231, 45, 72, 0.11);
-  --wms-accent-tint-strong: rgba(231, 45, 72, 0.18);
-
-  --wms-ink: #1C191B;
-  --wms-ink-secondary: #524649;
-  --wms-ink-muted: #7C6C70;
-
-  --wms-status-inbound: #0284C7;
-  --wms-status-inbound-bg: rgba(2, 132, 199, 0.10);
-  --wms-status-inbound-border: rgba(2, 132, 199, 0.28);
-
-  --wms-status-picking: #D97706;
-  --wms-status-picking-bg: rgba(217, 119, 6, 0.11);
-  --wms-status-picking-border: rgba(217, 119, 6, 0.30);
-
-  --wms-status-outbound: #059669;
-  --wms-status-outbound-bg: rgba(5, 150, 105, 0.10);
-  --wms-status-outbound-border: rgba(5, 150, 105, 0.28);
-
-  --wms-status-exception: #E72D48;
-  --wms-status-exception-bg: rgba(231, 45, 72, 0.11);
-  --wms-status-exception-border: rgba(231, 45, 72, 0.34);
-}
-
-.dark {
-  /* Dark Mode (Default: 炭黑甜酷粉) */
-  --wms-canvas: #1A1A1D;
-  --wms-surface: #232327;
-  --wms-surface-sunken: #141417;
-  --wms-surface-tertiary: #1D1D22;
-  --wms-surface-tab-tray: #111114;
-  --wms-border: #323238;
-  --wms-border-strong: #44444F;
-
-  --wms-accent: #E6397C;
-  --wms-accent-hover: #CF2B6B;
-  --wms-accent-active: #B51E5A;
-  --wms-accent-tint: rgba(230, 57, 124, 0.15);
-  --wms-accent-tint-strong: rgba(230, 57, 124, 0.24);
-
-  --wms-ink: #F4F4F6;
-  --wms-ink-secondary: #B4B4BE;
-  --wms-ink-muted: #7C7C88;
-
-  --wms-status-inbound: #22D3EE;
-  --wms-status-inbound-bg: rgba(34, 211, 238, 0.12);
-  --wms-status-inbound-border: rgba(34, 211, 238, 0.32);
-
-  --wms-status-picking: #F59E0B;
-  --wms-status-picking-bg: rgba(245, 158, 11, 0.13);
-  --wms-status-picking-border: rgba(245, 158, 11, 0.34);
-
-  --wms-status-outbound: #10B981;
-  --wms-status-outbound-bg: rgba(16, 185, 129, 0.12);
-  --wms-status-outbound-border: rgba(16, 185, 129, 0.32);
-
-  --wms-status-exception: #E6397C;
-  --wms-status-exception-bg: rgba(230, 57, 124, 0.16);
-  --wms-status-exception-border: rgba(230, 57, 124, 0.42);
-}
-
-.ui-modern {
-  font-family: var(--font-wms-sans);
-  background-color: var(--wms-canvas);
-  color: var(--wms-ink);
-  --color-canvas: var(--wms-canvas);
-  --color-surface: var(--wms-surface);
-  --color-surface-sunken: var(--wms-surface-sunken);
-  --color-ink: var(--wms-ink);
-  --color-ink-body: var(--wms-ink-secondary);
-  --color-ink-muted: var(--wms-ink-muted);
-  --color-line: var(--wms-border);
-  --color-line-strong: var(--wms-border-strong);
-  --color-primary: var(--wms-accent);
-  --color-primary-hover: var(--wms-accent-hover);
-  --color-primary-active: var(--wms-accent-active);
-}
-
-.ui-modern :where(a, button, [role="button"], input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid var(--wms-accent);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
-
-.wms-mono {
-  font-family: var(--font-wms-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes wms-led-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.88); }
-}
-
-.wms-led-pulse {
-  animation: wms-led-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-/* Status badge helper classes mapped cleanly to CSS vars */
-.wms-badge-inbound {
-  color: var(--wms-status-inbound);
-  background-color: var(--wms-status-inbound-bg);
-  border: 1px solid var(--wms-status-inbound-border);
-}
-.wms-badge-picking {
-  color: var(--wms-status-picking);
-  background-color: var(--wms-status-picking-bg);
-  border: 1px solid var(--wms-status-picking-border);
-}
-.wms-badge-outbound {
-  color: var(--wms-status-outbound);
-  background-color: var(--wms-status-outbound-bg);
-  border: 1px solid var(--wms-status-outbound-border);
-}
-.wms-badge-exception {
-  color: var(--wms-status-exception);
-  background-color: var(--wms-status-exception-bg);
-  border: 1px solid var(--wms-status-exception-border);
-}
-
-/* Scrollbar polish inside modern industrial shell */
-.ui-modern ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.ui-modern ::-webkit-scrollbar-track {
-  background: transparent;
-}
-.ui-modern ::-webkit-scrollbar-thumb {
-  background: var(--wms-border-strong);
-  border-radius: 3px;
-}
-
-/* Ensure nested Ant Design ProPageContainer, ProTable, QueryFilter, Cards,
-   Modals, Drawers & Badges harmonize cleanly across Modern Dark & Light modes */
-.ui-modern .ant-pro-page-container {
-  background: var(--wms-canvas);
-}
-.ui-modern .ant-pro-page-container-warp-page-header {
-  background: transparent;
-  padding-block: 14px 10px;
-  padding-inline: 20px;
-  border-bottom: 1px solid var(--wms-border);
-}
-.ui-modern .ant-pro-page-container-children-container {
-  padding: 16px 20px 24px;
-}
-.ui-modern .ant-page-header-heading-title {
-  color: var(--wms-ink) !important;
-  font-size: 18px !important;
-  font-weight: 700 !important;
-  letter-spacing: -0.015em;
-}
-.ui-modern .ant-page-header-heading-sub-title {
-  color: var(--wms-ink-muted) !important;
-  font-size: 12px !important;
-}
-
-/* 1. Standardized Industrial Query Filter Bar */
-.ui-modern .ant-pro-table-search {
-  background-color: var(--wms-surface) !important;
-  border: 1px solid var(--wms-border-strong) !important;
-  border-radius: 6px !important;
-  margin-bottom: 14px !important;
-  padding: 16px 18px 4px !important;
-}
-.ui-modern .ant-pro-table-search .ant-form-item-label > label {
-  color: var(--wms-ink-secondary);
-  font-size: 12px;
-  font-weight: 500;
-}
-.ui-modern .ant-input,
-.ui-modern .ant-input-affix-wrapper,
-.ui-modern .ant-input-number,
-.ui-modern .ant-select-selector,
-.ui-modern .ant-picker {
-  background-color: var(--wms-surface-sunken) !important;
-  border-color: var(--wms-border-strong) !important;
-  color: var(--wms-ink) !important;
-  border-radius: 4px !important;
-}
-.ui-modern .ant-input:hover,
-.ui-modern .ant-input-affix-wrapper:hover,
-.ui-modern .ant-select:not(.ant-select-disabled):hover .ant-select-selector,
-.ui-modern .ant-picker:hover {
-  border-color: var(--wms-accent) !important;
-}
-.ui-modern .ant-input:focus,
-.ui-modern .ant-input-affix-wrapper-focused,
-.ui-modern .ant-select-focused .ant-select-selector,
-.ui-modern .ant-picker-focused {
-  border-color: var(--wms-accent) !important;
-  box-shadow: 0 0 0 2px var(--wms-accent-tint) !important;
-}
-.ui-modern .ant-btn-default {
-  background-color: var(--wms-surface-sunken);
-  border-color: var(--wms-border-strong);
-  color: var(--wms-ink);
-  border-radius: 4px;
-}
-.ui-modern .ant-btn-default:not(:disabled):hover {
-  border-color: var(--wms-accent) !important;
-  color: var(--wms-accent) !important;
-  background-color: var(--wms-accent-tint) !important;
-}
-
-/* 2. Standardized High-Density Data Table & ProCard */
-.ui-modern .ant-pro-card,
-.ui-modern .ant-card {
-  background-color: var(--wms-surface) !important;
-  border: 1px solid var(--wms-border-strong) !important;
-  border-radius: 6px !important;
-  color: var(--wms-ink);
-  box-shadow: none !important;
-}
-.ui-modern .ant-card-head,
-.ui-modern .ant-pro-card-header {
-  border-bottom: 1px solid var(--wms-border) !important;
-  color: var(--wms-ink) !important;
-}
-.ui-modern .ant-card-head-title,
-.ui-modern .ant-pro-table-list-toolbar-title {
-  color: var(--wms-ink) !important;
-  font-weight: 700 !important;
-  font-size: 14px !important;
-}
-.ui-modern .ant-pro-table-list-toolbar-container {
-  padding-block: 12px !important;
-  border-bottom: 1px solid var(--wms-border);
-}
-.ui-modern .ant-table-wrapper .ant-table {
-  background-color: var(--wms-surface) !important;
-  color: var(--wms-ink) !important;
-  font-size: 13px;
-}
-.ui-modern .ant-table-wrapper .ant-table-thead > tr > th,
-.ui-modern .ant-table-wrapper .ant-table-thead > tr > td {
-  background-color: var(--wms-surface-sunken) !important;
-  color: var(--wms-ink-secondary) !important;
-  font-size: 12px;
-  font-weight: 600;
-  border-bottom: 1px solid var(--wms-border-strong) !important;
-  padding: 10px 12px !important;
-}
-.ui-modern .ant-table-wrapper .ant-table-tbody > tr > td {
-  border-bottom: 1px solid var(--wms-border) !important;
-  padding: 10px 12px !important;
-  font-variant-numeric: tabular-nums;
-  color: var(--wms-ink);
-}
-.ui-modern .ant-table-wrapper .ant-table-tbody > tr.ant-table-row:hover > td {
-  background-color: var(--wms-accent-tint) !important;
-}
-.ui-modern .ant-table-wrapper .ant-table-tbody > tr.ant-table-row-selected > td {
-  background-color: var(--wms-accent-tint-strong) !important;
-}
-.ui-modern .ant-table-wrapper .ant-table-cell .ant-typography-copy {
-  color: var(--wms-ink-muted);
-}
-.ui-modern .ant-table-wrapper .ant-table-cell .ant-typography-copy:hover {
-  color: var(--wms-accent);
-}
-.ui-modern .ant-table-wrapper .ant-table-tbody > tr > td .ant-typography,
-.ui-modern .ant-statistic-content-value {
-  font-family: var(--font-wms-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-/* 3. Industrial Status Badges, LED Dots & Row Highlight Utilities */
-.ui-modern .ant-tag {
-  border-radius: 4px !important;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 20px;
-  white-space: nowrap;
-}
-.ui-modern .ant-badge-status-dot {
-  width: 7px !important;
-  height: 7px !important;
-}
-.ui-modern .ant-badge-status-error {
-  background-color: var(--wms-status-exception) !important;
-  animation: wms-led-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-.ui-modern .ant-badge-status-processing {
-  background-color: var(--wms-status-inbound) !important;
-}
-.ui-modern .ant-badge-status-warning {
-  background-color: var(--wms-status-picking) !important;
-}
-.ui-modern .ant-badge-status-success {
-  background-color: var(--wms-status-outbound) !important;
-}
-.ui-modern .ant-badge-status-text {
-  color: var(--wms-ink) !important;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-/* Theme-safe table row & panel semantic classes (replacing hardcoded light-only bg-*-50) */
-.wms-row-danger > td,
-.wms-row-danger {
-  background-color: var(--wms-status-exception-bg) !important;
-}
-.wms-row-danger > td:first-child {
-  box-shadow: inset 3px 0 0 var(--wms-status-exception);
-}
-.wms-row-warning > td,
-.wms-row-warning {
-  background-color: var(--wms-status-picking-bg) !important;
-}
-.wms-row-warning > td:first-child {
-  box-shadow: inset 3px 0 0 var(--wms-status-picking);
-}
-.wms-row-success > td,
-.wms-row-success {
-  background-color: var(--wms-status-outbound-bg) !important;
-}
-.wms-row-info > td,
-.wms-row-info {
-  background-color: var(--wms-status-inbound-bg) !important;
-}
-.wms-surface-panel {
-  background-color: var(--wms-surface-sunken);
-  border: 1px solid var(--wms-border-strong);
-  border-radius: 6px;
-}
-.wms-action-outline {
-  border-color: var(--wms-accent) !important;
-  color: var(--wms-accent) !important;
-  background-color: transparent !important;
-}
-.wms-action-outline:not(:disabled):hover {
-  background-color: var(--wms-accent-tint) !important;
-  border-color: var(--wms-accent-hover) !important;
-  color: var(--wms-accent-hover) !important;
-}
-
-/* 4. Primary Buttons, Links, Modals, Drawers & Descriptions */
-.ui-modern .ant-btn-primary {
-  background-color: var(--wms-accent);
-  border-color: var(--wms-accent);
-  border-radius: 4px;
-  font-weight: 600;
-  box-shadow: none;
-}
-.ui-modern .ant-btn-primary:not(:disabled):hover {
-  background-color: var(--wms-accent-hover) !important;
-  border-color: var(--wms-accent-hover) !important;
-}
-.ui-modern .ant-btn-primary:not(:disabled):active {
-  background-color: var(--wms-accent-active) !important;
-  border-color: var(--wms-accent-active) !important;
-  transform: translateY(1px);
-}
-.ui-modern .ant-descriptions-bordered .ant-descriptions-view {
-  border-color: var(--wms-border-strong) !important;
-}
-.ui-modern .ant-descriptions-bordered .ant-descriptions-item-label {
-  background-color: var(--wms-surface-sunken) !important;
-  color: var(--wms-ink-secondary) !important;
-  border-color: var(--wms-border) !important;
-}
-.ui-modern .ant-descriptions-bordered .ant-descriptions-item-content {
-  background-color: var(--wms-surface) !important;
-  color: var(--wms-ink) !important;
-  border-color: var(--wms-border) !important;
-}
-.ui-modern .ant-tabs-tab-active .ant-tabs-tab-btn {
-  color: var(--wms-accent) !important;
-  font-weight: 600;
-}
-.ui-modern .ant-tabs-ink-bar {
-  background: var(--wms-accent) !important;
-}
-.ui-modern .ant-pagination-item-active {
-  border-color: var(--wms-accent) !important;
-  background-color: var(--wms-accent-tint) !important;
-}
-.ui-modern .ant-pagination-item-active a {
-  color: var(--wms-accent) !important;
-}
-
-/* Global Modal & Drawer surface alignment when dark mode is active on documentElement */
-.dark .ant-modal-content,
-.dark .ant-drawer-content {
-  background-color: #232327 !important;
-  border: 1px solid #323238;
-  color: #F4F4F6;
-}
-.dark .ant-modal-header,
-.dark .ant-drawer-header {
-  background-color: #232327 !important;
-  border-bottom: 1px solid #323238 !important;
-}
-.dark .ant-modal-title,
-.dark .ant-drawer-title {
-  color: #F4F4F6 !important;
-}
-.dark .ant-modal-footer {
-  border-top: 1px solid #323238;
-}
-.dark .ant-popover-inner,
-.dark .ant-dropdown-menu,
-.dark .ant-select-dropdown {
-  background-color: #232327 !important;
-  border: 1px solid #323238;
 }

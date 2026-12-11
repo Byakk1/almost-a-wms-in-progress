@@ -38,6 +38,9 @@ const LITHIUM_METAL_TYPES = new Set(['锂电池(锂金属电池)']);
 const EXCEL_HEADER_MAP: Record<string, string> = {
   'SKU 编码': 'sku',
   'SKU编码': 'sku',
+  'SKU Number': 'sku',
+  'SKU ID': 'externalSkuId',
+  '外部SKU ID': 'externalSkuId',
   '条形码编号': 'barcode',
   '品名(中文)': 'nameZh',
   '品名(英文)': 'nameEn',
@@ -142,6 +145,7 @@ export class ProductsService {
       andClauses.push({
         OR: [
           { sku: { contains: kw, mode: 'insensitive' } },
+          { externalSkuId: { contains: kw, mode: 'insensitive' } },
           { name: { contains: kw, mode: 'insensitive' } },
           { nameZh: { contains: kw, mode: 'insensitive' } },
           { nameEn: { contains: kw, mode: 'insensitive' } },
@@ -203,6 +207,7 @@ export class ProductsService {
     const row = await this.prisma.product.create({
       data: {
         sku: productData.sku,
+        externalSkuId: productData.externalSkuId?.trim() || null,
         name: productData.name || productData.nameZh || productData.nameEn || productData.sku,
         nameZh: productData.nameZh,
         nameEn: productData.nameEn,
@@ -291,6 +296,9 @@ export class ProductsService {
     const data: any = {};
     for (const [key, val] of Object.entries(fields)) {
       if (val !== undefined) data[key] = val;
+    }
+    if (data.externalSkuId !== undefined) {
+      data.externalSkuId = data.externalSkuId ? String(data.externalSkuId).trim() : null;
     }
     if (data.originCountry) data.originCountry = String(data.originCountry).toUpperCase();
     if (data.currency) data.currency = String(data.currency).toUpperCase();
@@ -583,6 +591,7 @@ export class ProductsService {
     return {
       id: row.id,
       sku: row.sku,
+      externalSkuId: row.externalSkuId ?? null,
       name: row.name,
       nameZh: row.nameZh,
       nameEn: row.nameEn,

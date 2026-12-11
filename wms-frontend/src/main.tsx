@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import ReactDOM from 'react-dom/client';
 import { App as AntdApp, ConfigProvider, theme as antdTheme, unstableSetRender } from 'antd';
+import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
 import App from './App.tsx';
 import { FeedbackBridge } from './utils/feedback';
@@ -8,10 +9,7 @@ import { useUiStore } from './store/ui';
 import { useThemeSync } from './hooks/useThemeSync';
 import './index.css';
 
-// antd 5's static APIs (message.*, Modal.confirm, notification.*) mount their own
-// React tree through the legacy ReactDOM.render, which React 19 removed — without
-// this they render nothing at all (every toast in the app was silent). Same code
-// as @ant-design/v5-patch-for-react-19.
+// React 19 compatibility patch for antd 5 imperative feedback portals
 type ContainerWithRoot = (Element | DocumentFragment) & { _reactRoot?: ReactDOM.Root };
 unstableSetRender((node, container: ContainerWithRoot) => {
   container._reactRoot ||= ReactDOM.createRoot(container);
@@ -23,143 +21,96 @@ unstableSetRender((node, container: ContainerWithRoot) => {
   };
 });
 
-export interface ThemedAppRootProps {
-  readonly children?: React.ReactNode;
-}
-
-const ThemedAppRoot: React.FC<ThemedAppRootProps> = () => {
-  const uiVersion = useUiStore((s) => s.uiVersion);
+const ThemedAppRoot: React.FC = () => {
   const themeMode = useUiStore((s) => s.themeMode);
+  const locale = useUiStore((s) => s.locale);
 
   useThemeSync();
 
   const antdConfig = useMemo(() => {
-    if (uiVersion === 'legacy') {
-      return {
-        algorithm: antdTheme.defaultAlgorithm,
-        token: {
-          colorPrimary: '#E61B2B',
-          colorPrimaryHover: '#C41522',
-          colorPrimaryActive: '#A2121C',
-          colorLink: '#C41522',
-          colorInfo: '#1677FF',
-          colorSuccess: '#389E0D',
-          colorWarning: '#D46B08',
-          colorError: '#B42318',
-          colorTextBase: '#1B1D21',
-          colorBgLayout: '#F3F4F6',
-          colorBorder: 'rgba(0,0,0,0.10)',
-          colorBorderSecondary: 'rgba(0,0,0,0.06)',
-          borderRadius: 8,
-          borderRadiusLG: 12,
-          borderRadiusSM: 8,
-          wireframe: false,
-          fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
-          fontSize: 14,
-          lineHeight: 1.625,
-          boxShadow: '0 1px 3px rgba(16,24,40,0.06), 0 1px 2px rgba(16,24,40,0.04)',
-          boxShadowSecondary:
-            '0 4px 8px -2px rgba(16,24,40,0.08), 0 2px 4px -2px rgba(16,24,40,0.04)',
-        },
-        components: {
-          Button: { primaryShadow: '0 1px 2px rgba(16,24,40,0.06)' },
-          Layout: { headerBg: '#E61B2B', headerColor: '#FFFFFF', headerHeight: 56 },
-          Table: {
-            headerBg: '#F8FAFC',
-            headerColor: '#43474E',
-            rowHoverBg: '#FEF3F4',
-            borderColor: 'rgba(0,0,0,0.06)',
-          },
-          Tag: { defaultBg: '#FEF3F4', defaultColor: '#A2121C' },
-          Card: { borderRadiusLG: 12 },
-          Modal: { borderRadiusLG: 12 },
-          Drawer: { borderRadiusLG: 12 },
-        },
-      };
-    }
-
     if (themeMode === 'dark') {
       return {
         algorithm: antdTheme.darkAlgorithm,
         token: {
           colorPrimary: '#E6397C',
-          colorPrimaryHover: '#CF2B6B',
-          colorPrimaryActive: '#B51E5A',
+          colorPrimaryHover: '#F24C8E',
+          colorPrimaryActive: '#C92567',
           colorLink: '#E6397C',
-          colorInfo: '#22D3EE',
-          colorSuccess: '#10B981',
-          colorWarning: '#F59E0B',
-          colorError: '#E6397C',
+          colorInfo: '#F08AB0',
+          colorSuccess: '#45B890',
+          colorWarning: '#E5A94C',
+          colorError: '#E05E68',
           colorTextBase: '#F4F4F6',
           colorBgBase: '#1A1A1D',
           colorBgLayout: '#1A1A1D',
-          colorBgContainer: '#232327',
-          colorBgElevated: '#232327',
-          colorBorder: '#323238',
-          colorBorderSecondary: '#323238',
-          borderRadius: 4,
-          borderRadiusLG: 6,
-          borderRadiusSM: 4,
+          colorBgContainer: '#242429',
+          colorBgElevated: '#2B2B32',
+          colorBorder: '#2F2F36',
+          colorBorderSecondary: '#2F2F36',
+          borderRadius: 12,
+          borderRadiusLG: 22,
+          borderRadiusSM: 8,
           wireframe: false,
           fontFamily:
-            '"Geist", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+            '"Plus Jakarta Sans", "Poppins", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
           fontSize: 13,
         },
         components: {
+          Card: { borderRadiusLG: 22 },
+          Modal: { borderRadiusLG: 22, contentBg: '#242429', headerBg: '#242429' },
+          Drawer: { borderRadiusLG: 22 },
           Table: {
-            headerBg: '#141417',
-            headerColor: '#B4B4BE',
-            rowHoverBg: 'rgba(230, 57, 124, 0.12)',
-            borderColor: '#323238',
+            headerBg: '#2B2B32',
+            headerColor: '#9A9AA5',
+            rowHoverBg: 'rgba(230, 57, 124, 0.10)',
+            borderColor: '#2F2F36',
           },
-          Card: { borderRadiusLG: 6 },
-          Modal: { borderRadiusLG: 6, contentBg: '#232327', headerBg: '#232327' },
-          Drawer: { borderRadiusLG: 6 },
         },
       };
     }
 
-    // Modern Light Mode (Default: 污白 #F1DDDF + 茶花红 #E72D48)
+    // V4 Light Mode (Default: Warm Creamy Off-White #F5EFEA + Deep Navy #122E8A)
     return {
       algorithm: antdTheme.defaultAlgorithm,
       token: {
-        colorPrimary: '#E72D48',
-        colorPrimaryHover: '#C91E38',
-        colorPrimaryActive: '#A6152C',
-        colorLink: '#E72D48',
-        colorInfo: '#0284C7',
-        colorSuccess: '#059669',
-        colorWarning: '#D97706',
-        colorError: '#E72D48',
-        colorTextBase: '#1C191B',
-        colorBgLayout: '#F1DDDF',
+        colorPrimary: '#122E8A',
+        colorPrimaryHover: '#0C226B',
+        colorPrimaryActive: '#081850',
+        colorLink: '#122E8A',
+        colorInfo: '#5C73C4',
+        colorSuccess: '#2FA37A',
+        colorWarning: '#E8A33D',
+        colorError: '#D64550',
+        colorTextBase: '#1A2342',
+        colorBgLayout: '#F5EFEA',
         colorBgContainer: '#FFFFFF',
-        colorBorder: '#DFC3C7',
-        colorBorderSecondary: '#EBD6D9',
-        borderRadius: 4,
-        borderRadiusLG: 6,
-        borderRadiusSM: 4,
+        colorBgElevated: '#FFFFFF',
+        colorBorder: '#EDE6DF',
+        colorBorderSecondary: '#EDE6DF',
+        borderRadius: 12,
+        borderRadiusLG: 22,
+        borderRadiusSM: 8,
         wireframe: false,
         fontFamily:
-          '"Geist", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+          '"Plus Jakarta Sans", "Poppins", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
         fontSize: 13,
       },
       components: {
+        Card: { borderRadiusLG: 22 },
+        Modal: { borderRadiusLG: 22 },
+        Drawer: { borderRadiusLG: 22 },
         Table: {
-          headerBg: '#FAF0F1',
-          headerColor: '#524649',
-          rowHoverBg: 'rgba(231, 45, 72, 0.06)',
-          borderColor: '#DFC3C7',
+          headerBg: '#FAF7F4',
+          headerColor: '#8A8480',
+          rowHoverBg: '#E6EAF6',
+          borderColor: '#EDE6DF',
         },
-        Card: { borderRadiusLG: 6 },
-        Modal: { borderRadiusLG: 6 },
-        Drawer: { borderRadiusLG: 6 },
       },
     };
-  }, [uiVersion, themeMode]);
+  }, [themeMode]);
 
   return (
-    <ConfigProvider locale={zhCN} theme={antdConfig}>
+    <ConfigProvider locale={locale === 'en' ? enUS : zhCN} theme={antdConfig}>
       <AntdApp>
         <FeedbackBridge />
         <App />

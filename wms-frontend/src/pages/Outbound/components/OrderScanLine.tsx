@@ -2,13 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Input, InputNumber, Space } from 'antd';
 import { ScanOutlined } from '@ant-design/icons';
 import request, { isStaleError, serverMessage } from '../../../utils/request';
+import { useI18n } from '../../../i18n';
 import type { OrderDetail } from './types';
 
 interface Props {
   order: OrderDetail;
   endpoint: 'pick' | 'pack';
   field: 'pickedQty' | 'packedQty';
-  verb: string; // 拣货 / 打包, for the status line
+  verb: string;
   disabled?: boolean;
   onScanned: (sku: string, qty: number) => void;
   onStale: () => void;
@@ -20,7 +21,16 @@ interface Props {
  * The input is never disabled while a request runs: focus() on a disabled input does
  * nothing, and a scanner gun needs the cursor back after every scan.
  */
-const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled, onScanned, onStale }) => {
+const OrderScanLine: React.FC<Props> = ({
+  order,
+  endpoint,
+  field,
+  verb,
+  disabled,
+  onScanned,
+  onStale,
+}) => {
+  const { tr } = useI18n();
   const scanRef = useRef<any>(null);
   const busyRef = useRef(false);
   const [value, setValue] = useState('');
@@ -39,14 +49,20 @@ const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled
     scanRef.current?.focus();
     if (!code) return;
     if (busyRef.current) {
-      setStatus({ ok: false, text: `❌ 上一次扫描还在处理，请重新扫描：${code}` });
+      setStatus({
+        ok: false,
+        text: tr(`Previous scan still processing, please rescan: ${code}`, `上一次扫描还在处理，请重新扫描：${code}`),
+      });
       return;
     }
 
     // The endpoints key on SKU, so a scanned barcode is resolved against this order first.
     const item = order.items.find((i) => i.sku === code || (i.barcode && i.barcode === code));
     if (!item) {
-      setStatus({ ok: false, text: `❌ 订单 ${order.orderNo} 中没有该商品：${code}` });
+      setStatus({
+        ok: false,
+        text: tr(`Item not found on order ${order.orderNo}: ${code}`, `订单 ${order.orderNo} 中没有该商品：${code}`),
+      });
       return;
     }
 
@@ -54,16 +70,28 @@ const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled
     busyRef.current = true;
     try {
       // The server owns the count and refuses to exceed it, so its answer is displayed.
-      const res: any = await request.post(`/outbound-orders/${order.id}/${endpoint}`, { sku: item.sku, qty: count });
+      const res: any = await request.post(`/outbound-orders/${order.id}/${endpoint}`, {
+        sku: item.sku,
+        qty: count,
+      });
       const updated = res?.data?.[field] ?? item[field] + count;
       onScanned(item.sku, updated);
-      setStatus({ ok: true, text: `✅ ${item.sku} 已${verb} ${updated}/${item.requiredQty}` });
+      setStatus({
+        ok: true,
+        text: tr(
+          `${item.sku} ${verb} ${updated}/${item.requiredQty}`,
+          `${item.sku} 已${verb} ${updated}/${item.requiredQty}`,
+        ),
+      });
     } catch (err) {
       if (isStaleError(err)) {
         onStale();
         return;
       }
-      setStatus({ ok: false, text: `❌ ${serverMessage(err) ?? `${item.sku} ${verb}失败`}` });
+      setStatus({
+        ok: false,
+        text: serverMessage(err) ?? tr(`${item.sku} ${verb} failed`, `${item.sku} ${verb}失败`),
+      });
     } finally {
       busyRef.current = false;
       setQty(1);
@@ -76,14 +104,14 @@ const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled
       <Space.Compact block>
         <Input
           aria-label="Scan SKU"
-          className="console-scan-input"
+          className="v4-mono"
           ref={scanRef}
           size="large"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onPressEnter={scan}
-          placeholder="扫描 / 输入 SKU 或条码后回车"
-          prefix={<ScanOutlined className="text-wms-accent" />}
+          placeholder={tr('Scan or enter SKU / barcode + Enter', '扫描 / 输入 SKU 或条码后回车')}
+          prefix={<ScanOutlined className="text-v4-primary" />}
           disabled={disabled}
           allowClear
         />
@@ -99,7 +127,7 @@ const OrderScanLine: React.FC<Props> = ({ order, endpoint, field, verb, disabled
         />
       </Space.Compact>
       {status && (
-        <div className="console-scan-feedback mt-2" role="status" aria-live="polite">
+        <div className="mt-2.5" role="status" aria-live="polite">
           <Alert type={status.ok ? 'success' : 'error'} message={status.text} showIcon />
         </div>
       )}

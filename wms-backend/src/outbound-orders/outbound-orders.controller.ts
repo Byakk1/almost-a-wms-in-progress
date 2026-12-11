@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { OutboundOrdersService } from './outbound-orders.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -10,6 +10,14 @@ import { CompletePackingDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
 import { MarkExceptionDto } from './dto/mark-exception.dto';
+import {
+  AssignPlatformBatchDto,
+  BatchSignoutDto,
+  BatchUpdateWeightDto,
+  PackBySkuScanDto,
+  UpdateOrderWeightDto,
+  UploadOrderLabelDto,
+} from './dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 
 @Controller()
@@ -38,6 +46,44 @@ export class OutboundOrdersController {
   @Get('outbound-orders/carriers')
   async carriers() {
     return ok(await this.svc.listCarriers());
+  }
+
+  // ─── Phase 1 static routes (MUST stay above outbound-orders/:id) ────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/batch-weight')
+  async batchWeight(@Body() body: BatchUpdateWeightDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.batchUpdateWeight(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('outbound-orders/batch-signout')
+  async batchSignout(@Body() body: BatchSignoutDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.batchSignout(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Get('outbound-orders/pack-by-sku/queue')
+  async packBySkuQueue(@Query('sku') sku?: string) {
+    return ok(await this.svc.packBySkuQueue(sku));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('outbound-orders/pack-by-sku/scan')
+  async packBySkuScan(@Body() body: PackBySkuScanDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.packBySkuScan(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('outbound-orders/platform-batches')
+  async listPlatformBatches() {
+    return ok(await this.svc.listPlatformBatches());
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/platform-batch')
+  async assignPlatformBatch(@Body() body: AssignPlatformBatchDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.assignPlatformBatch(body, req.user));
   }
 
   // ─── Detail ─────────────────────────────────────────────────────────
@@ -156,6 +202,34 @@ export class OutboundOrdersController {
   @Post('outbound-orders/:id/cancel')
   async cancel(@Param('id') id: string) {
     return ok(await this.svc.cancel(id));
+  }
+
+  // ─── Phase 1 per-order actions: Weight & Label Upload ───────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Put('outbound-orders/:id/weight')
+  async updateWeight(
+    @Param('id') id: string,
+    @Body() body: UpdateOrderWeightDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.updateWeight(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('outbound-orders/:id/labels')
+  async listLabels(@Param('id') id: string) {
+    return ok(await this.svc.listLabels(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/:id/labels')
+  async uploadLabel(
+    @Param('id') id: string,
+    @Body() body: UploadOrderLabelDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.uploadLabel(id, body, req.user));
   }
 
   // ─── Queries ────────────────────────────────────────────────────────

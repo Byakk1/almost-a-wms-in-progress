@@ -1,10 +1,17 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { assertTransition, OUTBOUND_TRANSITIONS, WAVE_TRANSITIONS } from '../common/state-machine';
+import {
+  assertTransition,
+  OUTBOUND_TRANSITIONS,
+  SECONDARY_SORT_TRANSITIONS,
+  WAVE_TRANSITIONS,
+} from '../common/state-machine';
 import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
+import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
+import type { Actor } from '../users/users.service';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
 
 const ACTIVE_WAVE_STATUSES = ['PENDING', 'RELEASED'];
@@ -760,5 +767,192 @@ export class WavesService {
       waveCount: createdWaves.length,
       waves: createdWaves,
     };
+  }
+
+  // ─── Phase 1: Secondary Sort Wall (二次分拣播种墙 · S8) ─────────────
+
+  async initSortWall(waveId: string, dto: InitSortWallDto, actor?: Actor) {
+    const wave = await this.prisma.wave.findUnique({
+      where: { id: waveId },
+      include: {
+        waveOrders: {
+          orderBy: { createdAt: 'asc' },
+          include: {
+            outboundOrder: {
+              include: { items: { select: { requiredQty: true } } },
+            },
+          },
+        },
+      },
+    });
+    if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
+    if (wave.status === 'CANCELLED') {
+      throw new BadRequestException('已取消波次不可创建播种墙');
+    }
+    if (wave.waveOrders.length === 0) {
+      throw new BadRequestException('波次内无出库单');
+    }
+
+    const existing = await this.prisma.secondarySortBatch.findFirst({
+      where: { waveId, status: { in: ['OPEN', 'COMPLETED'] } },
+      include: { slots: { orderBy: { slotNo: 'asc' } } },
+    });
+    if (existing) return existing;
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('secondary_sort_batch_no'))`;
+      const prefix = dailyPrefix('SW');
+      const last = await tx.secondarySortBatch.findFirst({
+        where: { batchNo: { startsWith: prefix } },
+        orderBy: { batchNo: 'desc' },
+        select: { batchNo: true },
+      });
+      const batchNo = nextDocNo(prefix, last?.batchNo ?? null);
+
+      const batch = await tx.secondarySortBatch.create({
+        data: {
+          batchNo,
+          waveId,
+          warehouseId: wave.warehouseId,
+          wallCode: dto.wallCode?.trim() || 'WALL-01',
+          status: 'OPEN',
+          createdBy: actor?.sub ?? null,
+          slots: {
+            create: wave.waveOrders.map((wo, idx) => ({
+              slotNo: idx + 1,
+              outboundOrderId: wo.outboundOrderId,
+              orderNo: wo.outboundOrder.orderNo,
+              requiredQty: wo.outboundOrder.items.reduce((sum, it) => sum + it.requiredQty, 0),
+              sortedQty: 0,
+              status: 'PENDING',
+            })),
+          },
+        },
+        include: { slots: { orderBy: { slotNo: 'asc' } } },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'SECONDARY_SORT_BATCH',
+          entityId: batch.id,
+          action: 'CREATE',
+          afterData: { batchNo, waveNo: wave.waveNo, wallCode: batch.wallCode, slotCount: batch.slots.length },
+          description: `初始化二次分拣播种墙 ${batchNo}（波次 ${wave.waveNo}，${batch.slots.length} 格口）`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      return batch;
+    });
+  }
+
+  async getSortWall(waveId: string) {
+    const wave = await this.prisma.wave.findUnique({ where: { id: waveId }, select: { id: true, warehouseId: true } });
+    if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
+
+    const batch = await this.prisma.secondarySortBatch.findFirst({
+      where: { waveId },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        wave: { select: { id: true, waveNo: true, status: true } },
+        slots: {
+          orderBy: { slotNo: 'asc' },
+          include: {
+            outboundOrder: {
+              select: {
+                id: true,
+                orderNo: true,
+                status: true,
+                items: {
+                  include: { product: { select: { sku: true, barcode: true, name: true } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!batch) return null;
+    return batch;
+  }
+
+  async scanSortWall(waveId: string, dto: ScanSortWallDto, actor?: Actor) {
+    const batch = await this.getSortWall(waveId);
+    if (!batch) {
+      throw new BadRequestException('该波次尚未初始化播种墙，请先开启播种墙');
+    }
+    if (batch.status !== 'OPEN') {
+      assertTransition(batch.status, 'COMPLETED', SECONDARY_SORT_TRANSITIONS, '播种墙');
+    }
+
+    const code = dto.skuOrBarcode.trim().toLowerCase();
+    const targetSlot = batch.slots.find((slot) => {
+      if (slot.sortedQty >= slot.requiredQty) return false;
+      return slot.outboundOrder.items.some(
+        (it) =>
+          it.product.sku.toLowerCase() === code ||
+          (it.product.barcode && it.product.barcode.toLowerCase() === code),
+      );
+    });
+
+    if (!targetSlot) {
+      throw new NotFoundException(`播种墙中暂无需要商品「${dto.skuOrBarcode}」的未齐套格口`);
+    }
+
+    const nextSortedQty = targetSlot.sortedQty + 1;
+    const slotReady = nextSortedQty >= targetSlot.requiredQty;
+    const nextSlotStatus = slotReady ? 'READY_TO_PACK' : 'SORTING';
+
+    const allReady = batch.slots.every((s) =>
+      s.id === targetSlot.id ? slotReady : s.sortedQty >= s.requiredQty,
+    );
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.secondarySortSlot.update({
+        where: { id: targetSlot.id },
+        data: { sortedQty: nextSortedQty, status: nextSlotStatus },
+      });
+
+      if (allReady) {
+        assertTransition(batch.status, 'COMPLETED', SECONDARY_SORT_TRANSITIONS, '播种墙');
+        await tx.secondarySortBatch.update({
+          where: { id: batch.id },
+          data: { status: 'COMPLETED' },
+        });
+      }
+
+      await this.opLog.log(
+        {
+          entityType: 'SECONDARY_SORT_BATCH',
+          entityId: batch.id,
+          action: 'SORT_SCAN',
+          afterData: {
+            slotNo: targetSlot.slotNo,
+            orderNo: targetSlot.orderNo,
+            skuOrBarcode: dto.skuOrBarcode.trim(),
+            sortedQty: nextSortedQty,
+            requiredQty: targetSlot.requiredQty,
+            batchCompleted: allReady,
+          },
+          description: `播种分拣 格口 #${targetSlot.slotNo}（${targetSlot.orderNo}）：${nextSortedQty}/${targetSlot.requiredQty}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return {
+        batchId: batch.id,
+        wallCode: batch.wallCode,
+        slotNo: targetSlot.slotNo,
+        orderId: targetSlot.outboundOrderId,
+        orderNo: targetSlot.orderNo,
+        sortedQty: nextSortedQty,
+        requiredQty: targetSlot.requiredQty,
+        slotReady,
+        batchCompleted: allReady,
+      };
+    });
   }
 }

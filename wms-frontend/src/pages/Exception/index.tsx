@@ -1,10 +1,20 @@
-import React, { useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Popconfirm, Drawer, Descriptions, Tag } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Descriptions, Drawer, Popconfirm } from 'antd';
+import { CopyOutlined } from '@ant-design/icons';
 import request from '../../utils/request';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
 import { message } from '../../utils/feedback';
+import { useI18n } from '../../i18n';
+import {
+  V4Card,
+  V4DataTable,
+  V4FilterBar,
+  V4PageHeader,
+  V4Segmented,
+  V4StatusPill,
+  type V4Column,
+  type V4Tone,
+} from '../../components/v4';
 
 type ExceptionStatus = 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED' | 'CANCELLED';
 
@@ -34,53 +44,134 @@ interface ExceptionCase {
 // Actions available per status — mirrors the ExceptionCaseService state guards:
 // OPEN → start/resolve/cancel; IN_PROGRESS → resolve/cancel; RESOLVED → close/cancel.
 // CLOSED / CANCELLED are terminal (no actions).
-const ACTIONS: Partial<
-  Record<ExceptionStatus, Array<{ key: string; label: string; danger?: boolean; needsResolution?: boolean }>>
-> = {
+interface ActionDef {
+  key: string;
+  enLabel: string;
+  zhLabel: string;
+  danger?: boolean;
+  needsResolution?: boolean;
+}
+
+const ACTIONS: Partial<Record<ExceptionStatus, ActionDef[]>> = {
   OPEN: [
-    { key: 'start', label: '开始处理' },
-    { key: 'resolve', label: '解决', needsResolution: true },
-    { key: 'cancel', label: '取消', danger: true },
+    { key: 'start', enLabel: 'Start', zhLabel: '开始处理' },
+    { key: 'resolve', enLabel: 'Resolve', zhLabel: '解决', needsResolution: true },
+    { key: 'cancel', enLabel: 'Cancel', zhLabel: '取消', danger: true },
   ],
   IN_PROGRESS: [
-    { key: 'resolve', label: '解决', needsResolution: true },
-    { key: 'cancel', label: '取消', danger: true },
+    { key: 'resolve', enLabel: 'Resolve', zhLabel: '解决', needsResolution: true },
+    { key: 'cancel', enLabel: 'Cancel', zhLabel: '取消', danger: true },
   ],
   RESOLVED: [
-    { key: 'close', label: '关闭' },
-    { key: 'cancel', label: '取消', danger: true },
+    { key: 'close', enLabel: 'Close', zhLabel: '关闭' },
+    { key: 'cancel', enLabel: 'Cancel', zhLabel: '取消', danger: true },
   ],
 };
 
-const SEVERITY_COLOR: Record<string, string> = {
-  LOW: 'default',
-  MEDIUM: 'blue',
-  HIGH: 'orange',
+const SEVERITY_TONE: Record<string, V4Tone> = {
+  LOW: 'neutral',
+  MEDIUM: 'primary',
+  HIGH: 'amber',
   CRITICAL: 'red',
 };
 
+const STATUS_TONE: Record<ExceptionStatus, V4Tone> = {
+  OPEN: 'red',
+  IN_PROGRESS: 'primary',
+  RESOLVED: 'green',
+  CLOSED: 'neutral',
+  CANCELLED: 'neutral',
+};
+
+const fmtDate = (v?: string | null) => (v ? v.replace('T', ' ').slice(0, 19) : '—');
+
 const ExceptionCenter: React.FC = () => {
-  const actionRef = useRef<ActionType>(null);
+  const { tr } = useI18n();
+
+  const [rows, setRows] = useState<ExceptionCase[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [total, setTotal] = useState(0);
+
+  const [typeInput, setTypeInput] = useState('');
+  const [appliedType, setAppliedType] = useState('');
+  const [entityTypeInput, setEntityTypeInput] = useState('');
+  const [appliedEntityType, setAppliedEntityType] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+
   const [detail, setDetail] = useState<ExceptionCase | null>(null);
   const [resolving, setResolving] = useState<ExceptionCase | null>(null);
 
-  const fetchList = async (params: any) => {
-    const { current, pageSize, ...rest } = params || {};
-    const res: any = await request.get('/exceptions', {
-      params: { page: current, pageSize, ...rest },
-    });
-    return {
-      data: res?.data ?? [],
-      success: true,
-      total: res?.pagination?.total ?? (res?.data?.length ?? 0),
-    };
+  const statusLabel = useCallback(
+    (status: ExceptionStatus) => {
+      switch (status) {
+        case 'OPEN':
+          return tr('Open', '待处理');
+        case 'IN_PROGRESS':
+          return tr('In Progress', '处理中');
+        case 'RESOLVED':
+          return tr('Resolved', '已解决');
+        case 'CLOSED':
+          return tr('Closed', '已关闭');
+        case 'CANCELLED':
+          return tr('Cancelled', '已取消');
+        default:
+          return status;
+      }
+    },
+    [tr]
+  );
+
+  const copyText = (text: string) => {
+    navigator.clipboard?.writeText(text);
+    message.success(tr(`Copied ${text}`, `已复制 ${text}`));
+  };
+
+  const fetchList = useCallback(
+    async (
+      p = page,
+      ps = pageSize,
+      st = statusFilter,
+      tp = appliedType,
+      et = appliedEntityType
+    ) => {
+      setLoading(true);
+      try {
+        const res: any = await request.get('/exceptions', {
+          params: {
+            page: p,
+            pageSize: ps,
+            status: st !== 'ALL' ? st : undefined,
+            type: tp.trim() || undefined,
+            entityType: et.trim() || undefined,
+          },
+        });
+        const list: ExceptionCase[] = Array.isArray(res?.data) ? res.data : [];
+        setRows(list);
+        setTotal(res?.pagination?.total ?? list.length);
+      } catch {
+        // request.ts interceptor already surfaces the error message
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, statusFilter, appliedType, appliedEntityType]
+  );
+
+  useEffect(() => {
+    void fetchList(page, pageSize, statusFilter, appliedType, appliedEntityType);
+  }, [fetchList, page, pageSize, statusFilter, appliedType, appliedEntityType]);
+
+  const reload = () => {
+    void fetchList(page, pageSize, statusFilter, appliedType, appliedEntityType);
   };
 
   const runAction = async (row: ExceptionCase, key: string, body?: Record<string, unknown>) => {
     try {
       await request.post(`/exceptions/${row.id}/${key}`, body);
-      message.success('操作成功');
-      actionRef.current?.reload();
+      message.success(tr('Action completed', '操作成功'));
+      reload();
       return true;
     } catch {
       // request.ts interceptor already surfaces the error message
@@ -91,124 +182,290 @@ const ExceptionCenter: React.FC = () => {
   const submitResolution = async ({ text }: ReasonValues) =>
     resolving ? runAction(resolving, 'resolve', { resolution: text }) : true;
 
-  const columns: ProColumns<ExceptionCase>[] = [
-    { title: '工单号', dataIndex: 'caseNo', copyable: true, width: 160, search: false },
-    { title: '类型', dataIndex: 'type', width: 140 },
+  const columns: V4Column<ExceptionCase>[] = [
     {
-      title: '严重度',
-      dataIndex: 'severity',
-      width: 90,
-      search: false,
-      render: (_, r) => <Tag color={SEVERITY_COLOR[r.severity] ?? 'default'}>{r.severity}</Tag>,
+      key: 'caseNo',
+      title: tr('Case #', '工单号'),
+      dataIndex: 'caseNo',
+      sortable: true,
+      render: (r) => (
+        <span className="inline-flex items-center gap-1.5 v4-mono text-[12.5px] font-semibold text-v4-ink">
+          <span>{r.caseNo}</span>
+          <button
+            type="button"
+            aria-label={tr('Copy case number', '复制工单号')}
+            onClick={(e) => {
+              e.stopPropagation();
+              copyText(r.caseNo);
+            }}
+            className="border-0 bg-transparent p-0.5 text-v4-muted hover:text-v4-primary cursor-pointer"
+          >
+            <CopyOutlined className="text-[11px]" />
+          </button>
+        </span>
+      ),
     },
-    { title: '标题', dataIndex: 'title', ellipsis: true, search: false },
     {
-      title: '关联单据',
+      key: 'type',
+      title: tr('Type', '类型'),
+      dataIndex: 'type',
+      sortable: true,
+      render: (r) => <span className="v4-mono text-[12px] text-v4-ink">{r.type}</span>,
+    },
+    {
+      key: 'severity',
+      title: tr('Severity', '严重度'),
+      dataIndex: 'severity',
+      render: (r) => (
+        <V4StatusPill label={r.severity} tone={SEVERITY_TONE[r.severity] ?? 'neutral'} />
+      ),
+    },
+    {
+      key: 'title',
+      title: tr('Title', '标题'),
+      dataIndex: 'title',
+      render: (r) => (
+        <span className="block max-w-[240px] truncate font-medium text-v4-ink" title={r.title}>
+          {r.title}
+        </span>
+      ),
+    },
+    {
+      key: 'entityType',
+      title: tr('Linked Document', '关联单据'),
       dataIndex: 'entityType',
-      width: 170,
-      render: (_, r) => (
-        <span>
+      render: (r) => (
+        <span className="v4-mono text-[12px] text-v4-ink">
           {r.entityType}
           {r.entityNo ? ` / ${r.entityNo}` : ''}
         </span>
       ),
     },
     {
-      title: '状态',
+      key: 'status',
+      title: tr('Status', '状态'),
       dataIndex: 'status',
-      width: 110,
-      valueEnum: {
-        OPEN: { text: '待处理', status: 'Error' },
-        IN_PROGRESS: { text: '处理中', status: 'Processing' },
-        RESOLVED: { text: '已解决', status: 'Success' },
-        CLOSED: { text: '已关闭', status: 'Default' },
-        CANCELLED: { text: '已取消', status: 'Default' },
-      },
+      render: (r) => (
+        <V4StatusPill label={statusLabel(r.status)} tone={STATUS_TONE[r.status] ?? 'neutral'} />
+      ),
     },
-    { title: '创建时间', dataIndex: 'createdAt', valueType: 'dateTime', width: 160, search: false },
     {
-      title: '操作',
-      valueType: 'option',
-      width: 200,
-      render: (_, row) => {
+      key: 'createdAt',
+      title: tr('Created At', '创建时间'),
+      dataIndex: 'createdAt',
+      mono: true,
+      sortable: true,
+      render: (r) => <span className="v4-mono text-[12px] text-v4-muted">{fmtDate(r.createdAt)}</span>,
+    },
+    {
+      key: 'actions',
+      title: tr('Actions', '操作'),
+      align: 'right',
+      render: (row) => {
         const acts = ACTIONS[row.status] ?? [];
-        const nodes = acts.map((a) => a.needsResolution ? (
-          <a key={a.key} className="text-primary hover:text-primary-light font-medium" onClick={() => setResolving(row)}>
-            {a.label}
-          </a>
-        ) : (
-          <Popconfirm
-            key={a.key}
-            title={`确认执行「${a.label}」？`}
-            onConfirm={() => runAction(row, a.key)}
-            okText="确认"
-            cancelText="取消"
+        return (
+          <div
+            className="inline-flex flex-wrap items-center justify-end gap-2.5"
+            onClick={(e) => e.stopPropagation()}
           >
-            <a
-              className={
-                a.danger
-                  ? 'text-red-500 hover:text-red-400 font-medium'
-                  : 'text-primary hover:text-primary-light font-medium'
+            {acts.map((a) => {
+              const label = tr(a.enLabel, a.zhLabel);
+              if (a.needsResolution) {
+                return (
+                  <button
+                    key={a.key}
+                    type="button"
+                    onClick={() => setResolving(row)}
+                    className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer"
+                  >
+                    {label}
+                  </button>
+                );
               }
+              return (
+                <Popconfirm
+                  key={a.key}
+                  title={tr(`Confirm action "${a.enLabel}"?`, `确认执行「${a.zhLabel}」？`)}
+                  onConfirm={() => void runAction(row, a.key)}
+                  okText={tr('Confirm', '确认')}
+                  cancelText={tr('Cancel', '取消')}
+                >
+                  <button
+                    type="button"
+                    className={`border-0 bg-transparent p-0 text-[12px] font-semibold hover:underline cursor-pointer ${
+                      a.danger ? 'text-v4-red' : 'text-v4-primary'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                </Popconfirm>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setDetail(row)}
+              className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-muted hover:text-v4-primary hover:underline cursor-pointer"
             >
-              {a.label}
-            </a>
-          </Popconfirm>
-        ));
-        nodes.push(
-          <a key="detail" className="text-secondary hover:text-blue-400" onClick={() => setDetail(row)}>
-            详情
-          </a>,
+              {tr('Details', '详情')}
+            </button>
+          </div>
         );
-        return nodes;
       },
     },
   ];
 
   return (
-    <PageContainer header={{ title: '异常中心', subTitle: '跨单据的统一异常工单：登记、处理、解决与关闭' }}>
-      <ProTable<ExceptionCase>
-        columns={columns}
-        actionRef={actionRef}
-        cardBordered
-        request={fetchList}
-        rowKey="id"
-        search={{ labelWidth: 'auto', collapsed: false }}
-        pagination={{ pageSize: 10, showSizeChanger: true }}
-        dateFormatter="string"
-        headerTitle="异常工单列表"
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Exception Center', '异常中心')}
+        subtitle={tr(
+          'Unified cross-document exception tickets: log, investigate, resolve, and close',
+          '跨单据的统一异常工单：登记、处理、解决与关闭'
+        )}
       />
+
+      <V4Card
+        title={tr('Exception Tickets', '异常工单列表')}
+        extra={
+          <V4Segmented
+            value={statusFilter}
+            onChange={(val) => {
+              setPage(1);
+              setStatusFilter(val);
+            }}
+            options={[
+              { value: 'ALL', label: tr('All', '全部') },
+              { value: 'OPEN', label: tr('Open', '待处理') },
+              { value: 'IN_PROGRESS', label: tr('In Progress', '处理中') },
+              { value: 'RESOLVED', label: tr('Resolved', '已解决') },
+              { value: 'CLOSED', label: tr('Closed', '已关闭') },
+              { value: 'CANCELLED', label: tr('Cancelled', '已取消') },
+            ]}
+          />
+        }
+      >
+        <V4DataTable
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          loading={loading}
+          onRowClick={(r) => setDetail(r)}
+          emptyText={tr('No exception cases found', '暂无异常工单')}
+          toolbar={
+            <V4FilterBar
+              searchValue={typeInput}
+              onSearchChange={setTypeInput}
+              onSearchSubmit={() => {
+                setPage(1);
+                setAppliedType(typeInput);
+                setAppliedEntityType(entityTypeInput);
+              }}
+              searchPlaceholder={tr('Filter by exception type...', '按异常类型搜索…')}
+              filters={
+                <input
+                  type="text"
+                  value={entityTypeInput}
+                  onChange={(e) => setEntityTypeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      setPage(1);
+                      setAppliedType(typeInput);
+                      setAppliedEntityType(entityTypeInput);
+                    }
+                  }}
+                  placeholder={tr('Entity type (e.g. OUTBOUND)...', '关联单据类型…')}
+                  className="v4-input w-[200px]"
+                />
+              }
+              onReset={() => {
+                setTypeInput('');
+                setAppliedType('');
+                setEntityTypeInput('');
+                setAppliedEntityType('');
+                setStatusFilter('ALL');
+                setPage(1);
+              }}
+              onRefresh={reload}
+              loading={loading}
+            />
+          }
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+            },
+          }}
+        />
+      </V4Card>
+
       <ReasonModal
         open={!!resolving}
-        title={resolving ? `解决异常工单 ${resolving.caseNo}` : '解决异常工单'}
-        label="解决方案 / 处理结果"
+        title={
+          resolving
+            ? tr(`Resolve Exception ${resolving.caseNo}`, `解决异常工单 ${resolving.caseNo}`)
+            : tr('Resolve Exception', '解决异常工单')
+        }
+        label={tr('Resolution / Outcome', '解决方案 / 处理结果')}
         required
         onSubmit={submitResolution}
         onClose={() => setResolving(null)}
       />
-      <Drawer width={540} open={!!detail} onClose={() => setDetail(null)} title={detail?.caseNo}>
+
+      <Drawer
+        width={540}
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        title={detail?.caseNo}
+      >
         {detail && (
           <Descriptions column={1} bordered size="small">
-            <Descriptions.Item label="标题">{detail.title}</Descriptions.Item>
-            <Descriptions.Item label="类型">{detail.type}</Descriptions.Item>
-            <Descriptions.Item label="严重度">
-              <Tag color={SEVERITY_COLOR[detail.severity] ?? 'default'}>{detail.severity}</Tag>
+            <Descriptions.Item label={tr('Title', '标题')}>{detail.title}</Descriptions.Item>
+            <Descriptions.Item label={tr('Type', '类型')}>
+              <span className="v4-mono">{detail.type}</span>
             </Descriptions.Item>
-            <Descriptions.Item label="状态">{detail.status}</Descriptions.Item>
-            <Descriptions.Item label="关联单据">
-              {detail.entityType}
-              {detail.entityNo ? ` / ${detail.entityNo}` : ''}
+            <Descriptions.Item label={tr('Severity', '严重度')}>
+              <V4StatusPill
+                label={detail.severity}
+                tone={SEVERITY_TONE[detail.severity] ?? 'neutral'}
+              />
             </Descriptions.Item>
-            <Descriptions.Item label="描述">{detail.description || '—'}</Descriptions.Item>
-            <Descriptions.Item label="解决方案">{detail.resolution || '—'}</Descriptions.Item>
-            <Descriptions.Item label="处理人">{detail.resolvedBy || '—'}</Descriptions.Item>
-            <Descriptions.Item label="解决时间">{detail.resolvedAt || '—'}</Descriptions.Item>
-            <Descriptions.Item label="创建人">{detail.createdBy || '—'}</Descriptions.Item>
-            <Descriptions.Item label="创建时间">{detail.createdAt}</Descriptions.Item>
+            <Descriptions.Item label={tr('Status', '状态')}>
+              <V4StatusPill
+                label={statusLabel(detail.status)}
+                tone={STATUS_TONE[detail.status] ?? 'neutral'}
+              />
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Linked Document', '关联单据')}>
+              <span className="v4-mono">
+                {detail.entityType}
+                {detail.entityNo ? ` / ${detail.entityNo}` : ''}
+              </span>
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Description', '描述')}>
+              {detail.description || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Resolution', '解决方案')}>
+              {detail.resolution || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Resolved By', '处理人')}>
+              {detail.resolvedBy || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Resolved At', '解决时间')}>
+              <span className="v4-mono">{fmtDate(detail.resolvedAt)}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Created By', '创建人')}>
+              {detail.createdBy || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Created At', '创建时间')}>
+              <span className="v4-mono">{fmtDate(detail.createdAt)}</span>
+            </Descriptions.Item>
           </Descriptions>
         )}
       </Drawer>
-    </PageContainer>
+    </div>
   );
 };
 

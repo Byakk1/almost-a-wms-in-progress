@@ -2,9 +2,12 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { assertWarehouseAccess } from '../common/warehouse-scope';
+import { BillsService } from '../bills/bills.service';
+import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
+import { dailyPrefix, nextDocNo } from '../common/doc-no';
 import { CarrierAdapter, SandboxCarrierAdapter } from './carrier-adapter';
 import { GenerateLabelDto, ImportFuelActualsDto, TrackingWebhookDto } from './dto/carriers.dto';
+import type { ConfirmationCode } from '../bills/dto/bill.dto';
 
 /**
  * P2-03: Carrier Integration Service — pluggable label generation + tracking no
@@ -18,6 +21,7 @@ export class CarriersService {
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
     private readonly integrations: IntegrationsService,
+    private readonly billsService: BillsService,
   ) {}
 
   async generateLabel(orderId: string, dto: GenerateLabelDto, actor?: { sub?: string }) {
@@ -106,45 +110,238 @@ export class CarriersService {
   }
 
   /**
-   * P2-03: Match carrier fuel surcharge bill rows against provisional CustomerBills.
-   * Supports dryRun preview (default true for safety when omitted).
+   * P2-03 + Phase 0: Match carrier pass-through fuel surcharge rows against provisional
+   * CustomerBills. Supports dryRun preview (default true), staged logging, or live
+   * finalization via BillsService.finalize() when `dryRun=false` & `applyFinalize=true`.
    */
   async importFuelActuals(dto: ImportFuelActualsDto, actor?: { sub?: string }) {
     const dryRun = dto.dryRun !== false;
-    const results: Array<{ billNo: string; matched: boolean; billId?: string; fuelAmount: number; status: string }> = [];
+    const applyFinalize = !dryRun && dto.applyFinalize === true;
+    const surchargeCode = (dto.surchargeCode?.trim() || 'FUEL').toUpperCase();
+    const confirmations: ConfirmationCode[] = dto.confirmations ?? [];
+
+    const surchargeDef = await this.prisma.surcharge.findUnique({
+      where: { code: surchargeCode },
+      select: { code: true, calcType: true },
+    });
+    if (surchargeDef && surchargeDef.calcType !== 'PASS_THROUGH') {
+      throw new BadRequestException(
+        `附加费 ${surchargeCode} 的计算方式为 ${surchargeDef.calcType}，仅 PASS_THROUGH（实报实销）支持实报导入`,
+      );
+    }
+
+    const results: Array<{
+      billNo: string;
+      matched: boolean;
+      billId?: string;
+      surchargeCode: string;
+      fuelAmount: number;
+      status: string;
+      finalizedAmount?: number;
+      pendingCodes?: string[];
+      pendingConfirmations?: ConfirmationCode[];
+      blockers?: string[];
+      error?: string;
+    }> = [];
 
     for (const row of dto.rows ?? []) {
+      const billNo = row.billNo.trim();
       const bill = await this.prisma.customerBill.findUnique({
-        where: { billNo: row.billNo.trim() },
+        where: { billNo },
         include: { items: true },
       });
       if (!bill) {
-        results.push({ billNo: row.billNo, matched: false, fuelAmount: row.fuelAmount, status: 'NOT_FOUND' });
+        results.push({
+          billNo,
+          matched: false,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: 'NOT_FOUND',
+        });
         continue;
       }
-      const fuelItem = bill.items.find((it) => it.feeType === 'FUEL' && it.isProvisional);
+
+      const fuelItem = bill.items.find(
+        (it) =>
+          it.feeType === surchargeCode &&
+          it.isProvisional &&
+          (it.kind === 'SURCHARGE' || it.kind === null),
+      );
       if (!bill.isProvisional || !fuelItem) {
-        results.push({ billNo: row.billNo, matched: true, billId: bill.id, fuelAmount: row.fuelAmount, status: 'NOT_PROVISIONAL_FUEL' });
+        results.push({
+          billNo,
+          matched: true,
+          billId: bill.id,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: 'NOT_PROVISIONAL_FUEL',
+        });
         continue;
       }
-      results.push({ billNo: row.billNo, matched: true, billId: bill.id, fuelAmount: row.fuelAmount, status: dryRun ? 'READY_TO_FINALIZE' : 'STAGED_FOR_FINALIZE' });
-      if (!dryRun) {
+
+      const actuals = [{ code: surchargeCode, amount: row.fuelAmount }];
+
+      if (dryRun) {
+        const preview = await this.billsService.previewFinalize(bill.id, actuals, confirmations);
+        results.push({
+          billNo,
+          matched: true,
+          billId: bill.id,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: preview.isProvisional ? 'STILL_PROVISIONAL' : 'READY_TO_FINALIZE',
+          pendingCodes: preview.pendingCodes,
+          pendingConfirmations: preview.pendingConfirmations,
+          blockers: preview.blockers,
+        });
+        continue;
+      }
+
+      if (!applyFinalize) {
         await this.opLog.log({
           entityType: 'CUSTOMER_BILL',
           entityId: bill.id,
           action: 'FUEL_ACTUAL_IMPORTED',
-          afterData: { billNo: bill.billNo, fuelAmount: row.fuelAmount },
-          description: `导入承运商燃油实报金额 ${bill.billNo}：${row.fuelAmount}`,
+          afterData: { billNo: bill.billNo, surchargeCode, fuelAmount: row.fuelAmount },
+          description: `导入承运商实报金额 ${bill.billNo}（${surchargeCode}）：${row.fuelAmount}`,
           operatorId: actor?.sub,
+        });
+        results.push({
+          billNo,
+          matched: true,
+          billId: bill.id,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: 'STAGED_FOR_FINALIZE',
+        });
+        continue;
+      }
+
+      try {
+        const preview = await this.billsService.previewFinalize(bill.id, actuals, confirmations);
+        if (preview.isProvisional) {
+          results.push({
+            billNo,
+            matched: true,
+            billId: bill.id,
+            surchargeCode,
+            fuelAmount: row.fuelAmount,
+            status: 'STILL_PROVISIONAL',
+            pendingCodes: preview.pendingCodes,
+            pendingConfirmations: preview.pendingConfirmations,
+            blockers: preview.blockers,
+          });
+          continue;
+        }
+
+        const finalized = await this.billsService.finalize(bill.id, actuals, confirmations);
+        results.push({
+          billNo,
+          matched: true,
+          billId: bill.id,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: 'FINALIZED',
+          finalizedAmount: Number(finalized.amount),
+        });
+      } catch (err) {
+        results.push({
+          billNo,
+          matched: true,
+          billId: bill.id,
+          surchargeCode,
+          fuelAmount: row.fuelAmount,
+          status: 'FAILED',
+          error: err instanceof Error ? err.message : String(err),
         });
       }
     }
 
     return {
       dryRun,
+      applyFinalize,
+      surchargeCode,
       totalRows: results.length,
-      matchedCount: results.filter((r) => r.status === 'READY_TO_FINALIZE' || r.status === 'STAGED_FOR_FINALIZE').length,
+      matchedCount: results.filter((r) =>
+        ['READY_TO_FINALIZE', 'STAGED_FOR_FINALIZE', 'FINALIZED', 'STILL_PROVISIONAL'].includes(
+          r.status,
+        ),
+      ).length,
+      finalizedCount: results.filter((r) => r.status === 'FINALIZED').length,
+      stillProvisionalCount: results.filter((r) => r.status === 'STILL_PROVISIONAL').length,
       results,
+    };
+  }
+
+  /**
+   * Phase 1: Scan shipped orders whose carrier trackingTrace indicates an exception
+   * and idempotently create POST_SHIP OutboundException records.
+   */
+  async syncCarrierIssues(actor?: { sub?: string }) {
+    const scope = scopedWarehouseId();
+    if (scope === NO_WAREHOUSE_SENTINEL) {
+      return { scannedCount: 0, createdCount: 0, createdOrderNos: [] as string[] };
+    }
+
+    const candidates = await this.prisma.outboundOrder.findMany({
+      where: {
+        status: 'SHIPPED',
+        trackingTrace: { not: null },
+        ...(scope ? { warehouseId: scope } : {}),
+      },
+      include: {
+        exceptions: { where: { status: 'OPEN' }, select: { id: true } },
+      },
+      take: 300,
+    });
+
+    const issuePattern = /\b(EXCEPTION|UNDELIVERABLE|LOST|DAMAGED|HELD|RETURN_TO_SENDER)\b/i;
+    const createdOrderNos: string[] = [];
+
+    for (const order of candidates) {
+      if (!order.trackingTrace || !issuePattern.test(order.trackingTrace)) continue;
+      if (order.exceptions.length > 0) continue;
+
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('outbound_exception_no'))`;
+        const prefix = dailyPrefix('EX');
+        const last = await tx.outboundException.findFirst({
+          where: { exceptionNo: { startsWith: prefix } },
+          orderBy: { exceptionNo: 'desc' },
+          select: { exceptionNo: true },
+        });
+        const exceptionNo = nextDocNo(prefix, last?.exceptionNo ?? null);
+
+        await tx.outboundException.create({
+          data: {
+            exceptionNo,
+            outboundOrderId: order.id,
+            type: 'OTHER',
+            stage: 'POST_SHIP',
+            reason: `承运商轨迹异常同步：${order.trackingTrace}`,
+            status: 'OPEN',
+          },
+        });
+
+        await this.opLog.log(
+          {
+            entityType: 'OUTBOUND_ORDER',
+            entityId: order.id,
+            action: 'CARRIER_ISSUE_SYNC',
+            afterData: { exceptionNo, trackingTrace: order.trackingTrace },
+            description: `同步服务商问题件 ${order.orderNo} -> ${exceptionNo}`,
+            operatorId: actor?.sub,
+          },
+          tx,
+        );
+      });
+      createdOrderNos.push(order.orderNo);
+    }
+
+    return {
+      scannedCount: candidates.length,
+      createdCount: createdOrderNos.length,
+      createdOrderNos,
     };
   }
 }

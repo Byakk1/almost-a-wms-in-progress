@@ -30,6 +30,11 @@ export class CreateProductDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(64, { message: '外部 SKU ID 最长 64 字符' })
+  externalSkuId?: string;
+
+  @IsOptional()
+  @IsString()
   @MaxLength(50)
   barcode?: string;
 

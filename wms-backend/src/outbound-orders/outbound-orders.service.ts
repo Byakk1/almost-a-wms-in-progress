@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OutboundOrderStatus } from '@prisma/client';
 import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
@@ -7,12 +7,24 @@ import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
+import { SerialsService } from '../serials/serials.service';
+import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
+import { LogisticsRulesService } from '../logistics/logistics-rules.service';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { PackOutboundItemDto } from './dto/pack-outbound-item.dto';
-import { CompletePackingDto, PackingParcelDto } from './dto/complete-packing.dto';
+import { CompletePackingDto, PackagingConsumptionItemDto, PackingParcelDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
+import {
+  AssignPlatformBatchDto,
+  BatchSignoutDto,
+  BatchUpdateWeightDto,
+  PackBySkuScanDto,
+  UpdateOrderWeightDto,
+  UploadOrderLabelDto,
+} from './dto/phase1-outbound.dto';
+import type { Actor } from '../users/users.service';
 
 // cm³ → volumetric kg; the divisor BoxesService.measure and billing use.
 const BOX_VOL_DIVISOR = 5000;
@@ -27,6 +39,9 @@ export class OutboundOrdersService {
     private prisma: PrismaService,
     private opLog: OperationLogService,
     private invTx: InventoryTransactionService,
+    @Optional() private readonly serials?: SerialsService,
+    @Optional() private readonly warehouseConfig?: WarehouseConfigService,
+    @Optional() private readonly logisticsRules?: LogisticsRulesService,
   ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
@@ -68,10 +83,12 @@ export class OutboundOrdersService {
         totalItems,
         items: items.map((item) => ({
           sku: item.product?.sku,
+          externalSkuId: item.product?.externalSkuId ?? null,
           productName: item.product?.name,
           requiredQty: item.requiredQty,
           pickedQty: item.pickedQty,
           packedQty: item.packedQty,
+          shippedQty: item.shippedQty,
         })),
       };
     });
@@ -98,7 +115,18 @@ export class OutboundOrdersService {
     }
     const products = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
-      select: { id: true, customerId: true },
+      select: {
+        id: true,
+        customerId: true,
+        declaredValue: true,
+        currency: true,
+        batteryConfig: true,
+        isHazardous: true,
+        weight: true,
+        length: true,
+        width: true,
+        height: true,
+      },
     });
     if (products.length !== productIds.length) {
       const found = new Set(products.map((p) => p.id));
@@ -110,7 +138,71 @@ export class OutboundOrdersService {
       throw new BadRequestException(`商品 ${foreign.id} 不属于该客户`);
     }
 
-    return { items, fields, warehouseId };
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    const resolvedItems = items.map((i) => {
+      const prod = productMap.get(i.productId);
+      const declaredValue =
+        i.declaredValue ?? (prod?.declaredValue != null ? Number(prod.declaredValue) : null);
+      const currency = (i.currency?.trim() || prod?.currency?.trim() || 'USD').toUpperCase();
+      return {
+        productId: i.productId,
+        requiredQty: i.requiredQty,
+        declaredValue,
+        currency,
+      };
+    });
+
+    // Phase 2: Auto-normalize province alias, detect ODA remote area, evaluate routing/blocking rules
+    const enrichedFields: Record<string, unknown> = { ...fields };
+    if (this.logisticsRules) {
+      const hasBattery = products.some(
+        (p) => Boolean(p.batteryConfig) && !['不含电池', 'NONE'].includes(String(p.batteryConfig).trim()),
+      );
+      const isHazardous = products.some((p) => Boolean(p.isHazardous));
+      const estimatedWeight =
+        fields.totalWeightKg ??
+        items.reduce((s, i) => s + Number(productMap.get(i.productId)?.weight ?? 0) * i.requiredQty, 0);
+      const maxLengthCm = Math.max(
+        0,
+        Number(fields.packageLength ?? 0),
+        Number(fields.packageWidth ?? 0),
+        Number(fields.packageHeight ?? 0),
+        ...products.map((p) => Math.max(Number(p.length ?? 0), Number(p.width ?? 0), Number(p.height ?? 0))),
+      );
+
+      const evalRes = await this.logisticsRules.evaluate({
+        country: fields.recipientCountry,
+        province: fields.recipientProvince,
+        city: fields.recipientCity,
+        postalCode: fields.recipientZip,
+        address1: fields.recipientAddress1,
+        carrier: fields.carrier,
+        weightKg: estimatedWeight > 0 ? estimatedWeight : undefined,
+        maxLengthCm: maxLengthCm > 0 ? maxLengthCm : undefined,
+        hasBattery,
+        isHazardous,
+      });
+
+      if (evalRes.blocked) {
+        throw new BadRequestException(evalRes.blockReason || '命中物流拦截规则，禁止创建该出库单');
+      }
+      if (evalRes.normalizedProvince && fields.recipientProvince) {
+        enrichedFields.recipientProvince = evalRes.normalizedProvince;
+      }
+      if (!fields.carrier && evalRes.recommendedCarrier) {
+        enrichedFields.carrier = evalRes.recommendedCarrier;
+      }
+      if (!fields.serviceName && evalRes.recommendedServiceName) {
+        enrichedFields.serviceName = evalRes.recommendedServiceName;
+      }
+      enrichedFields.isOdaRemote = evalRes.isOdaRemote;
+      enrichedFields.addressCheckStatus = evalRes.addressCheckStatus;
+      enrichedFields.addressCheckNotes = evalRes.addressIssues.length
+        ? evalRes.addressIssues.join('; ')
+        : null;
+    }
+
+    return { items: resolvedItems, fields: enrichedFields as typeof fields, warehouseId };
   }
 
   async create(body: CreateOutboundOrderDto) {
@@ -138,7 +230,12 @@ export class OutboundOrdersService {
             submittedAt: new Date(),
             status: 'PENDING',
             items: {
-              create: items.map((i) => ({ productId: i.productId, requiredQty: i.requiredQty })),
+              create: items.map((i) => ({
+                productId: i.productId,
+                requiredQty: i.requiredQty,
+                declaredValue: i.declaredValue,
+                currency: i.currency,
+              })),
             },
           },
           include: { items: { include: { product: true } } },
@@ -215,7 +312,12 @@ export class OutboundOrdersService {
               submittedAt: new Date(),
               status: 'PENDING',
               items: {
-                create: items.map((i) => ({ productId: i.productId, requiredQty: i.requiredQty })),
+                create: items.map((i) => ({
+                  productId: i.productId,
+                  requiredQty: i.requiredQty,
+                  declaredValue: i.declaredValue,
+                  currency: i.currency,
+                })),
               },
             },
             select: { id: true, orderNo: true },
@@ -323,13 +425,17 @@ export class OutboundOrdersService {
         },
         exceptions: true,
         boxes: { orderBy: { createdAt: 'asc' } },
+        serials: {
+          select: { id: true, serialNo: true, productId: true, status: true },
+          orderBy: { createdAt: 'asc' },
+        },
       },
     });
 
     if (!order) throw new NotFoundException('出库单不存在');
     assertWarehouseAccess(order.warehouseId);
 
-    const { customer, warehouse, items, exceptions, boxes, ...fields } = order;
+    const { customer, warehouse, items, exceptions, boxes, serials, ...fields } = order;
     return {
       ...fields, // all scalar columns, incl. the fulfillment fields
       customerName: customer?.name || 'Unknown',
@@ -337,12 +443,31 @@ export class OutboundOrdersService {
       warehouseAddress: warehouse?.address ?? null, // 仓库地址 (derived)
       totalProductCount: items.reduce((s, i) => s + i.requiredQty, 0), // 产品总数 (derived)
       items: items.map((item) => ({
+        productId: item.productId,
         sku: item.product?.sku,
+        externalSkuId: item.product?.externalSkuId ?? null,
         productName: item.product?.name,
+        nameZh: item.product?.nameZh ?? null,
+        nameEn: item.product?.nameEn ?? null,
         barcode: item.product?.barcode ?? null,
+        hasSerialNumber: item.product?.hasSerialNumber ?? false,
+        boundSerialNos: serials
+          .filter((s) => s.productId === item.productId)
+          .map((s) => s.serialNo),
         requiredQty: item.requiredQty,
         pickedQty: item.pickedQty,
         packedQty: item.packedQty,
+        shippedQty: item.shippedQty,
+        declaredValue:
+          item.declaredValue != null
+            ? Number(item.declaredValue)
+            : item.product?.declaredValue != null
+              ? Number(item.product.declaredValue)
+              : null,
+        currency: item.currency ?? item.product?.currency ?? 'USD',
+        hasShippingBag: item.product?.hasShippingBag ?? false,
+        productWeight: item.product?.weight != null ? Number(item.product.weight) : null,
+        weightUnit: item.product?.weightUnit ?? 'kg',
         allocations: item.allocations.map((a) => ({
           locationCode: a.inventory?.location?.code ?? null,
           batchNo: a.inventory?.batchNo ?? null,
@@ -698,6 +823,10 @@ export class OutboundOrdersService {
         throw new BadRequestException('打包数量超出需求数量');
       }
 
+      if (body.serialNos?.length && this.serials) {
+        await this.serials.bindToOutboundOrderInTx(tx, id, body.serialNos, item.productId);
+      }
+
       const updatedItem = await tx.outboundItem.update({
         where: { id: item.id },
         data: { packedQty: item.packedQty + qty },
@@ -781,9 +910,10 @@ export class OutboundOrdersService {
 
     // The box number is the one thing here that can collide with another request.
     // The whole transaction is retried: a retry inside it would run on an aborted one.
+    const packagingMaterials = body?.packagingMaterials ?? [];
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.completePackingOnce(id, parcels);
+        return await this.completePackingOnce(id, parcels, packagingMaterials);
       } catch (e) {
         if (!isUniqueViolation(e) || attempt >= 5) throw e;
       }
@@ -799,11 +929,12 @@ export class OutboundOrdersService {
       heightCm: number | null;
       pieces?: number;
     }>,
+    packagingMaterials: PackagingConsumptionItemDto[] = [],
   ) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
-        include: { items: true },
+        include: { items: { include: { product: true } } },
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
@@ -812,6 +943,38 @@ export class OutboundOrdersService {
       const allPacked = order.items.every((i) => i.packedQty >= i.requiredQty);
       if (!allPacked) {
         throw new BadRequestException('尚有未打包完成的 SKU');
+      }
+
+      // Phase 2: Enforce full SN binding on every serialized SKU before sealing
+      for (const item of order.items) {
+        if (item.product?.hasSerialNumber) {
+          const boundCount = await tx.productSerial.count({
+            where: {
+              outboundOrderId: id,
+              productId: item.productId,
+              status: 'BOUND_OUTBOUND',
+            },
+          });
+          if (boundCount !== item.requiredQty) {
+            throw new BadRequestException(
+              `商品 ${item.product.sku} 开启了序列号全链路强控，需绑定 ${item.requiredQty} 个序列号后方可完成打包（当前已绑 ${boundCount} 个）`,
+            );
+          }
+        }
+      }
+
+      // Phase 2: Atomically deduct selected packaging materials & create billable consumptions
+      if (packagingMaterials.length > 0 && this.warehouseConfig) {
+        for (const pm of packagingMaterials) {
+          await this.warehouseConfig.consumePackagingInTx(tx, {
+            materialId: pm.materialId,
+            customerId: order.customerId,
+            outboundOrderId: order.id,
+            orderNo: order.orderNo,
+            qty: pm.qty,
+            billable: true,
+          });
+        }
       }
 
       const totalPackedPieces = order.items.reduce((s, i) => s + i.packedQty, 0);
@@ -1046,9 +1209,19 @@ export class OutboundOrdersService {
             tx,
           );
         }
+        const shippedQty = item.packedQty > 0 ? item.packedQty : item.requiredQty;
+        await tx.outboundItem.update({
+          where: { id: item.id },
+          data: { shippedQty },
+        });
       }
 
       const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
+
+      // Phase 2: Advance bound serial numbers to SHIPPED
+      if (this.serials) {
+        await this.serials.markOrderSerialsShippedInTx(tx, id, shippedAt);
+      }
 
       // The order's box leaves with it.
       const boxes = await tx.box.findMany({ where: { outboundOrderId: id, status: 'MEASURED' } });
@@ -1235,6 +1408,9 @@ export class OutboundOrdersService {
 
       // Release any reservations back to available stock.
       await this.releaseAllocations(tx, order);
+      if (this.serials) {
+        await this.serials.releaseOrderSerialsInTx(tx, id);
+      }
 
       const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
 
@@ -1673,6 +1849,427 @@ export class OutboundOrdersService {
         await tx.outboundAllocation.delete({ where: { id: alloc.id } });
       }
     }
+  }
+
+  // ─── Phase 1: Weight Update, Label Upload, Bulk Signout, Pack-by-SKU, Platform Batches ───
+
+  async updateWeight(id: string, dto: UpdateOrderWeightDto, actor?: Actor) {
+    const order = await this.findOrThrow(id);
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('已取消订单不可修改重量');
+    }
+
+    const actual = Number(dto.actualWeightKg);
+    const volWeight =
+      dto.lengthCm && dto.widthCm && dto.heightCm
+        ? Number(((dto.lengthCm * dto.widthCm * dto.heightCm) / 5000).toFixed(3))
+        : 0;
+    const billing =
+      dto.billingWeightKg !== undefined
+        ? Number(dto.billingWeightKg)
+        : Number(Math.max(actual, volWeight).toFixed(3));
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.outboundOrder.update({
+        where: { id },
+        data: {
+          packageActualWeight: actual,
+          packageBillingWeight: billing,
+          ...(dto.lengthCm !== undefined ? { packageLength: dto.lengthCm } : {}),
+          ...(dto.widthCm !== undefined ? { packageWidth: dto.widthCm } : {}),
+          ...(dto.heightCm !== undefined ? { packageHeight: dto.heightCm } : {}),
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: 'OUTBOUND_ORDER',
+          entityId: id,
+          action: 'UPDATE_WEIGHT',
+          beforeData: {
+            packageActualWeight: order.packageActualWeight,
+            packageBillingWeight: order.packageBillingWeight,
+          },
+          afterData: {
+            packageActualWeight: actual,
+            packageBillingWeight: billing,
+            reason: dto.reason ?? null,
+          },
+          description: `更改签出重 ${order.orderNo}：实重 ${actual}kg / 计费重 ${billing}kg`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      return updated;
+    });
+  }
+
+  async batchUpdateWeight(dto: BatchUpdateWeightDto, actor?: Actor) {
+    const results: Array<{
+      ref: string;
+      orderId?: string;
+      orderNo?: string;
+      status: 'UPDATED' | 'NOT_FOUND' | 'FAILED';
+      error?: string;
+    }> = [];
+
+    for (const row of dto.rows) {
+      const ref = row.orderNo || row.trackingNo || row.orderId || '';
+      try {
+        const order = row.orderId
+          ? await this.prisma.outboundOrder.findUnique({ where: { id: row.orderId } })
+          : row.orderNo
+            ? await this.prisma.outboundOrder.findUnique({ where: { orderNo: row.orderNo.trim() } })
+            : row.trackingNo
+              ? await this.prisma.outboundOrder.findFirst({ where: { trackingNo: row.trackingNo.trim() } })
+              : null;
+
+        if (!order) {
+          results.push({ ref, status: 'NOT_FOUND', error: '订单不存在' });
+          continue;
+        }
+        await this.updateWeight(
+          order.id,
+          {
+            actualWeightKg: row.actualWeightKg,
+            billingWeightKg: row.billingWeightKg,
+            reason: dto.reason,
+          },
+          actor,
+        );
+        results.push({ ref, orderId: order.id, orderNo: order.orderNo, status: 'UPDATED' });
+      } catch (err) {
+        results.push({
+          ref,
+          status: 'FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      total: results.length,
+      updatedCount: results.filter((r) => r.status === 'UPDATED').length,
+      results,
+    };
+  }
+
+  async listLabels(orderId: string) {
+    await this.findOrThrow(orderId);
+    return this.prisma.orderLabel.findMany({
+      where: { outboundOrderId: orderId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        source: true,
+        format: true,
+        fileName: true,
+        carrier: true,
+        trackingNo: true,
+        uploadedBy: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  async uploadLabel(orderId: string, dto: UploadOrderLabelDto, actor?: Actor) {
+    const order = await this.findOrThrow(orderId);
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('已取消订单不可上传面单');
+    }
+    const maxBytes = 2 * 1024 * 1024;
+    const approxBytes = Math.ceil((dto.contentBase64.length * 3) / 4);
+    if (approxBytes > maxBytes) {
+      throw new BadRequestException('面单文件过大，单文件上限 2MB');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const label = await tx.orderLabel.create({
+        data: {
+          outboundOrderId: orderId,
+          warehouseId: order.warehouseId,
+          source: 'UPLOADED',
+          format: dto.format,
+          fileName: dto.fileName.trim(),
+          contentBase64: dto.contentBase64,
+          carrier: dto.carrier?.trim() || order.carrier || null,
+          trackingNo: dto.trackingNo?.trim() || order.trackingNo || null,
+          uploadedBy: actor?.sub ?? null,
+        },
+      });
+
+      if (dto.carrier?.trim() || dto.trackingNo?.trim()) {
+        await tx.outboundOrder.update({
+          where: { id: orderId },
+          data: {
+            ...(dto.carrier?.trim() ? { carrier: dto.carrier.trim() } : {}),
+            ...(dto.trackingNo?.trim() ? { trackingNo: dto.trackingNo.trim() } : {}),
+          },
+        });
+      }
+
+      await this.opLog.log(
+        {
+          entityType: 'OUTBOUND_ORDER',
+          entityId: orderId,
+          action: 'UPLOAD_LABEL',
+          afterData: {
+            labelId: label.id,
+            format: label.format,
+            fileName: label.fileName,
+            trackingNo: label.trackingNo,
+          },
+          description: `上传订单面单 ${order.orderNo}（${label.fileName}）`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return label;
+    });
+  }
+
+  async batchSignout(dto: BatchSignoutDto, actor?: Actor) {
+    const results: Array<{
+      ref: string;
+      orderId?: string;
+      orderNo?: string;
+      status: 'SIGNED_OUT' | 'NOT_FOUND' | 'INVALID_STATE' | 'FAILED';
+      error?: string;
+    }> = [];
+
+    for (const row of dto.rows) {
+      const ref = row.orderNo?.trim() || row.trackingNo?.trim() || '';
+      if (!ref) {
+        results.push({ ref, status: 'NOT_FOUND', error: '缺少单号或跟踪号' });
+        continue;
+      }
+      const order = row.orderNo?.trim()
+        ? await this.prisma.outboundOrder.findUnique({ where: { orderNo: row.orderNo.trim() } })
+        : await this.prisma.outboundOrder.findFirst({ where: { trackingNo: row.trackingNo!.trim() } });
+
+      if (!order) {
+        results.push({ ref, status: 'NOT_FOUND', error: '订单不存在' });
+        continue;
+      }
+
+      try {
+        assertWarehouseAccess(order.warehouseId);
+        if (order.status === 'SHIPPED') {
+          await this.sign(order.id);
+          results.push({ ref, orderId: order.id, orderNo: order.orderNo, status: 'SIGNED_OUT' });
+        } else if (order.status === 'PACKED') {
+          await this.ship(order.id, {});
+          if (actor?.role === 'SUPER_ADMIN' || actor?.role === 'WAREHOUSE_ADMIN') {
+            await this.sign(order.id);
+          }
+          results.push({ ref, orderId: order.id, orderNo: order.orderNo, status: 'SIGNED_OUT' });
+        } else {
+          results.push({
+            ref,
+            orderId: order.id,
+            orderNo: order.orderNo,
+            status: 'INVALID_STATE',
+            error: `当前状态 ${order.status} 不可批量签出`,
+          });
+        }
+      } catch (err) {
+        results.push({
+          ref,
+          orderId: order.id,
+          orderNo: order.orderNo,
+          status: 'FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      total: results.length,
+      signedCount: results.filter((r) => r.status === 'SIGNED_OUT').length,
+      results,
+    };
+  }
+
+  async packBySkuQueue(sku?: string) {
+    const wh = scopedWarehouseId();
+    const orders = await this.prisma.outboundOrder.findMany({
+      where: {
+        status: { in: ['PICKED', 'PACKING'] },
+        ...(wh ? { warehouseId: wh } : {}),
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 200,
+      include: {
+        customer: { select: { code: true, name: true } },
+        items: { include: { product: { select: { id: true, sku: true, barcode: true, name: true, weight: true } } } },
+      },
+    });
+
+    const q = sku?.trim().toLowerCase();
+    const singleSkuOrders = orders.filter((o) => {
+      if (o.items.length !== 1) return false;
+      if (!q) return true;
+      const p = o.items[0].product;
+      return (
+        p.sku.toLowerCase() === q ||
+        (p.barcode && p.barcode.toLowerCase() === q)
+      );
+    });
+
+    return singleSkuOrders.map((o) => ({
+      orderId: o.id,
+      orderNo: o.orderNo,
+      status: o.status,
+      customerName: o.customer?.name ?? '',
+      carrier: o.carrier,
+      trackingNo: o.trackingNo,
+      sku: o.items[0].product.sku,
+      barcode: o.items[0].product.barcode,
+      productName: o.items[0].product.name,
+      requiredQty: o.items[0].requiredQty,
+      packedQty: o.items[0].packedQty,
+      unitWeightKg: Number(o.items[0].product.weight ?? 0.5),
+    }));
+  }
+
+  async packBySkuScan(dto: PackBySkuScanDto, actor?: Actor) {
+    const code = dto.skuOrBarcode.trim();
+    const queue = await this.packBySkuQueue(code);
+    if (queue.length === 0) {
+      throw new NotFoundException(`暂无匹配 SKU/条码「${code}」的待打包单品订单`);
+    }
+
+    const target = queue[0];
+    if (target.status === 'PICKED') {
+      await this.startPacking(target.orderId);
+    }
+
+    const remaining = Math.max(0, target.requiredQty - target.packedQty);
+    if (remaining > 0) {
+      await this.pack(target.orderId, { sku: target.sku, qty: remaining });
+    }
+
+    const fallbackWeight = Number(
+      (dto.weightKg ?? Math.max(0.1, target.unitWeightKg * target.requiredQty)).toFixed(3),
+    );
+    const completed = await this.completePacking(target.orderId, {
+      actualWeightKg: fallbackWeight,
+    });
+
+    await this.opLog.log({
+      entityType: 'OUTBOUND_ORDER',
+      entityId: target.orderId,
+      action: 'PACK_BY_SKU',
+      afterData: { sku: target.sku, qty: target.requiredQty, actualWeight: fallbackWeight },
+      description: `按SKU极速打包完成 ${target.orderNo}（${target.sku} × ${target.requiredQty}）`,
+      operatorId: actor?.sub,
+    });
+
+    return {
+      orderId: target.orderId,
+      orderNo: target.orderNo,
+      sku: target.sku,
+      packedQty: target.requiredQty,
+      remainingInQueue: queue.length - 1,
+      order: completed,
+    };
+  }
+
+  async listPlatformBatches() {
+    const wh = scopedWarehouseId();
+    const rows = await this.prisma.outboundOrder.findMany({
+      where: {
+        platformBatchNo: { not: null },
+        ...(wh ? { warehouseId: wh } : {}),
+      },
+      select: {
+        id: true,
+        orderNo: true,
+        status: true,
+        platformCode: true,
+        platformBatchNo: true,
+        carrier: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+
+    const grouped = new Map<
+      string,
+      {
+        platformBatchNo: string;
+        platformCode: string;
+        orderCount: number;
+        shippedCount: number;
+        statuses: Record<string, number>;
+        latestAt: Date;
+      }
+    >();
+
+    for (const r of rows) {
+      const key = r.platformBatchNo!;
+      const cur = grouped.get(key) ?? {
+        platformBatchNo: key,
+        platformCode: r.platformCode || 'GENERIC',
+        orderCount: 0,
+        shippedCount: 0,
+        statuses: {},
+        latestAt: r.createdAt,
+      };
+      cur.orderCount += 1;
+      if (r.status === 'SHIPPED' || r.status === 'SIGNED') cur.shippedCount += 1;
+      cur.statuses[r.status] = (cur.statuses[r.status] ?? 0) + 1;
+      if (r.createdAt > cur.latestAt) cur.latestAt = r.createdAt;
+      grouped.set(key, cur);
+    }
+
+    return [...grouped.values()].sort((a, b) => b.latestAt.getTime() - a.latestAt.getTime());
+  }
+
+  async assignPlatformBatch(dto: AssignPlatformBatchDto, actor?: Actor) {
+    const orderIds = [...new Set(dto.orderIds)];
+    const orders = await this.prisma.outboundOrder.findMany({
+      where: { id: { in: orderIds } },
+      select: { id: true, orderNo: true, warehouseId: true, status: true },
+    });
+    if (orders.length !== orderIds.length) {
+      throw new NotFoundException('部分出库单不存在');
+    }
+    for (const o of orders) {
+      assertWarehouseAccess(o.warehouseId);
+      if (o.status === 'CANCELLED') {
+        throw new BadRequestException(`已取消订单 ${o.orderNo} 不可加入平台发货批次`);
+      }
+    }
+
+    const platform = (dto.platformCode?.trim() || 'PLATFORM').toUpperCase();
+    const batchNo =
+      dto.platformBatchNo?.trim() ||
+      `${dailyPrefix(`PB-${platform.slice(0, 6)}`)}${String(Math.floor(Math.random() * 900) + 100)}`;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.outboundOrder.updateMany({
+        where: { id: { in: orderIds } },
+        data: {
+          platformBatchNo: batchNo,
+          ...(dto.platformCode?.trim() ? { platformCode: platform } : {}),
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: 'PLATFORM_BATCH',
+          entityId: batchNo,
+          action: 'ASSIGN',
+          afterData: { platformBatchNo: batchNo, platformCode: platform, orderCount: orderIds.length },
+          description: `创建/分配平台发货批次 ${batchNo}（${orderIds.length} 单）`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+    });
+
+    return { platformBatchNo: batchNo, platformCode: platform, orderCount: orderIds.length };
   }
 
   private async findOrThrow(id: string) {

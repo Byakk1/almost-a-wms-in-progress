@@ -30,4 +30,10 @@ export class CarriersController {
   async importFuel(@Body() body: ImportFuelActualsDto, @Req() req: { user: Actor }) {
     return ok(await this.svc.importFuelActuals(body, req.user));
   }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('sync-issues')
+  async syncIssues(@Req() req: { user: Actor }) {
+    return ok(await this.svc.syncCarrierIssues(req.user));
+  }
 }

@@ -1,18 +1,15 @@
 import React, { useState } from 'react';
-import { PageContainer } from '@ant-design/pro-components';
-import { Alert, Button, Card, Input, InputNumber, Segmented, Space, Typography } from 'antd';
+import { Alert, Button, Input, InputNumber } from 'antd';
 import { ScanOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
+import { useI18n } from '../../i18n';
+import { V4Card, V4PageHeader, V4Segmented } from '../../components/v4';
 
 type PdaMode = 'PICK' | 'PUTAWAY' | 'REPLENISH';
 
-/**
- * P2-04: Mobile / Handheld PDA Scan-First Workbench.
- * Enforces bin barcode confirmation during picking (`locationCode`) and provides
- * single-column high-contrast touch inputs for handheld RF scanners.
- */
 const PdaWorkbench: React.FC = () => {
+  const { tr } = useI18n();
   const [mode, setMode] = useState<PdaMode>('PICK');
   const [targetId, setTargetId] = useState('');
   const [locationCode, setLocationCode] = useState('');
@@ -24,14 +21,14 @@ const PdaWorkbench: React.FC = () => {
   const handleSubmit = async () => {
     setFeedback(null);
     if (!targetId.trim()) {
-      message.warning('请先扫描任务 / 订单 ID');
+      message.warning(tr('Please scan order or task ID first', '请先扫描任务 / 订单 ID'));
       return;
     }
     setSubmitting(true);
     try {
       if (mode === 'PICK') {
         if (!locationCode.trim() || !sku.trim()) {
-          message.warning('拣货必须扫描库位条码与商品 SKU');
+          message.warning(tr('Both bin barcode and SKU are required for picking', '拣货必须扫描库位条码与商品 SKU'));
           return;
         }
         const res: any = await request.post(`/outbound-orders/${targetId.trim()}/pick`, {
@@ -40,30 +37,39 @@ const PdaWorkbench: React.FC = () => {
           locationCode: locationCode.trim(),
         });
         const d = res?.data;
-        const txt = `拣货登记成功：${d?.sku}（${d?.pickedQty}/${d?.requiredQty}）${d?.allPicked ? ' · 整单已拣齐' : ''}`;
+        const txt = tr(
+          `Pick recorded: ${d?.sku} (${d?.pickedQty}/${d?.requiredQty})${d?.allPicked ? ' · Order fully picked' : ''}`,
+          `拣货登记成功：${d?.sku}（${d?.pickedQty}/${d?.requiredQty}）${d?.allPicked ? ' · 整单已拣齐' : ''}`
+        );
         setFeedback({ type: 'success', text: txt });
         message.success(txt);
       } else if (mode === 'PUTAWAY') {
         if (!locationCode.trim()) {
-          message.warning('请扫描目标库位条码');
+          message.warning(tr('Please scan destination bin barcode', '请扫描目标库位条码'));
           return;
         }
         await request.put(`/putaway-tasks/${targetId.trim()}/putaway`, {
           locationId: locationCode.trim(),
           qty,
         });
-        const txt = `上架完成：任务 ${targetId.trim()} → ${locationCode.trim()} × ${qty}`;
+        const txt = tr(
+          `Putaway complete: Task ${targetId.trim()} -> ${locationCode.trim()} x ${qty}`,
+          `上架完成：任务 ${targetId.trim()} → ${locationCode.trim()} × ${qty}`
+        );
         setFeedback({ type: 'success', text: txt });
         message.success(txt);
       } else {
         await request.post(`/replenishment/${targetId.trim()}/execute`, { movedQty: qty });
-        const txt = `补货完成：任务 ${targetId.trim()} × ${qty}`;
+        const txt = tr(
+          `Replenishment complete: Task ${targetId.trim()} x ${qty}`,
+          `补货完成：任务 ${targetId.trim()} × ${qty}`
+        );
         setFeedback({ type: 'success', text: txt });
         message.success(txt);
       }
       setSku('');
     } catch (e: any) {
-      const msg = e?.response?.data?.message || '操作失败，请核对条码';
+      const msg = e?.response?.data?.message || tr('Operation failed; verify barcodes', '操作失败，请核对条码');
       setFeedback({ type: 'error', text: String(msg) });
     } finally {
       setSubmitting(false);
@@ -71,91 +77,101 @@ const PdaWorkbench: React.FC = () => {
   };
 
   return (
-    <PageContainer
-      header={{
-        title: 'PDA 移动扫码作业台',
-        subTitle: '专为手持终端与扫码枪优化，支持拣货库位条码复核、上架与动态补货执行',
-      }}
-    >
-      <div style={{ maxWidth: 520, margin: '0 auto' }}>
-        <Card>
-          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            <Segmented
-              block
-              size="large"
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('PDA Handheld Scan Workbench', 'PDA 移动扫码作业台')}
+        subtitle={tr(
+          'Touch-optimized single-column workflow for RF barcode scanners: pick bin verification, putaway & replenishment',
+          '专为手持终端与扫码枪优化，支持拣货库位条码复核、上架与动态补货执行'
+        )}
+      />
+
+      <div className="mx-auto max-w-[540px]">
+        <V4Card className="space-y-5">
+          <div className="flex justify-center">
+            <V4Segmented
               value={mode}
               onChange={(v) => {
-                setMode(v as PdaMode);
+                setMode(v);
                 setFeedback(null);
               }}
               options={[
-                { label: '扫码拣货（复核库位）', value: 'PICK' },
-                { label: '扫码上架', value: 'PUTAWAY' },
-                { label: '执行补货', value: 'REPLENISH' },
+                { value: 'PICK', label: tr('Scan Pick', '扫码拣货') },
+                { value: 'PUTAWAY', label: tr('Scan Putaway', '扫码上架') },
+                { value: 'REPLENISH', label: tr('Replenish', '执行补货') },
               ]}
             />
+          </div>
 
+          <div className="space-y-4">
             <div>
-              <Typography.Text strong>
-                {mode === 'PICK' ? '出库单 ID' : mode === 'PUTAWAY' ? '上架任务 ID' : '补货任务 ID'}
-              </Typography.Text>
+              <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                {mode === 'PICK'
+                  ? tr('Outbound Order ID', '出库单 ID')
+                  : mode === 'PUTAWAY'
+                    ? tr('Putaway Task ID', '上架任务 ID')
+                    : tr('Replenishment Task ID', '补货任务 ID')}
+              </label>
               <Input
                 size="large"
                 prefix={<ScanOutlined />}
-                placeholder="扫描或输入单据 / 任务 ID"
+                placeholder={tr('Scan or enter order / task ID', '扫描或输入单据 / 任务 ID')}
                 value={targetId}
                 onChange={(e) => setTargetId(e.target.value)}
                 allowClear
-                className="mt-1 wms-mono"
+                className="v4-mono"
               />
             </div>
 
             {mode !== 'REPLENISH' && (
               <div>
-                <Typography.Text strong>
-                  {mode === 'PICK' ? '复核库位条码（强制校验）' : '目标库位条码'}
-                </Typography.Text>
+                <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                  {mode === 'PICK'
+                    ? tr('Bin Barcode Confirmation (Required)', '复核库位条码（强制校验）')
+                    : tr('Target Bin Barcode', '目标库位条码')}
+                </label>
                 <Input
                   size="large"
                   prefix={<ScanOutlined />}
-                  placeholder="扫描库位编码，如 A-01-01"
+                  placeholder={tr('Scan bin code e.g. A-01-01', '扫描库位编码，如 A-01-01')}
                   value={locationCode}
                   onChange={(e) => setLocationCode(e.target.value)}
                   allowClear
-                  className="mt-1 wms-mono"
+                  className="v4-mono"
                 />
               </div>
             )}
 
             {mode === 'PICK' && (
               <div>
-                <Typography.Text strong>商品 SKU 条码</Typography.Text>
+                <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                  {tr('Product SKU Barcode', '商品 SKU 条码')}
+                </label>
                 <Input
                   size="large"
                   prefix={<ScanOutlined />}
-                  placeholder="扫描商品 SKU"
+                  placeholder={tr('Scan product SKU', '扫描商品 SKU')}
                   value={sku}
                   onChange={(e) => setSku(e.target.value)}
                   onPressEnter={handleSubmit}
                   allowClear
-                  className="mt-1 wms-mono"
+                  className="v4-mono"
                 />
               </div>
             )}
 
             <div>
-              <Typography.Text strong>作业数量</Typography.Text>
-              <div>
-                <InputNumber
-                  size="large"
-                  min={1}
-                  precision={0}
-                  value={qty}
-                  onChange={(v) => setQty(Number(v || 1))}
-                  style={{ width: '100%' }}
-                  className="mt-1"
-                />
-              </div>
+              <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                {tr('Quantity', '作业数量')}
+              </label>
+              <InputNumber
+                size="large"
+                min={1}
+                precision={0}
+                value={qty}
+                onChange={(v) => setQty(Number(v || 1))}
+                style={{ width: '100%' }}
+              />
             </div>
 
             {feedback && <Alert type={feedback.type} showIcon message={feedback.text} />}
@@ -167,14 +183,14 @@ const PdaWorkbench: React.FC = () => {
               icon={<CheckCircleOutlined />}
               loading={submitting}
               onClick={handleSubmit}
-              style={{ height: 48, fontSize: 16 }}
+              style={{ height: 48, fontSize: 15 }}
             >
-              确认提交扫码作业
+              {tr('Confirm Scan Submission', '确认提交扫码作业')}
             </Button>
-          </Space>
-        </Card>
+          </div>
+        </V4Card>
       </div>
-    </PageContainer>
+    </div>
   );
 };
 

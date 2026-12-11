@@ -1,33 +1,41 @@
-import React, { useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Button,
-  Card,
-  Col,
   Descriptions,
   Drawer,
   Form,
   Input,
   Modal,
   Popconfirm,
-  Row,
   Select,
   Space,
-  Statistic,
   Table,
 } from 'antd';
 import {
   CheckOutlined,
   DeleteOutlined,
   EyeOutlined,
-  PlusOutlined,
   PrinterOutlined,
   SendOutlined,
 } from '@ant-design/icons';
 import request, { isStaleError } from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  V4PageHeader,
+  V4Card,
+  V4FilterBar,
+  V4DataTable,
+  V4StatusPill,
+  V4KpiCard,
+  IconTransit,
+  IconOutbound,
+  IconWarehouse,
+  IconPlus,
+  type V4Column,
+  type V4Tone,
+} from '../../../components/v4';
 
 type ManifestStatus = 'DRAFT' | 'READY' | 'HANDED_OVER' | 'CANCELLED';
 
@@ -50,19 +58,29 @@ interface ManifestRow {
   createdAt: string;
 }
 
-const STATUS_ENUM = {
-  DRAFT: { text: '草稿', status: 'Default' },
-  READY: { text: '待交接', status: 'Warning' },
-  HANDED_OVER: { text: '已交接', status: 'Success' },
-  CANCELLED: { text: '已取消', status: 'Error' },
+const STATUS_META: Record<ManifestStatus, { en: string; zh: string; tone: V4Tone }> = {
+  DRAFT: { en: 'Draft', zh: '草稿', tone: 'neutral' },
+  READY: { en: 'Ready', zh: '待交接', tone: 'amber' },
+  HANDED_OVER: { en: 'Handed Over', zh: '已交接', tone: 'green' },
+  CANCELLED: { en: 'Cancelled', zh: '已取消', tone: 'red' },
 };
 
 const fmtDate = (v?: string | null) => (v ? v.replace('T', ' ').slice(0, 19) : '—');
 
 const ShipmentMain: React.FC = () => {
-  const actionRef = useRef<ActionType>(null);
+  const { tr } = useI18n();
   const canManage = useCan('shipment.manage');
   const canCancel = useCan('shipment.cancel');
+
+  const [rows, setRows] = useState<ManifestRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [total, setTotal] = useState(0);
+
+  const [manifestNoFilter, setManifestNoFilter] = useState('');
+  const [carrierFilter, setCarrierFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
 
   const [summary, setSummary] = useState({
     pendingHandover: 0,
@@ -88,24 +106,55 @@ const ShipmentMain: React.FC = () => {
   const [handoverForm] = Form.useForm();
   const [handingOver, setHandingOver] = useState(false);
 
-  const reload = () => actionRef.current?.reload();
+  const fetchShipments = useCallback(
+    async (
+      nextPage = page,
+      nextPageSize = pageSize,
+      filters?: { manifestNo?: string; carrier?: string; status?: string },
+    ) => {
+      const f = filters ?? { manifestNo: manifestNoFilter, carrier: carrierFilter, status: statusFilter };
+      setLoading(true);
+      try {
+        const res: any = await request.get('/shipments', {
+          params: {
+            page: nextPage,
+            pageSize: nextPageSize,
+            status: f.status || undefined,
+            carrier: f.carrier?.trim() || undefined,
+            keyword: f.manifestNo?.trim() || undefined,
+          },
+        });
+        if (res?.summary) setSummary(res.summary);
+        const list: ManifestRow[] = res?.data ?? [];
+        setRows(list);
+        setTotal(res?.pagination?.total ?? list.length);
+      } catch {
+        // handled by interceptor
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, manifestNoFilter, carrierFilter, statusFilter],
+  );
 
-  const fetchShipments = async (params: any) => {
-    const res: any = await request.get('/shipments', {
-      params: {
-        page: params.current ?? 1,
-        pageSize: params.pageSize ?? 15,
-        status: params.status || undefined,
-        carrier: params.carrier || undefined,
-        keyword: params.manifestNo || undefined,
-      },
-    });
-    if (res?.summary) setSummary(res.summary);
-    return {
-      data: res?.data ?? [],
-      success: true,
-      total: res?.pagination?.total ?? 0,
-    };
+  useEffect(() => {
+    fetchShipments(page, pageSize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, statusFilter]);
+
+  const reload = () => fetchShipments(page, pageSize);
+
+  const handleSearch = () => {
+    setPage(1);
+    fetchShipments(1, pageSize);
+  };
+
+  const handleReset = () => {
+    setManifestNoFilter('');
+    setCarrierFilter('');
+    setStatusFilter('');
+    setPage(1);
+    fetchShipments(1, pageSize, { manifestNo: '', carrier: '', status: '' });
   };
 
   const loadEligible = async (warehouseId?: string, carrier?: string) => {
@@ -153,7 +202,7 @@ const ShipmentMain: React.FC = () => {
         remark: vals.remark || undefined,
         outboundOrderIds: selectedOrderIds,
       });
-      message.success('承运商交接单已创建');
+      message.success(tr('Carrier manifest created', '承运商交接单已创建'));
       setCreateOpen(false);
       createForm.resetFields();
       setSelectedOrderIds([]);
@@ -183,7 +232,7 @@ const ShipmentMain: React.FC = () => {
       await request.post(`/shipments/${detailData.id}/orders`, {
         trackingNos: [scanCode.trim()],
       });
-      message.success(`已加入 ${scanCode.trim()}`);
+      message.success(tr(`Added ${scanCode.trim()}`, `已加入 ${scanCode.trim()}`));
       setScanCode('');
       await openDetail(detailData.id);
       reload();
@@ -201,7 +250,7 @@ const ShipmentMain: React.FC = () => {
     if (!detailData) return;
     try {
       await request.delete(`/shipments/${detailData.id}/orders/${outboundOrderId}`);
-      message.success('已从交接单移除');
+      message.success(tr('Removed from manifest', '已从交接单移除'));
       await openDetail(detailData.id);
       reload();
     } catch (err) {
@@ -215,7 +264,7 @@ const ShipmentMain: React.FC = () => {
   const handleMarkReady = async (id: string) => {
     try {
       await request.post(`/shipments/${id}/ready`);
-      message.success('交接单已封批，等待司机交接');
+      message.success(tr('Manifest sealed and ready for driver handover', '交接单已封批，等待司机交接'));
       if (detailOpen && detailData?.id === id) await openDetail(id);
       reload();
     } catch (err) {
@@ -234,7 +283,12 @@ const ShipmentMain: React.FC = () => {
         vehicleNo: vals.vehicleNo || undefined,
         remark: vals.remark || undefined,
       });
-      message.success(`交接单 ${handoverTarget.manifestNo} 已完成司机签收`);
+      message.success(
+        tr(
+          `Manifest ${handoverTarget.manifestNo} handed over`,
+          `交接单 ${handoverTarget.manifestNo} 已完成司机签收`,
+        ),
+      );
       const targetId = handoverTarget.id;
       setHandoverTarget(null);
       handoverForm.resetFields();
@@ -254,7 +308,7 @@ const ShipmentMain: React.FC = () => {
   const handleCancel = async (id: string) => {
     try {
       await request.post(`/shipments/${id}/cancel`);
-      message.success('交接单已取消');
+      message.success(tr('Manifest cancelled', '交接单已取消'));
       if (detailOpen && detailData?.id === id) await openDetail(id);
       reload();
     } catch (err) {
@@ -262,151 +316,331 @@ const ShipmentMain: React.FC = () => {
     }
   };
 
-  const columns: ProColumns<ManifestRow>[] = [
+  const columns: V4Column<ManifestRow>[] = [
     {
-      title: '交接单号',
+      key: 'manifestNo',
+      title: tr('Manifest No', '交接单号'),
       dataIndex: 'manifestNo',
-      copyable: true,
-      width: 170,
-      render: (v) => <span className="font-mono text-sm">{v as string}</span>,
+      width: 175,
+      sortable: true,
+      mono: true,
+      render: (r) => (
+        <button
+          type="button"
+          onClick={() => openDetail(r.id)}
+          className="border-0 bg-transparent p-0 v4-mono font-semibold text-v4-heading hover:text-v4-primary cursor-pointer"
+        >
+          {r.manifestNo}
+        </button>
+      ),
     },
     {
-      title: '仓库',
-      dataIndex: 'warehouseCode',
+      key: 'warehouseCode',
+      title: tr('Warehouse', '仓库'),
       width: 100,
-      search: false,
-      render: (_, r) => r.warehouseCode || '—',
+      render: (r) => <span className="v4-mono text-v4-ink">{r.warehouseCode || '—'}</span>,
     },
-    { title: '承运商', dataIndex: 'carrier', width: 130 },
-    { title: '批次', dataIndex: 'batchLabel', width: 110, search: false, render: (_, r) => r.batchLabel || '—' },
-    { title: '订单数', dataIndex: 'orderCount', width: 85, search: false },
-    { title: '箱数', dataIndex: 'boxCount', width: 75, search: false },
     {
-      title: '总重(kg)',
-      dataIndex: 'totalWeightKg',
-      width: 100,
-      search: false,
-      render: (_, r) => `${Number(r.totalWeightKg).toFixed(3)} kg`,
+      key: 'carrier',
+      title: tr('Carrier', '承运商'),
+      dataIndex: 'carrier',
+      width: 130,
+      sortable: true,
+      render: (r) => <span className="font-medium text-v4-ink">{r.carrier}</span>,
     },
-    { title: '司机/车牌', width: 140, search: false, render: (_, r) => r.driverName ? `${r.driverName}${r.vehicleNo ? ` (${r.vehicleNo})` : ''}` : '—' },
     {
-      title: '状态',
+      key: 'batchLabel',
+      title: tr('Batch', '批次'),
+      width: 110,
+      render: (r) => <span className="text-v4-muted">{r.batchLabel || '—'}</span>,
+    },
+    {
+      key: 'orderCount',
+      title: tr('Orders', '订单数'),
+      dataIndex: 'orderCount',
+      width: 85,
+      align: 'right',
+      mono: true,
+    },
+    {
+      key: 'boxCount',
+      title: tr('Boxes', '箱数'),
+      dataIndex: 'boxCount',
+      width: 75,
+      align: 'right',
+      mono: true,
+    },
+    {
+      key: 'totalWeightKg',
+      title: tr('Weight (kg)', '总重(kg)'),
+      width: 110,
+      align: 'right',
+      mono: true,
+      render: (r) => `${Number(r.totalWeightKg).toFixed(3)} kg`,
+    },
+    {
+      key: 'driver',
+      title: tr('Driver / Plate', '司机/车牌'),
+      width: 150,
+      render: (r) => (
+        <span className="text-v4-ink">
+          {r.driverName ? `${r.driverName}${r.vehicleNo ? ` (${r.vehicleNo})` : ''}` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'status',
+      title: tr('Status', '状态'),
       dataIndex: 'status',
-      width: 100,
-      valueEnum: STATUS_ENUM,
+      width: 120,
+      sortable: true,
+      render: (r) => {
+        const meta = STATUS_META[r.status] ?? { en: r.status, zh: r.status, tone: 'neutral' as V4Tone };
+        return <V4StatusPill label={tr(meta.en, meta.zh)} tone={meta.tone} />;
+      },
     },
-    { title: '交接时间', dataIndex: 'handedOverAt', width: 160, search: false, render: (_, r) => fmtDate(r.handedOverAt) },
     {
-      title: '操作',
-      valueType: 'option',
-      width: 220,
-      fixed: 'right',
-      render: (_, r) => {
-        const ops: React.ReactNode[] = [
-          <a key="view" className="console-primary-action" onClick={() => openDetail(r.id)}>
-            <EyeOutlined className="mr-1" />明细
-          </a>,
-        ];
-        if (canManage && r.status === 'DRAFT') {
-          ops.push(
-            <Popconfirm key="ready" title={`封批交接单 ${r.manifestNo}？封批后不可再增删订单`} onConfirm={() => handleMarkReady(r.id)}>
-              <a className="console-primary-action"><CheckOutlined className="mr-1" />封批</a>
-            </Popconfirm>,
-          );
-        }
-        if (canManage && (r.status === 'DRAFT' || r.status === 'READY')) {
-          ops.push(
-            <a
-              key="handover"
-              className="console-primary-action"
+      key: 'handedOverAt',
+      title: tr('Handed Over', '交接时间'),
+      width: 155,
+      mono: true,
+      render: (r) => <span className="v4-mono text-[12px] text-v4-muted">{fmtDate(r.handedOverAt)}</span>,
+    },
+    {
+      key: 'ops',
+      title: tr('Action', '操作'),
+      width: 240,
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => openDetail(r.id)}
+            className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer inline-flex items-center gap-1"
+          >
+            <EyeOutlined />
+            <span>{tr('Details', '明细')}</span>
+          </button>
+          {canManage && r.status === 'DRAFT' && (
+            <Popconfirm
+              title={tr(
+                `Seal manifest ${r.manifestNo}? Orders cannot be modified afterward.`,
+                `封批交接单 ${r.manifestNo}？封批后不可再增删订单`,
+              )}
+              onConfirm={() => handleMarkReady(r.id)}
+            >
+              <button
+                type="button"
+                className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer inline-flex items-center gap-1"
+              >
+                <CheckOutlined />
+                <span>{tr('Seal', '封批')}</span>
+              </button>
+            </Popconfirm>
+          )}
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const res: any = await request.get(`/printing/manifests/${r.id}/scan-form`);
+                const html = res?.data?.html;
+                if (!html) return;
+                const win = window.open('', '_blank', 'width=900,height=700');
+                if (win) {
+                  win.document.open();
+                  win.document.write(html);
+                  win.document.close();
+                  win.focus();
+                  setTimeout(() => win.print(), 200);
+                }
+              } catch {
+                // handled by interceptor
+              }
+            }}
+            className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer inline-flex items-center gap-1"
+          >
+            <PrinterOutlined />
+            <span>{tr('Scan Form', '打印Scan Form')}</span>
+          </button>
+          {canManage && (r.status === 'DRAFT' || r.status === 'READY') && (
+            <button
+              type="button"
               onClick={() => {
                 setHandoverTarget(r);
                 handoverForm.resetFields();
               }}
+              className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer inline-flex items-center gap-1"
             >
-              <SendOutlined className="mr-1" />交接签收
-            </a>,
-          );
-        }
-        if (canCancel && (r.status === 'DRAFT' || r.status === 'READY')) {
-          ops.push(
-            <Popconfirm key="cancel" title={`确认取消交接单 ${r.manifestNo}？`} onConfirm={() => handleCancel(r.id)}>
-              <a className="console-danger-action">取消</a>
-            </Popconfirm>,
-          );
-        }
-        return ops;
-      },
+              <SendOutlined />
+              <span>{tr('Handover', '交接签收')}</span>
+            </button>
+          )}
+          {canCancel && (r.status === 'DRAFT' || r.status === 'READY') && (
+            <Popconfirm
+              title={tr(`Cancel manifest ${r.manifestNo}?`, `确认取消交接单 ${r.manifestNo}？`)}
+              onConfirm={() => handleCancel(r.id)}
+            >
+              <button
+                type="button"
+                className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-red hover:underline cursor-pointer"
+              >
+                {tr('Cancel', '取消')}
+              </button>
+            </Popconfirm>
+          )}
+        </div>
+      ),
     },
   ];
 
   return (
-    <PageContainer header={{ title: '承运商交接单', subTitle: '按承运商汇总已发运包裹，打印交接清单并记录司机/车牌签收' }}>
-      <Row gutter={16} className="mb-4">
-        {[
-          { label: '待交接批次', value: summary.pendingHandover, color: 'var(--wms-status-picking)' },
-          { label: '今日已交接', value: summary.todayHandedOver, color: 'var(--wms-status-outbound)' },
-          { label: '今日揽收单数', value: summary.todayOrders, color: 'var(--wms-accent)' },
-          { label: '今日总重量', value: `${summary.todayWeightKg} kg`, color: 'var(--wms-ink)' },
-        ].map((s) => (
-          <Col key={s.label} xs={12} md={6}>
-            <Card size="small" className="text-center">
-              <Statistic title={s.label} value={s.value} valueStyle={{ color: s.color, fontSize: 22 }} />
-            </Card>
-          </Col>
-        ))}
-      </Row>
-
-      <ProTable<ManifestRow>
-        columns={columns}
-        actionRef={actionRef}
-        cardBordered
-        request={fetchShipments}
-        rowKey="id"
-        scroll={{ x: 1350 }}
-        search={{ labelWidth: 'auto', collapsed: false }}
-        pagination={{ pageSize: 15 }}
-        headerTitle={<Space><SendOutlined className="text-wms-accent" /><span>交接单列表</span></Space>}
-        toolBarRender={() => [
-          canManage ? (
-            <Button key="add" type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-              新建交接单
-            </Button>
-          ) : null,
-        ]}
+    <div className="flex flex-col gap-5">
+      <V4PageHeader
+        title={tr('Carrier Manifests', '承运商交接单')}
+        subtitle={tr(
+          'Consolidate shipped parcels by carrier, print handover manifests, and record driver sign-off',
+          '按承运商汇总已发运包裹，打印交接清单并记录司机/车牌签收',
+        )}
+        extra={
+          canManage && (
+            <button type="button" onClick={openCreate} className="v4-btn-primary">
+              <IconPlus size={15} />
+              <span>{tr('New Manifest', '新建交接单')}</span>
+            </button>
+          )
+        }
       />
 
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <V4KpiCard
+          icon={<IconTransit size={22} />}
+          value={summary.pendingHandover}
+          label={tr('Pending Handover', '待交接批次')}
+          tone="amber"
+        />
+        <V4KpiCard
+          icon={<IconTransit size={22} />}
+          value={summary.todayHandedOver}
+          label={tr('Handed Over Today', '今日已交接')}
+          tone="green"
+        />
+        <V4KpiCard
+          icon={<IconOutbound size={22} />}
+          value={summary.todayOrders}
+          label={tr("Today's Orders", '今日揽收单数')}
+          tone="primary"
+        />
+        <V4KpiCard
+          icon={<IconWarehouse size={22} />}
+          value={`${summary.todayWeightKg} kg`}
+          label={tr("Today's Weight", '今日总重量')}
+          tone="chart2"
+        />
+      </div>
+
+      <V4Card title={tr('Manifest List', '交接单列表')}>
+        <V4FilterBar
+          className="mb-4"
+          searchValue={manifestNoFilter}
+          onSearchChange={setManifestNoFilter}
+          onSearchSubmit={handleSearch}
+          searchPlaceholder={tr('Manifest No...', '搜索交接单号…')}
+          loading={loading}
+          onRefresh={reload}
+          onReset={handleReset}
+          filters={
+            <>
+              <input
+                type="text"
+                value={carrierFilter}
+                onChange={(e) => setCarrierFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSearch();
+                }}
+                placeholder={tr('Carrier', '承运商')}
+                className="v4-input w-[160px]"
+              />
+              <select
+                aria-label={tr('Status filter', '状态筛选')}
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Statuses', '全部状态')}</option>
+                {(Object.keys(STATUS_META) as ManifestStatus[]).map((st) => (
+                  <option key={st} value={st}>
+                    {tr(STATUS_META[st].en, STATUS_META[st].zh)}
+                  </option>
+                ))}
+              </select>
+            </>
+          }
+        />
+
+        <V4DataTable<ManifestRow>
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          loading={loading}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+            },
+          }}
+        />
+      </V4Card>
+
       <Modal
-        title="新建承运商交接单"
+        title={tr('New Carrier Manifest', '新建承运商交接单')}
         open={createOpen}
         onOk={submitCreate}
         confirmLoading={creating}
         onCancel={() => setCreateOpen(false)}
+        okText={tr('Create Manifest', '创建交接单')}
+        cancelText={tr('Cancel', '取消')}
         width={780}
         destroyOnHidden
       >
         <Form form={createForm} layout="vertical" preserve={false}>
-          <Space style={{ width: '100%' }} size={12}>
-            <Form.Item name="warehouseId" label="发货仓库" rules={[{ required: true }]} style={{ width: 220 }}>
+          <Space style={{ width: '100%' }} size={12} wrap>
+            <Form.Item
+              name="warehouseId"
+              label={tr('Warehouse', '发货仓库')}
+              rules={[{ required: true, message: tr('Required', '请选择仓库') }]}
+              style={{ width: 220 }}
+            >
               <Select
-                placeholder="选择仓库"
+                placeholder={tr('Select warehouse', '选择仓库')}
                 options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))}
                 onChange={(whId) => loadEligible(whId, createForm.getFieldValue('carrier'))}
               />
             </Form.Item>
-            <Form.Item name="carrier" label="承运商" rules={[{ required: true }]} style={{ width: 200 }}>
+            <Form.Item
+              name="carrier"
+              label={tr('Carrier', '承运商')}
+              rules={[{ required: true, message: tr('Required', '请选择承运商') }]}
+              style={{ width: 200 }}
+            >
               <Select
                 showSearch
-                placeholder="选择承运商"
+                placeholder={tr('Select carrier', '选择承运商')}
                 options={carriers.map((c) => ({ value: c, label: c }))}
                 onChange={(car) => loadEligible(createForm.getFieldValue('warehouseId'), car)}
               />
             </Form.Item>
-            <Form.Item name="batchLabel" label="批次标签（如 早班/晚班）" style={{ width: 180 }}>
-              <Input placeholder="选填" />
+            <Form.Item name="batchLabel" label={tr('Batch Label (e.g. AM/PM)', '批次标签（如 早班/晚班）')} style={{ width: 190 }}>
+              <Input placeholder={tr('Optional', '选填')} />
             </Form.Item>
           </Space>
-          <div className="font-medium mb-2">可选待交接已发货订单（也可建单后再扫码加入）</div>
+          <div className="text-[13px] font-semibold text-v4-heading mb-2">
+            {tr('Eligible Shipped Orders (or scan orders after creating)', '可选待交接已发货订单（也可建单后再扫码加入）')}
+          </div>
           <Table
             rowKey="id"
             size="small"
@@ -417,67 +651,103 @@ const ShipmentMain: React.FC = () => {
               onChange: (keys) => setSelectedOrderIds(keys as string[]),
             }}
             columns={[
-              { title: '出库单号', dataIndex: 'orderNo', width: 150 },
-              { title: '跟踪号', dataIndex: 'trackingNo', width: 160 },
-              { title: '客户', dataIndex: 'customerName', ellipsis: true },
-              { title: '箱数', dataIndex: 'boxCount', width: 65 },
-              { title: '重量(kg)', dataIndex: 'weightKg', width: 90 },
+              { title: tr('Order No', '出库单号'), dataIndex: 'orderNo', width: 150 },
+              { title: tr('Tracking No', '跟踪号'), dataIndex: 'trackingNo', width: 160 },
+              { title: tr('Customer', '客户'), dataIndex: 'customerName', ellipsis: true },
+              { title: tr('Boxes', '箱数'), dataIndex: 'boxCount', width: 65 },
+              { title: tr('Weight (kg)', '重量(kg)'), dataIndex: 'weightKg', width: 95 },
             ]}
           />
-          <Form.Item name="remark" label="备注" className="mt-3">
+          <Form.Item name="remark" label={tr('Remark', '备注')} className="mt-3">
             <Input maxLength={500} />
           </Form.Item>
         </Form>
       </Modal>
 
       <Modal
-        title={handoverTarget ? `承运商交接签收 · ${handoverTarget.manifestNo}` : '交接签收'}
+        title={
+          handoverTarget
+            ? `${tr('Carrier Handover Sign-off', '承运商交接签收')} · ${handoverTarget.manifestNo}`
+            : tr('Carrier Handover Sign-off', '交接签收')
+        }
         open={!!handoverTarget}
         onOk={submitHandover}
         confirmLoading={handingOver}
         onCancel={() => setHandoverTarget(null)}
+        okText={tr('Confirm Handover', '确认签收')}
+        cancelText={tr('Cancel', '取消')}
         destroyOnHidden
       >
         <Form form={handoverForm} layout="vertical" preserve={false}>
-          <Form.Item name="driverName" label="司机 / 承运商签收人" rules={[{ required: true, message: '请填写司机姓名' }]}>
-            <Input placeholder="例如 Mike Chen" />
+          <Form.Item
+            name="driverName"
+            label={tr('Driver / Carrier Signatory', '司机 / 承运商签收人')}
+            rules={[{ required: true, message: tr('Please enter driver name', '请填写司机姓名') }]}
+          >
+            <Input placeholder="e.g. Mike Chen" />
           </Form.Item>
-          <Form.Item name="driverPhone" label="联系电话（选填）">
+          <Form.Item name="driverPhone" label={tr('Phone (Optional)', '联系电话（选填）')}>
             <Input />
           </Form.Item>
-          <Form.Item name="vehicleNo" label="车牌号（选填）">
+          <Form.Item name="vehicleNo" label={tr('Vehicle Plate (Optional)', '车牌号（选填）')}>
             <Input />
           </Form.Item>
-          <Form.Item name="remark" label="交接备注（选填）">
+          <Form.Item name="remark" label={tr('Handover Notes (Optional)', '交接备注（选填）')}>
             <Input.TextArea rows={2} maxLength={500} />
           </Form.Item>
         </Form>
       </Modal>
 
       <Drawer
-        title={detailData ? `交接单 ${detailData.manifestNo}` : '交接单详情'}
+        title={
+          detailData
+            ? `${tr('Manifest', '交接单')} ${detailData.manifestNo}`
+            : tr('Manifest Details', '交接单详情')
+        }
         width="min(820px, 100vw)"
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
         extra={
-          <Space>
-            <Button icon={<PrinterOutlined />} onClick={() => window.print()}>
-              打印交接单
-            </Button>
-          </Space>
+          <Button icon={<PrinterOutlined />} onClick={() => window.print()}>
+            {tr('Print Manifest', '打印交接单')}
+          </Button>
         }
       >
         {detailData && (
           <div className="flex flex-col gap-4">
             <Descriptions size="small" column={2} bordered>
-              <Descriptions.Item label="交接单号">{detailData.manifestNo}</Descriptions.Item>
-              <Descriptions.Item label="状态">{(STATUS_ENUM as any)[detailData.status]?.text ?? detailData.status}</Descriptions.Item>
-              <Descriptions.Item label="仓库">{detailData.warehouseCode || '—'}</Descriptions.Item>
-              <Descriptions.Item label="承运商">{detailData.carrier}</Descriptions.Item>
-              <Descriptions.Item label="订单数 / 箱数">{detailData.orderCount} 单 / {detailData.boxCount} 箱</Descriptions.Item>
-              <Descriptions.Item label="总重">{detailData.totalWeightKg} kg</Descriptions.Item>
-              <Descriptions.Item label="司机 / 车牌">{detailData.driverName ? `${detailData.driverName}${detailData.vehicleNo ? ` (${detailData.vehicleNo})` : ''}` : '—'}</Descriptions.Item>
-              <Descriptions.Item label="交接时间">{fmtDate(detailData.handedOverAt)}</Descriptions.Item>
+              <Descriptions.Item label={tr('Manifest No', '交接单号')}>
+                <span className="v4-mono font-semibold">{detailData.manifestNo}</span>
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Status', '状态')}>
+                <V4StatusPill
+                  label={tr(
+                    STATUS_META[detailData.status as ManifestStatus]?.en ?? detailData.status,
+                    STATUS_META[detailData.status as ManifestStatus]?.zh ?? detailData.status,
+                  )}
+                  tone={STATUS_META[detailData.status as ManifestStatus]?.tone ?? 'neutral'}
+                />
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Warehouse', '仓库')}>
+                {detailData.warehouseCode || '—'}
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Carrier', '承运商')}>{detailData.carrier}</Descriptions.Item>
+              <Descriptions.Item label={tr('Orders / Boxes', '订单数 / 箱数')}>
+                <span className="v4-mono">
+                  {detailData.orderCount} / {detailData.boxCount}
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Total Weight', '总重')}>
+                <span className="v4-mono">{detailData.totalWeightKg} kg</span>
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Driver / Plate', '司机 / 车牌')}>
+                {detailData.driverName
+                  ? `${detailData.driverName}${detailData.vehicleNo ? ` (${detailData.vehicleNo})` : ''}`
+                  : '—'}
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Handed Over At', '交接时间')}>
+                <span className="v4-mono">{fmtDate(detailData.handedOverAt)}</span>
+              </Descriptions.Item>
             </Descriptions>
 
             {canManage && detailData.status === 'DRAFT' && (
@@ -486,11 +756,12 @@ const ShipmentMain: React.FC = () => {
                   value={scanCode}
                   onChange={(e) => setScanCode(e.target.value)}
                   onPressEnter={handleScanAdd}
-                  placeholder="扫描或输入跟踪号 / 出库单号加入"
+                  placeholder={tr('Scan or enter tracking / order no to add', '扫描或输入跟踪号 / 出库单号加入')}
+                  className="v4-mono"
                   style={{ width: 320 }}
                 />
                 <Button type="primary" loading={addingScan} onClick={handleScanAdd}>
-                  扫码加入
+                  {tr('Scan Add', '扫码加入')}
                 </Button>
               </Space>
             )}
@@ -501,19 +772,27 @@ const ShipmentMain: React.FC = () => {
               size="small"
               dataSource={detailData.items ?? []}
               columns={[
-                { title: '出库单号', dataIndex: 'orderNo', width: 160 },
-                { title: '跟踪号', dataIndex: 'trackingNo', width: 170, render: (v) => v || '—' },
-                { title: '客户', dataIndex: 'customerName', ellipsis: true },
-                { title: '箱数', dataIndex: 'boxCount', width: 65 },
-                { title: '重量(kg)', dataIndex: 'weightKg', width: 95 },
+                { title: tr('Order No', '出库单号'), dataIndex: 'orderNo', width: 160 },
+                { title: tr('Tracking No', '跟踪号'), dataIndex: 'trackingNo', width: 170, render: (v) => v || '—' },
+                { title: tr('Customer', '客户'), dataIndex: 'customerName', ellipsis: true },
+                { title: tr('Boxes', '箱数'), dataIndex: 'boxCount', width: 65 },
+                { title: tr('Weight (kg)', '重量(kg)'), dataIndex: 'weightKg', width: 95 },
                 ...(canManage && detailData.status === 'DRAFT'
                   ? [
                       {
-                        title: '操作',
+                        title: tr('Action', '操作'),
                         width: 80,
                         render: (_: any, it: any) => (
-                          <Popconfirm title="确认移出？" onConfirm={() => handleRemoveOrder(it.outboundOrderId)}>
-                            <a className="console-danger-action"><DeleteOutlined /></a>
+                          <Popconfirm
+                            title={tr('Remove this order?', '确认移出？')}
+                            onConfirm={() => handleRemoveOrder(it.outboundOrderId)}
+                          >
+                            <button
+                              type="button"
+                              className="border-0 bg-transparent p-0 text-v4-red hover:opacity-80 cursor-pointer"
+                            >
+                              <DeleteOutlined />
+                            </button>
                           </Popconfirm>
                         ),
                       },
@@ -524,7 +803,7 @@ const ShipmentMain: React.FC = () => {
           </div>
         )}
       </Drawer>
-    </PageContainer>
+    </div>
   );
 };
 

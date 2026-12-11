@@ -1,5 +1,17 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import { CONFIRMATION_CODES, type ConfirmationCode } from '../../bills/dto/bill.dto';
 
 export class GenerateLabelDto {
   @IsOptional()
@@ -49,4 +61,18 @@ export class ImportFuelActualsDto {
   @IsOptional()
   @IsBoolean()
   dryRun?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  surchargeCode?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  applyFinalize?: boolean;
+
+  @IsOptional()
+  @IsArray()
+  @IsIn(CONFIRMATION_CODES, { each: true, message: `确认码必须是 ${CONFIRMATION_CODES.join(' / ')} 之一` })
+  confirmations?: ConfirmationCode[];
 }

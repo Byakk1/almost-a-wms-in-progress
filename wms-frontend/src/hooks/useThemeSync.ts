@@ -2,21 +2,20 @@ import { useEffect } from 'react';
 import { useUiStore } from '../store/ui';
 
 /**
- * Synchronizes the persisted themeMode and uiVersion with the document root.
- * When rolled back to Legacy UI, removes the `.dark` class so classic styles
- * remain 100% faithful to the original design.
+ * Synchronizes persisted V4 themeMode (light/dark) and locale (en/zh)
+ * with the document root so CSS variables and accessibility attributes stay consistent.
  */
 export function useThemeSync(): void {
-  const uiVersion = useUiStore((s) => s.uiVersion);
   const themeMode = useUiStore((s) => s.themeMode);
+  const locale = useUiStore((s) => s.locale);
 
   useEffect(() => {
     const root = document.documentElement;
-    const isModernDark = uiVersion === 'modern' && themeMode === 'dark';
+    const isDark = themeMode === 'dark';
 
-    root.classList.toggle('dark', isModernDark);
-    root.classList.toggle('light', !isModernDark);
-    root.dataset.uiVersion = uiVersion;
-    root.dataset.themeMode = isModernDark ? 'dark' : 'light';
-  }, [uiVersion, themeMode]);
+    root.classList.toggle('dark', isDark);
+    root.classList.toggle('light', !isDark);
+    root.dataset.themeMode = themeMode;
+    root.lang = locale === 'en' ? 'en' : 'zh-CN';
+  }, [themeMode, locale]);
 }

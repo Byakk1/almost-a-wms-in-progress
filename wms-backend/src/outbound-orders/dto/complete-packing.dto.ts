@@ -3,12 +3,25 @@ import {
   ArrayMinSize,
   IsArray,
   IsInt,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsPositive,
+  IsString,
   Min,
   ValidateNested,
 } from 'class-validator';
+
+export class PackagingConsumptionItemDto {
+  @IsString()
+  @IsNotEmpty()
+  materialId!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  qty!: number;
+}
 
 export class PackingParcelDto {
   @Type(() => Number)
@@ -78,4 +91,10 @@ export class CompletePackingDto {
   @ValidateNested({ each: true })
   @Type(() => PackingParcelDto)
   packages?: PackingParcelDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PackagingConsumptionItemDto)
+  packagingMaterials?: PackagingConsumptionItemDto[];
 }

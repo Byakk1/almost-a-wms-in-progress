@@ -7,6 +7,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -29,6 +30,17 @@ export class CreateOutboundItemDto {
   @IsInt()
   @Min(1, { message: '需求数量必须 ≥ 1' })
   requiredQty!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  declaredValue?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(8)
+  currency?: string;
 }
 
 export class CreateOutboundOrderDto {

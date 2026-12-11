@@ -1,9 +1,11 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { WavesService } from './waves.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
+import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
+import type { Actor } from '../users/users.service';
 
 @Controller()
 export class WavesController {
@@ -85,5 +87,33 @@ export class WavesController {
   @Post('waves/:id/cancel')
   async cancel(@Param('id') id: string) {
     return ok(await this.svc.cancel(id));
+  }
+
+  // ─── Phase 1: Secondary Sort Wall (二次分拣播种墙 · S8) ─────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('waves/:id/sort-wall')
+  async initSortWall(
+    @Param('id') id: string,
+    @Body() body: InitSortWallDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.initSortWall(id, body ?? {}, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Get('waves/:id/sort-wall')
+  async getSortWall(@Param('id') id: string) {
+    return ok(await this.svc.getSortWall(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('waves/:id/sort-wall/scan')
+  async scanSortWall(
+    @Param('id') id: string,
+    @Body() body: ScanSortWallDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.scanSortWall(id, body, req.user));
   }
 }
