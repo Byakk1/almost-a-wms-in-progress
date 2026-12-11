@@ -17,6 +17,7 @@ import {
   CreateWeightBandTemplateDto,
   CreateZoneSchemeDto,
 } from './dto/finance-ops.dto';
+import { createWithDocNoRetry } from './doc-sequence.util';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -353,36 +354,46 @@ export class FinanceTemplatesService {
     const fuelRatePct = fuel ? fuel.ratePct : 0;
     const fuelAmount = round2((baseAmount * fuelRatePct) / 100);
     const totalAmount = round2(baseAmount + fuelAmount);
-    const quoteNo = `QT-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    const quote = await this.prisma.freightQuote.create({
-      data: {
-        quoteNo,
-        customerId: dto.customerId || null,
-        warehouseId: dto.warehouseId || null,
-        carrier: dto.carrier.trim(),
-        destination: dto.destination.trim().toUpperCase(),
-        weightKg: dto.weightKg,
-        dimensionsJson:
-          dto.length && dto.width && dto.height
-            ? JSON.stringify({ length: dto.length, width: dto.width, height: dto.height })
-            : null,
-        baseAmount,
-        fuelRatePct,
-        fuelAmount,
-        totalAmount,
-        currency: calc.currency || 'CAD',
-        breakdownJson: JSON.stringify(calc),
-        validUntil: dto.validUntil ? new Date(dto.validUntil) : new Date(Date.now() + 7 * 86400 * 1000),
-        status: 'SENT',
-        remark: dto.remark?.trim() || null,
-        createdBy: operatorId || null,
+    const quote = await createWithDocNoRetry(
+      'QT',
+      async (dayPrefix) => {
+        const last = await this.prisma.freightQuote.findFirst({
+          where: { quoteNo: { startsWith: dayPrefix } },
+          orderBy: { quoteNo: 'desc' },
+          select: { quoteNo: true },
+        });
+        return last?.quoteNo ?? null;
       },
-      include: {
-        customer: { select: { id: true, code: true, name: true } },
-        warehouse: { select: { id: true, code: true, name: true } },
-      },
-    });
+      (quoteNo) =>
+        this.prisma.freightQuote.create({
+          data: {
+            quoteNo,
+            customerId: dto.customerId || null,
+            warehouseId: dto.warehouseId || null,
+            carrier: dto.carrier.trim(),
+            destination: dto.destination.trim().toUpperCase(),
+            weightKg: dto.weightKg,
+            dimensionsJson:
+              dto.length && dto.width && dto.height
+                ? JSON.stringify({ length: dto.length, width: dto.width, height: dto.height })
+                : null,
+            baseAmount,
+            fuelRatePct,
+            fuelAmount,
+            totalAmount,
+            currency: calc.currency || 'CAD',
+            breakdownJson: JSON.stringify(calc),
+            validUntil: dto.validUntil ? new Date(dto.validUntil) : new Date(Date.now() + 7 * 86400 * 1000),
+            status: 'SENT',
+            remark: dto.remark?.trim() || null,
+            createdBy: operatorId || null,
+          },
+          include: {
+            customer: { select: { id: true, code: true, name: true } },
+            warehouse: { select: { id: true, code: true, name: true } },
+          },
+        }),
+    );
 
     return quote;
   }

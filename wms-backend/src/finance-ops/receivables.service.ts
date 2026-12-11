@@ -20,10 +20,9 @@ import {
   ReviewCreditAppDto,
   VerifyPaymentNoticeDto,
 } from './dto/finance-ops.dto';
+import { createWithDocNoRetry } from './doc-sequence.util';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
-const genNo = (prefix: string) =>
-  `${prefix}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
 
 @Injectable()
 export class ReceivablesService {
@@ -32,23 +31,25 @@ export class ReceivablesService {
     private readonly opLog: OperationLogService,
   ) {}
 
-  /** Resolve FX rate from `fromCurrency` to `toCurrency` via MasterData Currency table. */
+  /** Resolve FX rate from `fromCurrency` to `toCurrency` via MasterData Currency table. Fails closed if unknown. */
   async resolveFxRate(fromCurrency: string, toCurrency: string): Promise<number> {
     const from = fromCurrency.trim().toUpperCase();
     const to = toCurrency.trim().toUpperCase();
     if (from === to) return 1;
 
     const currencies = await this.prisma.currency.findMany({
-      where: { code: { in: [from, to] } },
+      where: { code: { in: [from, to] }, isActive: true },
     });
     const map = new Map(currencies.map((c) => [c.code.toUpperCase(), Number(c.exchangeRateToBase)]));
     const fromRate = map.get(from);
     const toRate = map.get(to);
-    if (fromRate && toRate && toRate > 0) {
-      // exchangeRateToBase represents how many BASE units equal 1 unit of currency
-      return Number((fromRate / toRate).toFixed(6));
+    if (!fromRate || !Number.isFinite(fromRate) || fromRate <= 0) {
+      throw new BadRequestException(`货币主数据中未找到或未启用源币种汇率：${from}`);
     }
-    return 1;
+    if (!toRate || !Number.isFinite(toRate) || toRate <= 0) {
+      throw new BadRequestException(`货币主数据中未找到或未启用目标币种汇率：${to}`);
+    }
+    return Number((fromRate / toRate).toFixed(6));
   }
 
   // ─── Payment Notices & Bill Settlement (M6.6) ────────────────────────
@@ -85,29 +86,41 @@ export class ReceivablesService {
     const exchangeRate = dto.exchangeRate ?? (await this.resolveFxRate(remitCurrency, creditedCurrency));
     const creditedAmount = round2(dto.remitAmount * exchangeRate);
 
-    const created = await this.prisma.paymentNotice.create({
-      data: {
-        noticeNo: genNo('PAY'),
-        customerId: customer.id,
-        billId: dto.billId || null,
-        bankAccountId: dto.bankAccountId || null,
-        remitCurrency,
-        remitAmount: round2(dto.remitAmount),
-        exchangeRate,
-        creditedCurrency,
-        creditedAmount,
-        referenceNo: dto.referenceNo?.trim() || null,
-        proofUrl: dto.proofUrl?.trim() || null,
-        settleBill: dto.settleBill ?? Boolean(dto.billId),
-        status: 'PENDING',
-        submittedBy: submittedBy || null,
-        remark: dto.remark?.trim() || null,
+    const created = await createWithDocNoRetry(
+      'PAY',
+      async (dayPrefix) => {
+        const last = await this.prisma.paymentNotice.findFirst({
+          where: { noticeNo: { startsWith: dayPrefix } },
+          orderBy: { noticeNo: 'desc' },
+          select: { noticeNo: true },
+        });
+        return last?.noticeNo ?? null;
       },
-      include: {
-        customer: { select: { id: true, code: true, name: true } },
-        bill: { select: { id: true, billNo: true, period: true, status: true } },
-      },
-    });
+      (noticeNo) =>
+        this.prisma.paymentNotice.create({
+          data: {
+            noticeNo,
+            customerId: customer.id,
+            billId: dto.billId || null,
+            bankAccountId: dto.bankAccountId || null,
+            remitCurrency,
+            remitAmount: round2(dto.remitAmount),
+            exchangeRate,
+            creditedCurrency,
+            creditedAmount,
+            referenceNo: dto.referenceNo?.trim() || null,
+            proofUrl: dto.proofUrl?.trim() || null,
+            settleBill: dto.settleBill ?? Boolean(dto.billId),
+            status: 'PENDING',
+            submittedBy: submittedBy || null,
+            remark: dto.remark?.trim() || null,
+          },
+          include: {
+            customer: { select: { id: true, code: true, name: true } },
+            bill: { select: { id: true, billNo: true, period: true, status: true } },
+          },
+        }),
+    );
 
     await this.opLog.log({
       entityType: 'PaymentNotice',
@@ -175,37 +188,56 @@ export class ReceivablesService {
 
       let fxRecord: { id: string; exchangeNo: string } | null = null;
       if (notice.remitCurrency.toUpperCase() !== notice.creditedCurrency.toUpperCase()) {
-        fxRecord = await tx.currencyExchangeRecord.create({
-          data: {
-            exchangeNo: genNo('FX'),
-            customerId: cust.id,
-            paymentNoticeId: notice.id,
-            fromCurrency: notice.remitCurrency.toUpperCase(),
-            fromAmount: Number(notice.remitAmount),
-            toCurrency: notice.creditedCurrency.toUpperCase(),
-            toAmount: creditedAmount,
-            exchangeRate: fxRate,
-            operatorId: operatorId || null,
-            remark: `关联收款通知 ${notice.noticeNo}`,
+        fxRecord = await createWithDocNoRetry(
+          'FX',
+          async (dayPrefix) => {
+            const last = await tx.currencyExchangeRecord.findFirst({
+              where: { exchangeNo: { startsWith: dayPrefix } },
+              orderBy: { exchangeNo: 'desc' },
+              select: { exchangeNo: true },
+            });
+            return last?.exchangeNo ?? null;
           },
-          select: { id: true, exchangeNo: true },
-        });
+          (exchangeNo) =>
+            tx.currencyExchangeRecord.create({
+              data: {
+                exchangeNo,
+                customerId: cust.id,
+                paymentNoticeId: notice.id,
+                fromCurrency: notice.remitCurrency.toUpperCase(),
+                fromAmount: Number(notice.remitAmount),
+                toCurrency: notice.creditedCurrency.toUpperCase(),
+                toAmount: creditedAmount,
+                exchangeRate: fxRate,
+                operatorId: operatorId || null,
+                remark: `关联收款通知 ${notice.noticeNo}`,
+              },
+              select: { id: true, exchangeNo: true },
+            }),
+        );
       }
 
       let billSettled = false;
+      let billSettlementStatus: string | null = null;
       if (shouldSettleBill && notice.billId) {
         const bill = await tx.customerBill.findUnique({ where: { id: notice.billId } });
         if (bill && (bill.status === 'unpaid' || bill.status === 'partially_paid')) {
-          assertTransition(bill.status, 'paid', BILL_TRANSITIONS, '账单');
+          const billTotal = round2(Number(bill.amount));
+          const prevPaid = round2(Number(bill.paidAmount ?? 0));
+          const nextPaid = round2(Math.min(billTotal, prevPaid + creditedAmount));
+          const isFullSettlement = nextPaid >= billTotal;
+          const nextBillStatus = isFullSettlement ? 'paid' : 'partially_paid';
+          assertTransition(bill.status, nextBillStatus, BILL_TRANSITIONS, '账单');
           await tx.customerBill.update({
             where: { id: bill.id },
             data: {
-              status: 'paid',
-              paidAmount: bill.amount,
-              paidAt: new Date(),
+              status: nextBillStatus,
+              paidAmount: nextPaid,
+              ...(isFullSettlement ? { paidAt: new Date() } : {}),
             },
           });
-          billSettled = true;
+          billSettled = isFullSettlement;
+          billSettlementStatus = nextBillStatus;
         }
       }
 
@@ -215,8 +247,15 @@ export class ReceivablesService {
           entityId: id,
           action: 'VERIFY',
           beforeData: { status: 'PENDING', balance: before },
-          afterData: { status: 'VERIFIED', balance: after, creditedAmount, fxNo: fxRecord?.exchangeNo ?? null, billSettled },
-          description: `审核通过收款通知 ${notice.noticeNo}，入账 ${creditedAmount} ${notice.creditedCurrency}${billSettled ? ' 并核销关联账单' : ''}`,
+          afterData: {
+            status: 'VERIFIED',
+            balance: after,
+            creditedAmount,
+            fxNo: fxRecord?.exchangeNo ?? null,
+            billSettled,
+            billSettlementStatus,
+          },
+          description: `审核通过收款通知 ${notice.noticeNo}，入账 ${creditedAmount} ${notice.creditedCurrency}${billSettlementStatus === 'paid' ? ' 并结清关联账单' : billSettlementStatus === 'partially_paid' ? ' 并部分核销关联账单' : ''}`,
         },
         tx,
       );
@@ -229,7 +268,7 @@ export class ReceivablesService {
         },
       });
 
-      return { ...updated, balanceBefore: before, balanceAfter: after, fxRecord, billSettled };
+      return { ...updated, balanceBefore: before, balanceAfter: after, fxRecord, billSettled, billSettlementStatus };
     });
   }
 
@@ -285,20 +324,32 @@ export class ReceivablesService {
     const toAmount = round2(dto.fromAmount * rate);
 
     return this.prisma.$transaction(async (tx) => {
-      const fx = await tx.currencyExchangeRecord.create({
-        data: {
-          exchangeNo: genNo('FX'),
-          customerId: customer.id,
-          fromCurrency,
-          fromAmount: round2(dto.fromAmount),
-          toCurrency,
-          toAmount,
-          exchangeRate: rate,
-          operatorId: operatorId || null,
-          remark: dto.remark?.trim() || null,
+      const fx = await createWithDocNoRetry(
+        'FX',
+        async (dayPrefix) => {
+          const last = await tx.currencyExchangeRecord.findFirst({
+            where: { exchangeNo: { startsWith: dayPrefix } },
+            orderBy: { exchangeNo: 'desc' },
+            select: { exchangeNo: true },
+          });
+          return last?.exchangeNo ?? null;
         },
-        include: { customer: { select: { id: true, code: true, name: true } } },
-      });
+        (exchangeNo) =>
+          tx.currencyExchangeRecord.create({
+            data: {
+              exchangeNo,
+              customerId: customer.id,
+              fromCurrency,
+              fromAmount: round2(dto.fromAmount),
+              toCurrency,
+              toAmount,
+              exchangeRate: rate,
+              operatorId: operatorId || null,
+              remark: dto.remark?.trim() || null,
+            },
+            include: { customer: { select: { id: true, code: true, name: true } } },
+          }),
+      );
 
       const before = round2(Number(customer.balance));
       const after = round2(before + toAmount);
@@ -356,26 +407,38 @@ export class ReceivablesService {
     if (!customer) throw new NotFoundException('客户不存在');
     if (dto.amount === 0) throw new BadRequestException('手工费用金额不能为 0');
 
-    const created = await this.prisma.manualCharge.create({
-      data: {
-        chargeNo: genNo('MC'),
-        customerId: customer.id,
-        warehouseId: dto.warehouseId || null,
-        chargeType: dto.chargeType || 'OTHER',
-        description: dto.description.trim(),
-        amount: round2(dto.amount),
-        currency: (dto.currency || customer.billingCurrency || 'CAD').trim().toUpperCase(),
-        taxable: dto.taxable ?? true,
-        chargeDate: dto.chargeDate ? new Date(dto.chargeDate) : new Date(),
-        status: 'PENDING',
-        remark: dto.remark?.trim() || null,
-        createdBy: operatorId || null,
+    const created = await createWithDocNoRetry(
+      'MC',
+      async (dayPrefix) => {
+        const last = await this.prisma.manualCharge.findFirst({
+          where: { chargeNo: { startsWith: dayPrefix } },
+          orderBy: { chargeNo: 'desc' },
+          select: { chargeNo: true },
+        });
+        return last?.chargeNo ?? null;
       },
-      include: {
-        customer: { select: { id: true, code: true, name: true } },
-        warehouse: { select: { id: true, code: true, name: true } },
-      },
-    });
+      (chargeNo) =>
+        this.prisma.manualCharge.create({
+          data: {
+            chargeNo,
+            customerId: customer.id,
+            warehouseId: dto.warehouseId || null,
+            chargeType: dto.chargeType || 'OTHER',
+            description: dto.description.trim(),
+            amount: round2(dto.amount),
+            currency: (dto.currency || customer.billingCurrency || 'CAD').trim().toUpperCase(),
+            taxable: dto.taxable ?? true,
+            chargeDate: dto.chargeDate ? new Date(dto.chargeDate) : new Date(),
+            status: 'PENDING',
+            remark: dto.remark?.trim() || null,
+            createdBy: operatorId || null,
+          },
+          include: {
+            customer: { select: { id: true, code: true, name: true } },
+            warehouse: { select: { id: true, code: true, name: true } },
+          },
+        }),
+    );
 
     await this.opLog.log({
       entityType: 'ManualCharge',
@@ -415,18 +478,30 @@ export class ReceivablesService {
     const customer = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
     if (!customer) throw new NotFoundException('客户不存在');
 
-    const created = await this.prisma.creditLimitApplication.create({
-      data: {
-        applicationNo: genNo('CR'),
-        customerId: customer.id,
-        currentLimit: Number(customer.creditLimit),
-        requestedLimit: round2(dto.requestedLimit),
-        reason: dto.reason.trim(),
-        status: 'PENDING',
-        submittedBy: submittedBy || null,
+    const created = await createWithDocNoRetry(
+      'CR',
+      async (dayPrefix) => {
+        const last = await this.prisma.creditLimitApplication.findFirst({
+          where: { applicationNo: { startsWith: dayPrefix } },
+          orderBy: { applicationNo: 'desc' },
+          select: { applicationNo: true },
+        });
+        return last?.applicationNo ?? null;
       },
-      include: { customer: { select: { id: true, code: true, name: true } } },
-    });
+      (applicationNo) =>
+        this.prisma.creditLimitApplication.create({
+          data: {
+            applicationNo,
+            customerId: customer.id,
+            currentLimit: Number(customer.creditLimit),
+            requestedLimit: round2(dto.requestedLimit),
+            reason: dto.reason.trim(),
+            status: 'PENDING',
+            submittedBy: submittedBy || null,
+          },
+          include: { customer: { select: { id: true, code: true, name: true } } },
+        }),
+    );
 
     await this.opLog.log({
       entityType: 'CreditLimitApplication',

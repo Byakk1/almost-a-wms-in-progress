@@ -129,8 +129,8 @@ export const SHIPMENT_MANIFEST_TRANSITIONS: TransitionMap<string> = {
 // flips true -> false irreversibly), then settles via `partially_paid` -> `paid`.
 
 export const BILL_TRANSITIONS: TransitionMap<string> = {
-  unpaid:         ['paid'],
-  partially_paid: ['paid'],
+  unpaid:         ['partially_paid', 'paid'],
+  partially_paid: ['partially_paid', 'paid'],
   paid:           ['partially_paid'],
 };
 

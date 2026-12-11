@@ -220,8 +220,39 @@ async function main() {
     }
   });
 
-  // T4: Multi-Currency Payment Notice (USD -> CAD) -> Atomic Balance Credit + FX Record + Bill Settled
-  await check('T4 Multi-Currency PaymentNotice (Portal Submit -> Finance Verify -> FX + Balance + Bill PAID)', async () => {
+  // T4: Unknown Currency Rejection + Partial Payment -> partially_paid + Final Multi-Currency Payment -> paid
+  await check('T4 Unknown Currency 400 + Partial Settlement (partially_paid) + Multi-Currency FX Settlement (paid)', async () => {
+    // Unknown currency must fail closed (400), never silently default to rate 1
+    const badFx = await api('POST', '/portal/payment-notices', portalTok, {
+      billId,
+      remitCurrency: 'ZZZ',
+      remitAmount: 10,
+      referenceNo: `BADFX-${tag}`,
+      settleBill: true,
+    });
+    if (badFx.status !== 400) throw new Error(`Expected 400 for unknown currency ZZZ, got ${badFx.status}`);
+
+    // Partial payment of 15 CAD on a 35 CAD bill -> must mark bill partially_paid (paidAmount=15, paidAt=null)
+    const pnPartial = await api('POST', '/portal/payment-notices', portalTok, {
+      billId,
+      remitCurrency: 'CAD',
+      remitAmount: 15,
+      referenceNo: `PART-${tag}`,
+      settleBill: true,
+    });
+    if (pnPartial.status !== 201) throw new Error(`Partial PaymentNotice failed: ${pnPartial.status}`);
+    const verPartial = await api('POST', `/finance-ops/payment-notices/${pnPartial.json.data.id}/verify`, finTok, {
+      settleBill: true,
+    });
+    if (verPartial.status !== 201 || verPartial.json.data.billSettled !== false || verPartial.json.data.billSettlementStatus !== 'partially_paid') {
+      throw new Error(`Expected partially_paid on 15/35 payment: ${JSON.stringify(verPartial.json.data)}`);
+    }
+    const partialBill = await prisma.customerBill.findUnique({ where: { id: billId } });
+    if (partialBill?.status !== 'partially_paid' || Number(partialBill.paidAmount) !== 15 || partialBill.paidAt !== null) {
+      throw new Error(`Partial bill DB state mismatch: ${JSON.stringify(partialBill)}`);
+    }
+
+    // Remaining multi-currency USD payment -> credits 140 CAD, creates FX record, settles bill to paid (35/35)
     const pn = await api('POST', '/portal/payment-notices', portalTok, {
       billId,
       remitCurrency: 'USD',
@@ -230,6 +261,9 @@ async function main() {
       settleBill: true,
     });
     if (pn.status !== 201) throw new Error(`Portal PaymentNotice failed: ${pn.status} ${JSON.stringify(pn.json)}`);
+    if (!/^PAY-\d{6}-\d{4}$/.test(pn.json.data.noticeNo)) {
+      throw new Error(`Expected sequential PAY docNo, got ${pn.json.data.noticeNo}`);
+    }
 
     const ver = await api('POST', `/finance-ops/payment-notices/${pn.json.data.id}/verify`, finTok, {
       exchangeRate: 1.4,
@@ -240,7 +274,9 @@ async function main() {
       throw new Error(`Expected FX record + billSettled + 140 CAD: ${JSON.stringify(ver.json.data)}`);
     }
     const billCheck = await prisma.customerBill.findUnique({ where: { id: billId } });
-    if (billCheck?.status !== 'paid') throw new Error(`Expected bill status paid, got ${billCheck?.status}`);
+    if (billCheck?.status !== 'paid' || Number(billCheck.paidAmount) !== 35 || !billCheck.paidAt) {
+      throw new Error(`Expected bill status paid (35/35), got ${JSON.stringify(billCheck)}`);
+    }
   });
 
   // T5 & T6: Interactive Portal Credit Guardrail -> Credit App Approval -> Self-Service Outbound/Inbound/Label + Cross-Tenant SKU Block
