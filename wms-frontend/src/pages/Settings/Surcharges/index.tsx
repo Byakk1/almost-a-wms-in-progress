@@ -1,6 +1,4 @@
-import React, { useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
   Button,
@@ -10,17 +8,27 @@ import {
   InputNumber,
   Modal,
   Select,
+  Space,
   Switch,
+  Table,
   Tag,
-  theme,
 } from 'antd';
-import { PlusOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  IconPlus,
+  V4Card,
+  V4DataTable,
+  V4FilterBar,
+  V4PageHeader,
+  V4StatusPill,
+  type V4Column,
+  type V4Tone,
+} from '../../../components/v4';
 
-// Mirrors the GET /surcharges serializer (model Surcharge, schema.prisma ~494).
 interface SurchargeRow {
   id: string;
   code: string;
@@ -36,55 +44,157 @@ interface SurchargeRow {
   isActive: boolean;
 }
 
-const CALC_LABEL: Record<string, string> = {
-  FLAT: '固定',
-  PERCENT_OF_BASE: '按基础运费百分比',
-  PASS_THROUGH: '实报实销',
+const CALC_TONE: Record<string, V4Tone> = {
+  FLAT: 'primary',
+  PERCENT_OF_BASE: 'chart2',
+  PASS_THROUGH: 'amber',
 };
-const CALC_COLOR: Record<string, string> = {
-  FLAT: 'blue', PERCENT_OF_BASE: 'geekblue', PASS_THROUGH: 'gold',
-};
-const CALC_OPTIONS = Object.entries(CALC_LABEL).map(([value, label]) => ({ value, label }));
 
-const APPLIES_LABEL: Record<string, string> = {
-  SHIPPING: '运费',
-  HANDLING: '操作费',
-  ALL: '全部',
-};
-const APPLIES_OPTIONS = Object.entries(APPLIES_LABEL).map(([value, label]) => ({ value, label }));
-
-/** PASS_THROUGH is priced by the carrier's bill, not here — render the word, not a number. */
-const fmtValue = (r: SurchargeRow): string => {
-  if (r.calcType === 'PASS_THROUGH' || r.value === null || r.value === undefined) return '实报实销';
-  const n = Number(r.value);
-  if (!Number.isFinite(n)) return '实报实销';
-  return r.calcType === 'PERCENT_OF_BASE' ? `${n.toLocaleString('en-CA', { maximumFractionDigits: 4 })} %` : n.toLocaleString('en-CA', { maximumFractionDigits: 4 });
-};
 const fmtDay = (v: string | null): string => (v ? String(v).slice(0, 10) : '—');
 
 const SurchargeManage: React.FC = () => {
-  const { token } = theme.useToken();
-  const actionRef = useRef<ActionType>(null);
-  const canWrite = useCan('billing.config'); // writes SUPER_ADMIN-only; FINANCE reads
+  const { tr } = useI18n();
+  const canWrite = useCan('billing.config');
+
+  const [rows, setRows] = useState<SurchargeRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+
+  const [codeFilter, setCodeFilter] = useState('');
+  const [calcTypeFilter, setCalcTypeFilter] = useState('');
+  const [carrierFilter, setCarrierFilter] = useState('');
+  const [activeFilter, setActiveFilter] = useState('');
+
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<SurchargeRow | null>(null);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [fuelRates, setFuelRates] = useState<any[]>([]);
+  const [fuelOpen, setFuelOpen] = useState(false);
+  const [fuelForm] = Form.useForm();
   const calcType = Form.useWatch('calcType', form);
   const isPassThrough = calcType === 'PASS_THROUGH';
 
-  const fetchList = async (params: any) => {
-    const res: any = await request.get('/surcharges', {
-      params: {
-        page: params.current,
-        pageSize: params.pageSize,
-        code: params.code,
-        calcType: params.calcType,
-        isActive: params.isActive,
-        carrier: params.carrier,
-      },
+  const calcLabel = (t: string) => {
+    if (t === 'FLAT') return tr('Flat', '固定');
+    if (t === 'PERCENT_OF_BASE') return tr('% of Base Freight', '按基础运费百分比');
+    if (t === 'PASS_THROUGH') return tr('Pass-through', '实报实销');
+    return t;
+  };
+
+  const calcOptions = [
+    { value: 'FLAT', label: tr('Flat', '固定') },
+    { value: 'PERCENT_OF_BASE', label: tr('% of Base Freight', '按基础运费百分比') },
+    { value: 'PASS_THROUGH', label: tr('Pass-through', '实报实销') },
+  ];
+
+  const appliesLabel = (a: string) => {
+    if (a === 'SHIPPING') return tr('Shipping', '运费');
+    if (a === 'HANDLING') return tr('Handling', '操作费');
+    if (a === 'ALL') return tr('All', '全部');
+    return a;
+  };
+
+  const appliesOptions = [
+    { value: 'SHIPPING', label: tr('Shipping', '运费') },
+    { value: 'HANDLING', label: tr('Handling', '操作费') },
+    { value: 'ALL', label: tr('All', '全部') },
+  ];
+
+  const fmtValue = (r: SurchargeRow): string => {
+    if (r.calcType === 'PASS_THROUGH' || r.value === null || r.value === undefined) {
+      return tr('Pass-through', '实报实销');
+    }
+    const n = Number(r.value);
+    if (!Number.isFinite(n)) return tr('Pass-through', '实报实销');
+    return r.calcType === 'PERCENT_OF_BASE'
+      ? `${n.toLocaleString('en-CA', { maximumFractionDigits: 4 })} %`
+      : n.toLocaleString('en-CA', { maximumFractionDigits: 4 });
+  };
+
+  const fetchList = useCallback(
+    async (
+      p = page,
+      ps = pageSize,
+      code = codeFilter,
+      ct = calcTypeFilter,
+      car = carrierFilter,
+      act = activeFilter,
+    ) => {
+      setLoading(true);
+      try {
+        const res: any = await request.get('/surcharges', {
+          params: {
+            page: p,
+            pageSize: ps,
+            code: code.trim() || undefined,
+            calcType: ct || undefined,
+            isActive: act || undefined,
+            carrier: car.trim() || undefined,
+          },
+        });
+        const data: SurchargeRow[] = res?.data ?? [];
+        setRows(data);
+        setTotal(res?.pagination?.total ?? data.length);
+      } catch {
+        setRows([]);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, codeFilter, calcTypeFilter, carrierFilter, activeFilter],
+  );
+
+  const fetchFuelRates = useCallback(async () => {
+    try {
+      const res: any = await request.get('/finance-ops/fuel-rates');
+      setFuelRates(Array.isArray(res?.data) ? res.data : []);
+    } catch {
+      setFuelRates([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchList(page, pageSize, codeFilter, calcTypeFilter, carrierFilter, activeFilter);
+    void fetchFuelRates();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, calcTypeFilter, activeFilter]);
+
+  const handleCreateFuelRate = async () => {
+    const v = await fuelForm.validateFields();
+    await request.post('/finance-ops/fuel-rates', {
+      carrier: v.carrier,
+      serviceCode: v.serviceCode,
+      ratePct: v.ratePct,
+      effectiveFrom: v.effectiveFrom?.toISOString(),
+      effectiveTo: v.effectiveTo ? v.effectiveTo.toISOString() : undefined,
+      note: v.note,
     });
-    return { data: res?.data ?? [], success: true, total: res?.pagination?.total ?? 0 };
+    message.success(tr('Fuel surcharge rate added', '燃油费率已添加'));
+    setFuelOpen(false);
+    fuelForm.resetFields();
+    void fetchFuelRates();
+  };
+
+  const handleToggleFuelRate = async (id: string, isActive: boolean) => {
+    await request.put(`/finance-ops/fuel-rates/${id}/toggle`, { isActive });
+    void fetchFuelRates();
+  };
+
+  const handleSearch = () => {
+    setPage(1);
+    void fetchList(1, pageSize, codeFilter, calcTypeFilter, carrierFilter, activeFilter);
+  };
+
+  const handleReset = () => {
+    setCodeFilter('');
+    setCalcTypeFilter('');
+    setCarrierFilter('');
+    setActiveFilter('');
+    setPage(1);
+    void fetchList(1, pageSize, '', '', '', '');
   };
 
   const openCreate = () => {
@@ -94,14 +204,12 @@ const SurchargeManage: React.FC = () => {
     setOpen(true);
   };
 
-  // Edit cannot touch code / calcType — a different shape is a new surcharge.
   const openEdit = (row: SurchargeRow) => {
     form.resetFields();
     form.setFieldsValue({
       code: row.code,
       calcType: row.calcType,
       name: row.name,
-      // PASS_THROUGH has no value by design; leave the field empty.
       value: row.calcType === 'PASS_THROUGH' || row.value === null ? undefined : Number(row.value),
       taxable: row.taxable,
       carrier: row.carrier ?? undefined,
@@ -115,15 +223,10 @@ const SurchargeManage: React.FC = () => {
   };
 
   const submit = async () => {
-    // Plain Button onClick, not Modal onOk: antd would swallow the validation
-    // rejection here (same bug class as RateCard v4.36 / Users).
     try {
       const v = await form.validateFields();
       setSaving(true);
-      // PASS_THROUGH never carries a value — send null explicitly on create.
       const value = v.calcType === 'PASS_THROUGH' ? null : v.value;
-      // Dates are DAYS, not instants — send the literal YYYY-MM-DD (see the same
-      // note in TaxRates/index.tsx; .toISOString() shifts the picked day in UTC+8).
       const day = (d: any) => (d ? d.format('YYYY-MM-DD') : undefined);
       if (editing) {
         await request.put(`/surcharges/${editing.id}`, {
@@ -136,7 +239,7 @@ const SurchargeManage: React.FC = () => {
           note: v.note ?? null,
           isActive: v.isActive,
         });
-        message.success('附加费已更新');
+        message.success(tr('Surcharge updated', '附加费已更新'));
       } else {
         await request.post('/surcharges', {
           code: v.code,
@@ -150,179 +253,309 @@ const SurchargeManage: React.FC = () => {
           effectiveTo: day(v.effectiveTo),
           note: v.note ?? undefined,
         });
-        message.success('附加费已创建');
+        message.success(tr('Surcharge created', '附加费已创建'));
       }
       setOpen(false);
       form.resetFields();
-      actionRef.current?.reload();
+      void fetchList();
     } catch (e: any) {
-      if (e?.errorFields) return; // validation — the form already shows it
-      message.error(e?.response?.data?.message || e?.message || '操作失败');
+      if (e?.errorFields) return;
+      message.error(e?.response?.data?.message || e?.message || tr('Operation failed', '操作失败'));
     } finally {
       setSaving(false);
     }
   };
 
-  const columns: ProColumns<SurchargeRow>[] = [
-    { title: '代码', dataIndex: 'code', width: 130, copyable: true, className: 'code' },
-    { title: '名称', dataIndex: 'name', width: 160, ellipsis: true, search: false },
+  const columns: V4Column<SurchargeRow>[] = [
+    { key: 'code', title: tr('Code', '代码'), dataIndex: 'code', width: 130, mono: true },
+    { key: 'name', title: tr('Name', '名称'), dataIndex: 'name', width: 165 },
     {
-      title: '计算方式',
-      dataIndex: 'calcType',
-      width: 150,
-      valueType: 'select',
-      fieldProps: { options: CALC_OPTIONS },
-      render: (_, r) => <Tag color={CALC_COLOR[r.calcType] ?? 'default'}>{CALC_LABEL[r.calcType] ?? r.calcType}</Tag>,
-    },
-    {
-      title: '数值',
-      dataIndex: 'value',
-      width: 120,
-      align: 'right',
-      search: false,
-      render: (_, r) => (
-        r.calcType === 'PASS_THROUGH'
-          ? <span style={{ color: token.colorTextTertiary }}>实报实销</span>
-          : <span className="num">{fmtValue(r)}</span>
+      key: 'calcType',
+      title: tr('Calculation', '计算方式'),
+      width: 165,
+      render: (r) => (
+        <V4StatusPill label={calcLabel(r.calcType)} tone={CALC_TONE[r.calcType] ?? 'neutral'} showDot={false} />
       ),
     },
     {
-      title: '计税',
-      dataIndex: 'taxable',
-      width: 80,
-      search: false,
-      render: (_, r) => (r.taxable ? <Tag color="success">计税</Tag> : <Tag>不计税</Tag>),
+      key: 'value',
+      title: tr('Value', '数值'),
+      width: 120,
+      align: 'right',
+      render: (r) =>
+        r.calcType === 'PASS_THROUGH' ? (
+          <span className="text-[12px] text-v4-muted">{tr('Pass-through', '实报实销')}</span>
+        ) : (
+          <span className="v4-mono font-bold text-v4-heading">{fmtValue(r)}</span>
+        ),
     },
     {
-      title: '承运商',
-      dataIndex: 'carrier',
-      width: 130,
-      render: (_, r) => (r.carrier
-        ? <span className="code">{r.carrier}</span>
-        : <span style={{ color: token.colorTextTertiary }}>全部</span>),
-    },
-    {
-      title: '适用',
-      dataIndex: 'appliesTo',
+      key: 'taxable',
+      title: tr('Taxable', '计税'),
       width: 100,
-      valueType: 'select',
-      fieldProps: { options: APPLIES_OPTIONS },
-      render: (_, r) => APPLIES_LABEL[r.appliesTo] ?? r.appliesTo,
+      render: (r) => (
+        <V4StatusPill
+          label={r.taxable ? tr('Taxable', '计税') : tr('Exempt', '不计税')}
+          tone={r.taxable ? 'green' : 'neutral'}
+          showDot={false}
+        />
+      ),
     },
     {
-      title: '生效起',
-      dataIndex: 'effectiveFrom',
+      key: 'carrier',
+      title: tr('Carrier', '承运商'),
+      width: 130,
+      render: (r) =>
+        r.carrier ? (
+          <span className="v4-mono">{r.carrier}</span>
+        ) : (
+          <span className="text-v4-muted">{tr('All', '全部')}</span>
+        ),
+    },
+    {
+      key: 'appliesTo',
+      title: tr('Applies To', '适用'),
+      width: 105,
+      render: (r) => appliesLabel(r.appliesTo),
+    },
+    {
+      key: 'effectiveFrom',
+      title: tr('Effective From', '生效起'),
       width: 120,
-      search: false,
-      render: (_, r) => <span className="num">{fmtDay(r.effectiveFrom)}</span>,
+      mono: true,
+      render: (r) => fmtDay(r.effectiveFrom),
     },
     {
-      title: '生效止',
-      dataIndex: 'effectiveTo',
+      key: 'effectiveTo',
+      title: tr('Effective To', '生效止'),
       width: 120,
-      search: false,
-      render: (_, r) => (r.effectiveTo
-        ? <span className="num">{fmtDay(r.effectiveTo)}</span>
-        : <span style={{ color: token.colorTextTertiary }}>—</span>),
+      mono: true,
+      render: (r) => (r.effectiveTo ? fmtDay(r.effectiveTo) : <span className="text-v4-muted">—</span>),
     },
     {
-      title: '状态',
-      dataIndex: 'isActive',
-      width: 90,
-      valueType: 'select',
-      fieldProps: { options: [{ label: '启用', value: 'true' }, { label: '停用', value: 'false' }] },
-      render: (_, r) => (r.isActive ? <Tag color="success">启用</Tag> : <Tag>停用</Tag>),
-    },
-    {
-      title: '操作',
-      valueType: 'option',
-      width: 80,
-      fixed: 'right',
-      render: (_, row) => {
-        if (!canWrite) return null;
-        return [<a key="edit" className="console-primary-action" onClick={() => openEdit(row)}>编辑</a>];
-      },
+      key: 'isActive',
+      title: tr('Status', '状态'),
+      width: 100,
+      render: (r) => (
+        <V4StatusPill
+          label={r.isActive ? tr('Active', '启用') : tr('Disabled', '停用')}
+          tone={r.isActive ? 'green' : 'neutral'}
+        />
+      ),
     },
   ];
 
   return (
-    <PageContainer
-      header={{
-        title: '附加费管理',
-        subTitle: '定义固定 / 按基础运费百分比 / 实报实销的附加费，按承运商与适用环节生效',
-      }}
-    >
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Surcharges', '附加费管理')}
+        subtitle={tr(
+          'Define flat, percent-of-base, and pass-through surcharges scoped by carrier and stage',
+          '定义固定 / 按基础运费百分比 / 实报实销的附加费，按承运商与适用环节生效',
+        )}
+        extra={
+          canWrite && (
+            <Space>
+              <Button onClick={() => setFuelOpen(true)}>
+                {tr('+ Fuel Surcharge Rate', '+ 新增燃油费率')}
+              </Button>
+              <button type="button" onClick={openCreate} className="v4-btn-primary">
+                <IconPlus />
+                <span>{tr('Add Surcharge', '新增附加费')}</span>
+              </button>
+            </Space>
+          )
+        }
+      />
+
       <Alert
         type="info"
         showIcon
-        className="mb-4"
-        message="实报实销的金额以承运商账单为准"
-        description="PASS_THROUGH（如燃油附加费）不在此录入金额：账单在 finalize 时补录实际金额并重算税额。固定值 / 百分比请在下方维护。"
+        message={tr('Pass-through surcharge amounts come from carrier invoices', '实报实销的金额以承运商账单为准')}
+        description={tr(
+          'PASS_THROUGH surcharges (e.g. Fuel) carry no preset value here — actual amounts are entered when finalizing a bill and tax is recalculated. Maintain flat and percentage surcharges below.',
+          'PASS_THROUGH（如燃油附加费）不在此录入金额：账单在 finalize 时补录实际金额并重算税额。固定值 / 百分比请在下方维护。',
+        )}
       />
 
-      <ProTable<SurchargeRow>
-        rowKey="id"
-        actionRef={actionRef}
-        columns={columns}
-        request={fetchList}
-        cardBordered
-        search={{ labelWidth: 'auto' }}
-        scroll={{ x: 1400 }}
-        pagination={{ defaultPageSize: 20, showSizeChanger: true }}
-        options={{ reload: true, density: false, setting: false }}
-        toolBarRender={() => [
-          canWrite && (
-            <Button key="create" type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-              新增附加费
-            </Button>
-          ),
-        ]}
-      />
+      <V4Card title={tr('Surcharge Rules', '附加费列表')}>
+        <V4FilterBar
+          className="mb-4"
+          searchValue={codeFilter}
+          onSearchChange={(v) => setCodeFilter(v.toUpperCase())}
+          onSearchSubmit={handleSearch}
+          searchPlaceholder={tr('Filter by code (e.g. FUEL)...', '按代码筛选（如 FUEL）…')}
+          onReset={handleReset}
+          onRefresh={() => void fetchList()}
+          loading={loading}
+          filters={
+            <>
+              <select
+                aria-label={tr('Calculation type', '计算方式')}
+                value={calcTypeFilter}
+                onChange={(e) => {
+                  setCalcTypeFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Calculation Types', '全部计算方式')}</option>
+                {calcOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={carrierFilter}
+                onChange={(e) => setCarrierFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSearch();
+                }}
+                placeholder={tr('Carrier', '承运商')}
+                className="v4-input w-[150px]"
+              />
+              <select
+                aria-label={tr('Status', '状态')}
+                value={activeFilter}
+                onChange={(e) => {
+                  setActiveFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Statuses', '全部状态')}</option>
+                <option value="true">{tr('Active', '启用')}</option>
+                <option value="false">{tr('Disabled', '停用')}</option>
+              </select>
+            </>
+          }
+        />
+
+        <V4DataTable<SurchargeRow>
+          rowKey="id"
+          columns={columns}
+          dataSource={rows}
+          loading={loading}
+          rowActions={
+            canWrite
+              ? (row) => [
+                  {
+                    key: 'edit',
+                    label: tr('Edit', '编辑'),
+                    onClick: () => openEdit(row),
+                  },
+                ]
+              : undefined
+          }
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+            },
+          }}
+        />
+      </V4Card>
 
       <Modal
         open={open}
-        title={editing ? `编辑附加费 · ${editing.code}` : '新增附加费'}
-        onCancel={() => { setOpen(false); form.resetFields(); }}
+        title={
+          editing
+            ? tr(`Edit Surcharge · ${editing.code}`, `编辑附加费 · ${editing.code}`)
+            : tr('Add Surcharge', '新增附加费')
+        }
+        onCancel={() => {
+          setOpen(false);
+          form.resetFields();
+        }}
         footer={[
-          <Button key="cancel" onClick={() => { setOpen(false); form.resetFields(); }}>取消</Button>,
-          <Button key="ok" type="primary" loading={saving} onClick={submit}>{editing ? '保存' : '创建'}</Button>,
+          <Button
+            key="cancel"
+            onClick={() => {
+              setOpen(false);
+              form.resetFields();
+            }}
+          >
+            {tr('Cancel', '取消')}
+          </Button>,
+          <Button key="ok" type="primary" loading={saving} onClick={submit}>
+            {editing ? tr('Save', '保存') : tr('Create', '创建')}
+          </Button>,
         ]}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" name="surcharge_form" initialValues={{ taxable: true, appliesTo: 'ALL' }}>
+        <Form
+          form={form}
+          layout="vertical"
+          name="surcharge_form"
+          initialValues={{ taxable: true, appliesTo: 'ALL' }}
+        >
           <Form.Item
             name="code"
-            label="代码"
-            rules={[{ required: true, message: '请输入代码' }, { pattern: /^[A-Z0-9_]+$/, message: '仅大写字母、数字与下划线，如 FUEL' }]}
-            extra={editing ? '代码创建后不可修改' : '唯一标识，创建后不可修改，如 FUEL / PEAK'}
+            label={tr('Code', '代码')}
+            rules={[
+              { required: true, message: tr('Please enter code', '请输入代码') },
+              {
+                pattern: /^[A-Z0-9_]+$/,
+                message: tr('Uppercase letters, digits, and underscore only (e.g. FUEL)', '仅大写字母、数字与下划线，如 FUEL'),
+              },
+            ]}
+            extra={
+              editing
+                ? tr('Code cannot be modified after creation', '代码创建后不可修改')
+                : tr('Unique identifier, immutable after creation (e.g. FUEL / PEAK)', '唯一标识，创建后不可修改，如 FUEL / PEAK')
+            }
           >
-            <Input placeholder="FUEL" disabled={!!editing} onChange={(e) => form.setFieldValue('code', e.target.value.toUpperCase())} />
+            <Input
+              placeholder="FUEL"
+              disabled={!!editing}
+              onChange={(e) => form.setFieldValue('code', e.target.value.toUpperCase())}
+            />
           </Form.Item>
           <Form.Item
             name="calcType"
-            label="计算方式"
-            rules={[{ required: true, message: '请选择计算方式' }]}
-            extra={editing ? '计算方式创建后不可修改' : undefined}
+            label={tr('Calculation Type', '计算方式')}
+            rules={[{ required: true, message: tr('Please select calculation type', '请选择计算方式') }]}
+            extra={editing ? tr('Calculation type cannot be modified after creation', '计算方式创建后不可修改') : undefined}
           >
             <Select
-              options={CALC_OPTIONS}
+              options={calcOptions}
               disabled={!!editing}
-              // PASS_THROUGH carries no value; clear it so a stale number can't
-              // ride along in the payload (the server rejects it anyway).
-              onChange={(v) => { if (v === 'PASS_THROUGH') form.setFieldValue('value', undefined); }}
+              onChange={(v) => {
+                if (v === 'PASS_THROUGH') form.setFieldValue('value', undefined);
+              }}
             />
           </Form.Item>
-          <Form.Item name="name" label="名称" rules={[{ required: true, message: '请输入名称' }, { max: 50 }]}>
-            <Input placeholder="燃油附加费" />
+          <Form.Item
+            name="name"
+            label={tr('Name', '名称')}
+            rules={[{ required: true, message: tr('Please enter name', '请输入名称') }, { max: 50 }]}
+          >
+            <Input placeholder={tr('Fuel Surcharge', '燃油附加费')} />
           </Form.Item>
           <Form.Item
             name="value"
-            label="数值"
+            label={tr('Value', '数值')}
             dependencies={['calcType']}
-            extra={isPassThrough ? '金额以承运商账单为准，在账单 finalize 时录入' : (calcType === 'PERCENT_OF_BASE' ? '按基础运费百分比，0–1000' : '固定金额')}
-            rules={isPassThrough
-              ? []
-              : [{ required: true, message: '请输入数值' }, { type: 'number', min: 0, message: '不能为负' }]}
+            extra={
+              isPassThrough
+                ? tr('Entered from carrier invoice when finalizing a bill', '金额以承运商账单为准，在账单 finalize 时录入')
+                : calcType === 'PERCENT_OF_BASE'
+                  ? tr('Percent of base freight, 0–1000', '按基础运费百分比，0–1000')
+                  : tr('Flat amount', '固定金额')
+            }
+            rules={
+              isPassThrough
+                ? []
+                : [
+                    { required: true, message: tr('Please enter value', '请输入数值') },
+                    { type: 'number', min: 0, message: tr('Cannot be negative', '不能为负') },
+                  ]
+            }
           >
             <InputNumber
               style={{ width: '100%' }}
@@ -331,36 +564,54 @@ const SurchargeManage: React.FC = () => {
               step={0.0001}
               precision={4}
               disabled={isPassThrough}
-              placeholder={isPassThrough ? '实报实销，无需填写' : '0.00'}
+              placeholder={isPassThrough ? tr('Pass-through — leave blank', '实报实销，无需填写') : '0.00'}
             />
           </Form.Item>
-          <Form.Item name="taxable" label="计税" valuePropName="checked" extra="计税的附加费计入税额基础">
+          <Form.Item
+            name="taxable"
+            label={tr('Taxable', '计税')}
+            valuePropName="checked"
+            extra={tr('Taxable surcharges are included in the sales tax base', '计税的附加费计入税额基础')}
+          >
             <Switch />
           </Form.Item>
-          <Form.Item name="carrier" label="承运商" extra="留空 = 适用全部承运商">
-            <Input placeholder="CANADAPOST / 留空 = 全部" />
+          <Form.Item
+            name="carrier"
+            label={tr('Carrier', '承运商')}
+            extra={tr('Leave blank to apply to all carriers', '留空 = 适用全部承运商')}
+          >
+            <Input placeholder={tr('CANADAPOST / leave blank for all', 'CANADAPOST / 留空 = 全部')} />
           </Form.Item>
-          <Form.Item name="appliesTo" label="适用环节" rules={[{ required: true, message: '请选择适用环节' }]}>
-            <Select options={APPLIES_OPTIONS} />
+          <Form.Item
+            name="appliesTo"
+            label={tr('Applies To', '适用环节')}
+            rules={[{ required: true, message: tr('Please select stage', '请选择适用环节') }]}
+          >
+            <Select options={appliesOptions} />
           </Form.Item>
           {!editing && (
-            <Form.Item name="effectiveFrom" label="生效起" rules={[{ required: true, message: '请选择生效日期' }]}>
+            <Form.Item
+              name="effectiveFrom"
+              label={tr('Effective From', '生效起')}
+              rules={[{ required: true, message: tr('Please select effective date', '请选择生效日期') }]}
+            >
               <DatePicker style={{ width: '100%' }} />
             </Form.Item>
           )}
           <Form.Item
             name="effectiveTo"
-            label="生效止"
+            label={tr('Effective To', '生效止')}
             dependencies={['effectiveFrom']}
-            extra="留空表示长期有效"
+            extra={tr('Leave blank for ongoing validity', '留空表示长期有效')}
             rules={[
-              // Mirrors the server check: effectiveTo must be after effectiveFrom.
               ({ getFieldValue }) => ({
                 validator: (_, value) => {
                   if (!value) return Promise.resolve();
                   const from = editing ? dayjs(editing.effectiveFrom) : getFieldValue('effectiveFrom');
                   if (from && !dayjs(value).isAfter(dayjs(from), 'day')) {
-                    return Promise.reject(new Error('生效止必须晚于生效起'));
+                    return Promise.reject(
+                      new Error(tr('Effective To must be after Effective From', '生效止必须晚于生效起')),
+                    );
                   }
                   return Promise.resolve();
                 },
@@ -370,16 +621,80 @@ const SurchargeManage: React.FC = () => {
             <DatePicker style={{ width: '100%' }} />
           </Form.Item>
           {editing && (
-            <Form.Item name="isActive" label="启用" valuePropName="checked" extra="停用后账单不再计算此附加费">
+            <Form.Item
+              name="isActive"
+              label={tr('Active', '启用')}
+              valuePropName="checked"
+              extra={tr('Disabled surcharges will not be applied to new bills', '停用后账单不再计算此附加费')}
+            >
               <Switch />
             </Form.Item>
           )}
-          <Form.Item name="note" label="备注">
+          <Form.Item name="note" label={tr('Notes', '备注')}>
             <Input.TextArea rows={2} />
           </Form.Item>
         </Form>
       </Modal>
-    </PageContainer>
+      <V4Card title={tr('Carrier Fuel Surcharge Schedule (M6.3)', '独立燃油费率表 (按承运商与生效期)')}>
+        <Table<any>
+          rowKey="id"
+          size="small"
+          pagination={false}
+          dataSource={fuelRates}
+          columns={[
+            { title: tr('Carrier', '承运商'), dataIndex: 'carrier', width: 150 },
+            { title: tr('Service Code', '服务代码'), dataIndex: 'serviceCode', width: 130, render: (v) => v || 'ALL' },
+            {
+              title: tr('Fuel Rate (%)', '燃油费率 (%)'),
+              dataIndex: 'ratePct',
+              width: 130,
+              render: (v) => <Tag color="volcano">{Number(v).toFixed(2)}%</Tag>,
+            },
+            { title: tr('Effective From', '生效起'), dataIndex: 'effectiveFrom', width: 130, render: (v) => fmtDay(v) },
+            { title: tr('Effective To', '生效止'), dataIndex: 'effectiveTo', width: 130, render: (v) => fmtDay(v) },
+            { title: tr('Note', '说明'), dataIndex: 'note', render: (v) => v || '—' },
+            {
+              title: tr('Active', '启用'),
+              width: 90,
+              render: (_, r) => (
+                <Switch
+                  size="small"
+                  checked={r.isActive}
+                  disabled={!canWrite}
+                  onChange={(checked) => void handleToggleFuelRate(r.id, checked)}
+                />
+              ),
+            },
+          ]}
+        />
+      </V4Card>
+
+      <Modal
+        title={tr('Add Fuel Surcharge Rate', '新增燃油费率')}
+        open={fuelOpen}
+        onOk={handleCreateFuelRate}
+        onCancel={() => setFuelOpen(false)}
+      >
+        <Form form={fuelForm} layout="vertical">
+          <Form.Item name="carrier" label={tr('Carrier', '承运商')} rules={[{ required: true }]}>
+            <Input placeholder="Canada Post / UPS / FedEx" />
+          </Form.Item>
+          <Form.Item name="serviceCode" label={tr('Service Code (Optional)', '服务代码（可选）')}>
+            <Input placeholder="GROUND / EXPRESS" />
+          </Form.Item>
+          <Form.Item name="ratePct" label={tr('Fuel Surcharge (%)', '燃油费率 (%)')} rules={[{ required: true }]}>
+            <InputNumber min={0} max={200} step={0.25} className="w-full" />
+          </Form.Item>
+          <Form.Item name="effectiveFrom" label={tr('Effective From', '生效日期')} rules={[{ required: true }]} initialValue={dayjs()}>
+            <DatePicker className="w-full" />
+          </Form.Item>
+          <Form.Item name="effectiveTo" label={tr('Effective To (Optional)', '失效日期（可选）')}>
+            <DatePicker className="w-full" />
+          </Form.Item>
+          <Form.Item name="note" label={tr('Note', '备注')}><Input /></Form.Item>
+        </Form>
+      </Modal>
+    </div>
   );
 };
 

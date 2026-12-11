@@ -9,5 +9,6 @@ import { RateCardsModule } from '../rate-cards/rate-cards.module';
   imports: [PrismaModule, RateCardsModule],
   controllers: [BillsController],
   providers: [BillsService],
+  exports: [BillsService],
 })
 export class BillsModule {}

@@ -13,7 +13,7 @@ export type RateCardType = (typeof RATE_CARD_TYPES)[number];
 
 // ─── Card lifecycle ─────────────────────────────────────────────────
 
-export const RATE_CARD_STATUSES = ['DRAFT', 'ACTIVE', 'ARCHIVED'] as const;
+export const RATE_CARD_STATUSES = ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'ACTIVE', 'ARCHIVED'] as const;
 export type RateCardStatus = (typeof RATE_CARD_STATUSES)[number];
 
 // ─── What a price is charged PER ────────────────────────────────────

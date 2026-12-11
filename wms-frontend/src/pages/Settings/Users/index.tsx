@@ -1,26 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import {
-  Alert,
-  Button,
-  Form,
-  Input,
-  Modal,
-  Popconfirm,
-  Select,
-  Space,
-  Tag,
-  Typography,
-} from 'antd';
-import { PlusOutlined, CopyOutlined } from '@ant-design/icons';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, Button, Form, Input, Modal, Select, Space } from 'antd';
+import { CopyOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { useAuthStore } from '../../../store/auth';
-import { ROLE_LABEL, ROLE_COLOR, ROLE_OPTIONS } from './constants';
-import { message } from '../../../utils/feedback';
+import { ROLE_LABEL, ROLE_OPTIONS } from './constants';
+import { message, modal } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  IconPlus,
+  V4Card,
+  V4DataTable,
+  V4FilterBar,
+  V4PageHeader,
+  V4StatusPill,
+  type V4Column,
+  type V4RowActionItem,
+  type V4Tone,
+} from '../../../components/v4';
 
-// Mirrors GET /users (SAFE_SELECT in users.service.ts) — passwordHash never arrives.
 interface UserRow {
   id: string;
   email: string;
@@ -33,51 +31,98 @@ interface UserRow {
   createdAt: string;
 }
 
-interface WarehouseOption { id: string; code: string; name: string }
+interface WarehouseOption {
+  id: string;
+  code: string;
+  name: string;
+}
 
-/** The one place a temporary password is ever shown. Dismiss = gone. */
+const ROLE_TONE: Record<string, V4Tone> = {
+  SUPER_ADMIN: 'red',
+  WAREHOUSE_ADMIN: 'amber',
+  OPERATOR: 'primary',
+  CUSTOMER_SERVICE: 'chart2',
+  FINANCE: 'green',
+  CUSTOMER: 'neutral',
+};
+
+const ROLE_EN: Record<string, string> = {
+  SUPER_ADMIN: 'Super Admin',
+  WAREHOUSE_ADMIN: 'Warehouse Admin',
+  OPERATOR: 'Operator',
+  CUSTOMER_SERVICE: 'Customer Service',
+  FINANCE: 'Finance',
+  CUSTOMER: 'Customer',
+};
+
+/** One-time temporary password display modal. Dismiss = gone. */
 const TempPasswordModal: React.FC<{
   payload: { email: string; tempPassword: string; mode: 'create' | 'reset' } | null;
   onClose: () => void;
-}> = ({ payload, onClose }) => (
-  <Modal
-    open={!!payload}
-    title={payload?.mode === 'create' ? '用户已创建' : '密码已重置'}
-    onOk={onClose}
-    onCancel={onClose}
-    okText="我已保存"
-    cancelButtonProps={{ style: { display: 'none' } }}
-    destroyOnHidden
-  >
-    <Alert
-      type="warning"
-      showIcon
-      style={{ marginBottom: 16 }}
-      message="此临时密码仅显示一次"
-      description="关闭后无法再次查看。请立即交给对方，并提醒其首次登录后修改密码。"
-    />
-    <div style={{ marginBottom: 8 }}>账号：<Typography.Text className="code">{payload?.email}</Typography.Text></div>
-    <Space>
-      <span>临时密码：</span>
-      <Typography.Text className="code" strong style={{ fontSize: 16 }}>{payload?.tempPassword}</Typography.Text>
-      <Button
-        size="small"
-        icon={<CopyOutlined />}
-        onClick={() => {
-          navigator.clipboard?.writeText(payload?.tempPassword ?? '');
-          message.success('已复制');
-        }}
-      >
-        复制
-      </Button>
-    </Space>
-  </Modal>
-);
+}> = ({ payload, onClose }) => {
+  const { tr } = useI18n();
+  return (
+    <Modal
+      open={!!payload}
+      title={
+        payload?.mode === 'create'
+          ? tr('User Created', '用户已创建')
+          : tr('Password Reset', '密码已重置')
+      }
+      onOk={onClose}
+      onCancel={onClose}
+      okText={tr('I have saved it', '我已保存')}
+      cancelButtonProps={{ style: { display: 'none' } }}
+      destroyOnHidden
+    >
+      <Alert
+        type="warning"
+        showIcon
+        className="mb-4"
+        message={tr('This temporary password is shown only once', '此临时密码仅显示一次')}
+        description={tr(
+          'It cannot be retrieved after closing this dialog. Share it securely and remind the user to change it on first login.',
+          '关闭后无法再次查看。请立即交给对方，并提醒其首次登录后修改密码。',
+        )}
+      />
+      <div className="mb-2 text-[13px]">
+        <span className="text-v4-muted">{tr('Account:', '账号：')} </span>
+        <span className="v4-mono font-semibold text-v4-heading">{payload?.email}</span>
+      </div>
+      <Space>
+        <span className="text-[13px] text-v4-muted">{tr('Temporary Password:', '临时密码：')}</span>
+        <span className="v4-mono text-[16px] font-bold text-v4-primary">{payload?.tempPassword}</span>
+        <Button
+          size="small"
+          icon={<CopyOutlined />}
+          onClick={() => {
+            navigator.clipboard?.writeText(payload?.tempPassword ?? '');
+            message.success(tr('Copied', '已复制'));
+          }}
+        >
+          {tr('Copy', '复制')}
+        </Button>
+      </Space>
+    </Modal>
+  );
+};
 
 const UserManage: React.FC = () => {
-  const actionRef = useRef<ActionType>(null);
+  const { tr } = useI18n();
   const canWrite = useCan('user.write');
   const myId = useAuthStore((s) => s.userInfo?.id);
+
+  const [rows, setRows] = useState<UserRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+
+  const [keyword, setKeyword] = useState('');
+  const [roleFilter, setRoleFilter] = useState('');
+  const [warehouseFilter, setWarehouseFilter] = useState('');
+  const [activeFilter, setActiveFilter] = useState('');
+
   const [warehouses, setWarehouses] = useState<WarehouseOption[]>([]);
   const [editing, setEditing] = useState<UserRow | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -88,21 +133,62 @@ const UserManage: React.FC = () => {
   const warehouseRequired = selectedRole === 'WAREHOUSE_ADMIN' || selectedRole === 'OPERATOR';
 
   useEffect(() => {
-    request.get('/warehouses').then((res: any) => setWarehouses(res?.data ?? [])).catch(() => {});
+    request
+      .get('/warehouses')
+      .then((res: any) => setWarehouses(res?.data ?? []))
+      .catch(() => {});
   }, []);
 
-  const fetchList = async (params: any) => {
-    const res: any = await request.get('/users', {
-      params: {
-        page: params.current,
-        pageSize: params.pageSize,
-        keyword: params.keyword,
-        role: params.role,
-        isActive: params.isActive,
-        warehouseId: params.warehouseId,
-      },
-    });
-    return { data: res?.data ?? [], success: true, total: res?.pagination?.total ?? 0 };
+  const fetchList = useCallback(
+    async (
+      p = page,
+      ps = pageSize,
+      kw = keyword,
+      rf = roleFilter,
+      wf = warehouseFilter,
+      af = activeFilter,
+    ) => {
+      setLoading(true);
+      try {
+        const res: any = await request.get('/users', {
+          params: {
+            page: p,
+            pageSize: ps,
+            keyword: kw.trim() || undefined,
+            role: rf || undefined,
+            isActive: af || undefined,
+            warehouseId: wf || undefined,
+          },
+        });
+        const data: UserRow[] = res?.data ?? [];
+        setRows(data);
+        setTotal(res?.pagination?.total ?? data.length);
+      } catch {
+        setRows([]);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, keyword, roleFilter, warehouseFilter, activeFilter],
+  );
+
+  useEffect(() => {
+    void fetchList(page, pageSize, keyword, roleFilter, warehouseFilter, activeFilter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, roleFilter, warehouseFilter, activeFilter]);
+
+  const handleSearch = () => {
+    setPage(1);
+    void fetchList(1, pageSize, keyword, roleFilter, warehouseFilter, activeFilter);
+  };
+
+  const handleReset = () => {
+    setKeyword('');
+    setRoleFilter('');
+    setWarehouseFilter('');
+    setActiveFilter('');
+    setPage(1);
+    void fetchList(1, pageSize, '', '', '', '');
   };
 
   const openCreate = () => {
@@ -123,24 +209,22 @@ const UserManage: React.FC = () => {
   };
 
   const submit = async () => {
-    // Inside try: this is a plain Button onClick, not Modal onOk, so antd does not
-    // swallow a validation rejection for us (same bug class as RateCard v4.36).
     try {
       const v = await form.validateFields();
       setSaving(true);
       if (editing) {
         await request.put(`/users/${editing.id}`, { ...v, warehouseId: v.warehouseId ?? null });
-        message.success('用户已更新');
+        message.success(tr('User updated', '用户已更新'));
       } else {
         const res: any = await request.post('/users', { ...v, warehouseId: v.warehouseId ?? null });
         setTempPw({ email: res?.data?.user?.email, tempPassword: res?.data?.tempPassword, mode: 'create' });
       }
       setCreateOpen(false);
       form.resetFields();
-      actionRef.current?.reload();
+      void fetchList();
     } catch (e: any) {
-      if (e?.errorFields) return; // validation — the form already shows it
-      message.error(e?.response?.data?.message || e?.message || '操作失败');
+      if (e?.errorFields) return;
+      message.error(e?.response?.data?.message || e?.message || tr('Operation failed', '操作失败'));
     } finally {
       setSaving(false);
     }
@@ -152,129 +236,237 @@ const UserManage: React.FC = () => {
       if (action === 'reset-password') {
         setTempPw({ email: row.email, tempPassword: res?.data?.tempPassword, mode: 'reset' });
       } else {
-        message.success(action === 'deactivate' ? '已停用' : '已启用');
+        message.success(action === 'deactivate' ? tr('User deactivated', '已停用') : tr('User reactivated', '已启用'));
       }
-      actionRef.current?.reload();
+      void fetchList();
     } catch (e: any) {
-      message.error(e?.response?.data?.message || e?.message || '操作失败');
+      message.error(e?.response?.data?.message || e?.message || tr('Operation failed', '操作失败'));
     }
   };
 
-  const columns: ProColumns<UserRow>[] = [
+  const roleText = (r: string) => tr(ROLE_EN[r] ?? r, ROLE_LABEL[r] ?? r);
+
+  const roleOptions = ROLE_OPTIONS.map((o) => ({
+    value: o.value,
+    label: roleText(o.value),
+  }));
+
+  const columns: V4Column<UserRow>[] = [
+    { key: 'name', title: tr('Name', '姓名'), dataIndex: 'name', width: 150 },
+    { key: 'email', title: tr('Email', '邮箱'), dataIndex: 'email', width: 240, mono: true },
     {
-      title: '关键字',
-      dataIndex: 'keyword',
-      hideInTable: true,
-      fieldProps: { placeholder: '姓名 / 邮箱' },
-    },
-    { title: '姓名', dataIndex: 'name', width: 140, search: false },
-    { title: '邮箱', dataIndex: 'email', width: 240, copyable: true, className: 'code', search: false },
-    {
-      title: '角色',
-      dataIndex: 'role',
-      width: 130,
-      valueType: 'select',
-      fieldProps: { options: ROLE_OPTIONS },
-      render: (_, r) => <Tag color={ROLE_COLOR[r.role]}>{ROLE_LABEL[r.role] ?? r.role}</Tag>,
-    },
-    {
-      title: '所属仓库',
-      dataIndex: 'warehouseId',
-      width: 160,
-      valueType: 'select',
-      fieldProps: { options: warehouses.map((w) => ({ label: `${w.code} ${w.name}`, value: w.id })), showSearch: true },
-      render: (_, r) => (r.warehouse ? `${r.warehouse.code} ${r.warehouse.name}` : <span style={{ color: 'var(--color-ink-muted)' }}>全部</span>),
+      key: 'role',
+      title: tr('Role', '角色'),
+      width: 150,
+      render: (r) => <V4StatusPill label={roleText(r.role)} tone={ROLE_TONE[r.role] ?? 'neutral'} showDot={false} />,
     },
     {
-      title: '状态',
-      dataIndex: 'isActive',
-      width: 90,
-      valueType: 'select',
-      fieldProps: { options: [{ label: '启用', value: 'true' }, { label: '停用', value: 'false' }] },
-      render: (_, r) => (r.isActive ? <Tag color="success">启用</Tag> : <Tag>停用</Tag>),
-    },
-    {
-      title: '最近登录',
-      dataIndex: 'lastLoginAt',
+      key: 'warehouse',
+      title: tr('Warehouse', '所属仓库'),
       width: 170,
-      valueType: 'dateTime',
-      search: false,
-      render: (_, r) => (r.lastLoginAt ? new Date(r.lastLoginAt).toLocaleString('zh-CN', { hour12: false }) : '从未'),
+      render: (r) =>
+        r.warehouse ? (
+          <span>
+            <span className="v4-mono text-[12px] text-v4-muted">{r.warehouse.code}</span> {r.warehouse.name}
+          </span>
+        ) : (
+          <span className="text-v4-muted">{tr('All Warehouses', '全部')}</span>
+        ),
     },
     {
-      title: '操作',
-      valueType: 'option',
-      width: 220,
-      fixed: 'right',
-      render: (_, row) => {
-        if (!canWrite) return null;
-        const isSelf = row.id === myId;
-        return [
-          <a key="edit" className="console-primary-action" onClick={() => openEdit(row)}>编辑</a>,
-          <Popconfirm
-            key="reset"
-            title="重置密码？"
-            description="将生成新的临时密码，旧密码立即失效。"
-            onConfirm={() => act(row, 'reset-password')}
-            okText="重置"
-            cancelText="取消"
-          >
-            <a className="console-primary-action">重置密码</a>
-          </Popconfirm>,
-          row.isActive ? (
-            <Popconfirm
-              key="deactivate"
-              title="停用该账号？"
-              description="对方将立即无法登录，已登录的会话也会失效。"
-              onConfirm={() => act(row, 'deactivate')}
-              okText="停用"
-              okButtonProps={{ danger: true }}
-              cancelText="取消"
-              disabled={isSelf}
-            >
-              <a className="console-danger-action" style={isSelf ? { opacity: 0.4, cursor: 'not-allowed' } : undefined} title={isSelf ? '不能停用自己' : undefined}>停用</a>
-            </Popconfirm>
-          ) : (
-            <a key="reactivate" className="console-primary-action" onClick={() => act(row, 'reactivate')}>启用</a>
-          ),
-        ];
-      },
+      key: 'isActive',
+      title: tr('Status', '状态'),
+      width: 105,
+      render: (r) => (
+        <V4StatusPill
+          label={r.isActive ? tr('Active', '启用') : tr('Disabled', '停用')}
+          tone={r.isActive ? 'green' : 'neutral'}
+        />
+      ),
+    },
+    {
+      key: 'lastLoginAt',
+      title: tr('Last Login', '最近登录'),
+      width: 175,
+      mono: true,
+      render: (r) =>
+        r.lastLoginAt
+          ? new Date(r.lastLoginAt).toLocaleString('zh-CN', { hour12: false })
+          : tr('Never', '从未'),
     },
   ];
 
+  const getRowActions = (row: UserRow): V4RowActionItem[] => {
+    if (!canWrite) return [];
+    const isSelf = row.id === myId;
+    const actions: V4RowActionItem[] = [
+      {
+        key: 'edit',
+        label: tr('Edit', '编辑'),
+        onClick: () => openEdit(row),
+      },
+      {
+        key: 'reset',
+        label: tr('Reset Password', '重置密码'),
+        onClick: () =>
+          modal.confirm({
+            title: tr('Reset password?', '重置密码？'),
+            content: tr(
+              'A new temporary password will be generated and the old password invalidated immediately.',
+              '将生成新的临时密码，旧密码立即失效。',
+            ),
+            okText: tr('Reset', '重置'),
+            cancelText: tr('Cancel', '取消'),
+            onOk: () => act(row, 'reset-password'),
+          }),
+      },
+    ];
+    if (row.isActive) {
+      actions.push({
+        key: 'deactivate',
+        label: tr('Deactivate', '停用'),
+        danger: true,
+        disabled: isSelf,
+        onClick: () =>
+          modal.confirm({
+            title: tr('Deactivate this account?', '停用该账号？'),
+            content: tr(
+              'The user will immediately lose access and active sessions will be invalidated.',
+              '对方将立即无法登录，已登录的会话也会失效。',
+            ),
+            okText: tr('Deactivate', '停用'),
+            okButtonProps: { danger: true },
+            cancelText: tr('Cancel', '取消'),
+            onOk: () => act(row, 'deactivate'),
+          }),
+      });
+    } else {
+      actions.push({
+        key: 'reactivate',
+        label: tr('Reactivate', '启用'),
+        onClick: () => void act(row, 'reactivate'),
+      });
+    }
+    return actions;
+  };
+
   return (
-    <PageContainer
-      header={{
-        title: '用户管理',
-        subTitle: '创建员工账号、分配角色与仓库、重置密码、停用离职账号',
-      }}
-    >
-      <ProTable<UserRow>
-        rowKey="id"
-        actionRef={actionRef}
-        columns={columns}
-        request={fetchList}
-        cardBordered
-        search={{ labelWidth: 'auto' }}
-        scroll={{ x: 1100 }}
-        pagination={{ defaultPageSize: 20, showSizeChanger: true }}
-        options={{ reload: true, density: false, setting: false }}
-        toolBarRender={() => [
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Users & Roles', '用户管理')}
+        subtitle={tr(
+          'Create staff accounts, assign roles and warehouses, reset passwords, and deactivate accounts',
+          '创建员工账号、分配角色与仓库、重置密码、停用离职账号',
+        )}
+        extra={
           canWrite && (
-            <Button key="create" type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-              新建用户
-            </Button>
-          ),
-        ]}
+            <button type="button" onClick={openCreate} className="v4-btn-primary">
+              <IconPlus />
+              <span>{tr('New User', '新建用户')}</span>
+            </button>
+          )
+        }
       />
+
+      <V4Card title={tr('Staff Accounts', '账号列表')}>
+        <V4FilterBar
+          className="mb-4"
+          searchValue={keyword}
+          onSearchChange={setKeyword}
+          onSearchSubmit={handleSearch}
+          searchPlaceholder={tr('Search name or email...', '姓名 / 邮箱')}
+          onReset={handleReset}
+          onRefresh={() => void fetchList()}
+          loading={loading}
+          filters={
+            <>
+              <select
+                aria-label={tr('Role filter', '角色')}
+                value={roleFilter}
+                onChange={(e) => {
+                  setRoleFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Roles', '全部角色')}</option>
+                {roleOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label={tr('Warehouse filter', '所属仓库')}
+                value={warehouseFilter}
+                onChange={(e) => {
+                  setWarehouseFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select max-w-[200px]"
+              >
+                <option value="">{tr('All Warehouses', '全部仓库')}</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.code} {w.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label={tr('Status filter', '状态')}
+                value={activeFilter}
+                onChange={(e) => {
+                  setActiveFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Statuses', '全部状态')}</option>
+                <option value="true">{tr('Active', '启用')}</option>
+                <option value="false">{tr('Disabled', '停用')}</option>
+              </select>
+            </>
+          }
+        />
+
+        <V4DataTable<UserRow>
+          rowKey="id"
+          columns={columns}
+          dataSource={rows}
+          loading={loading}
+          rowActions={canWrite ? getRowActions : undefined}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+            },
+          }}
+        />
+      </V4Card>
 
       <Modal
         open={createOpen}
-        title={editing ? `编辑用户 · ${editing.email}` : '新建用户'}
-        onCancel={() => { setCreateOpen(false); form.resetFields(); }}
+        title={editing ? tr(`Edit User · ${editing.email}`, `编辑用户 · ${editing.email}`) : tr('New User', '新建用户')}
+        onCancel={() => {
+          setCreateOpen(false);
+          form.resetFields();
+        }}
         footer={[
-          <Button key="cancel" onClick={() => { setCreateOpen(false); form.resetFields(); }}>取消</Button>,
-          <Button key="ok" type="primary" loading={saving} onClick={submit}>{editing ? '保存' : '创建并生成临时密码'}</Button>,
+          <Button
+            key="cancel"
+            onClick={() => {
+              setCreateOpen(false);
+              form.resetFields();
+            }}
+          >
+            {tr('Cancel', '取消')}
+          </Button>,
+          <Button key="ok" type="primary" loading={saving} onClick={submit}>
+            {editing ? tr('Save', '保存') : tr('Create & Generate Temp Password', '创建并生成临时密码')}
+          </Button>,
         ]}
         destroyOnHidden
       >
@@ -282,34 +474,66 @@ const UserManage: React.FC = () => {
           <Alert
             type="info"
             showIcon
-            style={{ marginBottom: 16 }}
-            message="密码由系统生成"
-            description="创建后将显示一次性临时密码，请当场交给对方。"
+            className="mb-4"
+            message={tr('Password generated by system', '密码由系统生成')}
+            description={tr(
+              'A one-time temporary password will be displayed after creation.',
+              '创建后将显示一次性临时密码，请当场交给对方。',
+            )}
           />
         )}
         <Form form={form} layout="vertical" name="user_form">
-          <Form.Item name="email" label="邮箱（登录账号）" rules={[{ required: true, message: '请输入邮箱' }, { type: 'email', message: '邮箱格式不正确' }]}>
+          <Form.Item
+            name="email"
+            label={tr('Email (Login ID)', '邮箱（登录账号）')}
+            rules={[
+              { required: true, message: tr('Please enter email', '请输入邮箱') },
+              { type: 'email', message: tr('Invalid email address', '邮箱格式不正确') },
+            ]}
+          >
             <Input placeholder="name@company.com" autoComplete="off" />
           </Form.Item>
-          <Form.Item name="name" label="姓名" rules={[{ required: true, message: '请输入姓名' }, { max: 50 }]}>
-            <Input placeholder="员工姓名" />
+          <Form.Item
+            name="name"
+            label={tr('Name', '姓名')}
+            rules={[{ required: true, message: tr('Please enter name', '请输入姓名') }, { max: 50 }]}
+          >
+            <Input placeholder={tr('Staff name', '员工姓名')} />
           </Form.Item>
           <Form.Item
             name="role"
-            label="角色"
-            rules={[{ required: true, message: '请选择角色' }]}
-            extra={editing && editing.id === myId ? '不能修改自己的角色' : undefined}
+            label={tr('Role', '角色')}
+            rules={[{ required: true, message: tr('Please select role', '请选择角色') }]}
+            extra={editing && editing.id === myId ? tr('Cannot change your own role', '不能修改自己的角色') : undefined}
           >
-            <Select options={ROLE_OPTIONS} disabled={!!editing && editing.id === myId} />
+            <Select options={roleOptions} disabled={!!editing && editing.id === myId} />
           </Form.Item>
           <Form.Item
             name="warehouseId"
-            label="所属仓库"
-            rules={warehouseRequired ? [{ required: true, message: '仓库管理员与操作员必须分配所属仓库' }] : []}
+            label={tr('Assigned Warehouse', '所属仓库')}
+            rules={
+              warehouseRequired
+                ? [
+                    {
+                      required: true,
+                      message: tr(
+                        'Warehouse admins and operators must be assigned to a warehouse',
+                        '仓库管理员与操作员必须分配所属仓库',
+                      ),
+                    },
+                  ]
+                : []
+            }
             extra={
               warehouseRequired
-                ? '必选：仓库管理员与操作员仅可操作所分配仓库的单据与库存'
-                : '留空 = 总部跨仓视角（超级管理员、总部财务/客服通常留空；若指定仓库则仅看该仓）'
+                ? tr(
+                    'Required: warehouse admins and operators are scoped to their assigned warehouse',
+                    '必选：仓库管理员与操作员仅可操作所分配仓库的单据与库存',
+                  )
+                : tr(
+                    'Leave blank for HQ multi-warehouse scope (Super Admin / Finance / CS), or assign a single warehouse',
+                    '留空 = 总部跨仓视角（超级管理员、总部财务/客服通常留空；若指定仓库则仅看该仓）',
+                  )
             }
           >
             <Select
@@ -317,14 +541,18 @@ const UserManage: React.FC = () => {
               showSearch
               optionFilterProp="label"
               options={warehouses.map((w) => ({ label: `${w.code} ${w.name}`, value: w.id }))}
-              placeholder={warehouseRequired ? '请选择所属仓库' : '全部仓库（留空）或指定单仓'}
+              placeholder={
+                warehouseRequired
+                  ? tr('Select warehouse', '请选择所属仓库')
+                  : tr('All warehouses (blank) or select one', '全部仓库（留空）或指定单仓')
+              }
             />
           </Form.Item>
         </Form>
       </Modal>
 
       <TempPasswordModal payload={tempPw} onClose={() => setTempPw(null)} />
-    </PageContainer>
+    </div>
   );
 };
 

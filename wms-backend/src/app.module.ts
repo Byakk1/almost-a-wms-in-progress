@@ -37,6 +37,21 @@ import { ReplenishmentModule } from './replenishment/replenishment.module';
 import { IntegrationsModule } from './integrations/integrations.module';
 import { CarriersModule } from './carriers/carriers.module';
 import { WcsModule } from './wcs/wcs.module';
+import { DockAppointmentsModule } from './dock-appointments/dock-appointments.module';
+import { MessagesModule } from './messages/messages.module';
+import { InterceptsModule } from './intercepts/intercepts.module';
+import { PrintingModule } from './printing/printing.module';
+import { ExportsModule } from './exports/exports.module';
+import { LogisticsModule } from './logistics/logistics.module';
+import { WarehouseConfigModule } from './warehouse-config/warehouse-config.module';
+import { SerialsModule } from './serials/serials.module';
+import { MasterDataModule } from './master-data/master-data.module';
+import { UnclaimedModule } from './unclaimed/unclaimed.module';
+import { TransitOpsModule } from './transit-ops/transit-ops.module';
+import { ReportsModule } from './reports/reports.module';
+import { FbaModule } from './fba/fba.module';
+import { FinanceOpsModule } from './finance-ops/finance-ops.module';
+import { OrgSystemModule } from './org-system/org-system.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ActorContextInterceptor } from './common/interceptors/actor-context.interceptor';
@@ -91,6 +106,21 @@ import { jwtSecret } from './common/secrets';
     UsersModule,
     TaxRatesModule,
     SurchargesModule,
+    DockAppointmentsModule,
+    MessagesModule,
+    InterceptsModule,
+    PrintingModule,
+    ExportsModule,
+    LogisticsModule,
+    WarehouseConfigModule,
+    SerialsModule,
+    MasterDataModule,
+    UnclaimedModule,
+    TransitOpsModule,
+    ReportsModule,
+    FbaModule,
+    FinanceOpsModule,
+    OrgSystemModule,
   ],
   controllers: [AppController],
   providers: [

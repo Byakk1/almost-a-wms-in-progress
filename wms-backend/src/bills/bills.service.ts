@@ -103,7 +103,12 @@ type Computed = {
   pendingConfirmations: ConfirmationCode[];
   /** Reasons nothing supplied at finalize can clear yet (the month is not over). */
   blockers: string[];
-  sourceEvents: { outboundOrders: number; receivingOrders: number; returnOrders: number };
+  sourceEvents: {
+    outboundOrders: number;
+    receivingOrders: number;
+    returnOrders: number;
+    packagingConsumptions?: number;
+  };
 };
 
 const LABEL: Record<string, string> = {
@@ -112,6 +117,9 @@ const LABEL: Record<string, string> = {
   INBOUND_HANDLING: '入库操作费',
   FBA_INBOUND_HANDLING: '入库操作费（FBA转运）',
   RETURN_RECEIVE: '退货回仓处理费',
+  PACKAGING_MATERIAL: '包材耗材费',
+  FBA_VAS_FEE: 'FBA 增值与手工费',
+  MANUAL_RECEIVABLE: '手工应收/调账费',
   STORAGE_DROPSHIP: '仓储费（一件代发）',
   STORAGE_FBA: '仓储费（FBA转运）',
 };
@@ -202,7 +210,7 @@ export class BillsService {
     await refuseIfBilled();
 
     const c = await this.compute(customerId, period, actuals, confirmations);
-    const { to } = this.window(period);
+    const { from, to } = this.window(period);
 
     // The whole transaction is retried on a billNo collision: retrying inside it
     // would run against an already-aborted transaction.
@@ -222,6 +230,18 @@ export class BillsService {
             },
             include: { items: true },
           });
+
+          // Phase 4: Mark included PENDING manual charges as BILLED against this bill
+          if (tx.manualCharge?.updateMany) {
+            await tx.manualCharge.updateMany({
+              where: {
+                customerId,
+                status: 'PENDING',
+                chargeDate: { gte: from, lt: to },
+              },
+              data: { status: 'BILLED', billId: bill.id },
+            });
+          }
 
           // The balance is the point of a bill. Posting it here — in the same
           // transaction — is what makes the customer's account reflect what they
@@ -265,6 +285,31 @@ export class BillsService {
     throw new BadRequestException('账单号生成冲突，请重试');
   }
 
+  /** Phase 4 (M6.5): Live unbilled charge preview without persisting a CustomerBill row. */
+  async previewUnbilled(customerId: string, period: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { id: true, code: true, name: true, billingCurrency: true, balance: true, creditLimit: true },
+    });
+    if (!customer) throw new NotFoundException('客户不存在');
+    const existing = await this.prisma.customerBill.findUnique({
+      where: { customerId_period: { customerId, period } },
+      select: { id: true, billNo: true, status: true, amount: true },
+    });
+    const computed = await this.compute(customerId, period, [], []);
+    return {
+      customer,
+      period,
+      alreadyBilled: Boolean(existing),
+      existingBill: existing,
+      total: computed.total,
+      isProvisional: computed.isProvisional,
+      warnings: computed.warnings,
+      lines: computed.lines,
+      sourceEvents: computed.sourceEvents,
+    };
+  }
+
   // ─── Finalize ───────────────────────────────────────────────────────
 
   /**
@@ -276,6 +321,27 @@ export class BillsService {
    * the DELTA is posted to the ledger: a bill the customer already paid is not
    * charged twice, and Σ CustomerTransaction stays equal to Customer.balance.
    */
+  async previewFinalize(id: string, actuals: ActualDto[] = [], confirmations: ConfirmationCode[] = []) {
+    const bill = await this.getOrThrow(id);
+    if (!bill.isProvisional) {
+      return {
+        isProvisional: false,
+        pendingCodes: [] as string[],
+        pendingConfirmations: [] as ConfirmationCode[],
+        blockers: [] as string[],
+        total: Number(bill.amount),
+      };
+    }
+    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations);
+    return {
+      isProvisional: c.isProvisional,
+      pendingCodes: c.pendingCodes,
+      pendingConfirmations: c.pendingConfirmations,
+      blockers: c.blockers,
+      total: c.total,
+    };
+  }
+
   async finalize(id: string, actuals: ActualDto[] = [], confirmations: ConfirmationCode[] = []) {
     const bill = await this.getOrThrow(id);
     const notProvisional = () =>
@@ -555,8 +621,17 @@ export class BillsService {
     let unresolvedReview = 0;
     const pendingCodes = new Set<string>();
 
-    const [surchargeRows, activeTaxRows, originDictRows, rawOrders, rawReceipts, rawReturns] =
-      await Promise.all([
+    const [
+      surchargeRows,
+      activeTaxRows,
+      originDictRows,
+      rawOrders,
+      rawReceipts,
+      rawReturns,
+      rawPackaging,
+      rawFbaCharges,
+      rawManualCharges,
+    ] = await Promise.all([
         this.prisma.surcharge.findMany({
           where: {
             isActive: true,
@@ -618,6 +693,39 @@ export class BillsService {
             warehouse: { select: { address: true, timezone: true } },
           },
         }),
+        this.prisma.packagingConsumption.findMany({
+          where: {
+            customerId,
+            billable: true,
+            consumedAt: { gte: queryFrom, lt: queryTo },
+          },
+          include: {
+            material: { select: { code: true, name: true } },
+            warehouse: { select: { address: true, timezone: true } },
+          },
+        }),
+        this.prisma.fbaChargeRecord.findMany({
+          where: {
+            customerId,
+            billable: true,
+            chargedAt: { gte: queryFrom, lt: queryTo },
+          },
+          include: {
+            warehouse: { select: { address: true, timezone: true } },
+          },
+        }),
+        this.prisma.manualCharge?.findMany
+          ? this.prisma.manualCharge.findMany({
+              where: {
+                customerId,
+                status: { in: ['PENDING', 'BILLED'] },
+                chargeDate: { gte: queryFrom, lt: queryTo },
+              },
+              include: {
+                warehouse: { select: { address: true, timezone: true } },
+              },
+            })
+          : Promise.resolve([]),
       ]);
 
     // Pre-index all active TaxRates in memory once (0 per-event tax DB round-trips).
@@ -889,6 +997,64 @@ export class BillsService {
         carrier: null,
         appliesTo: ['HANDLING'],
       });
+    }
+
+    // ─── Phase 2: Packaging material consumptions (+ tax at warehouse province) ─
+    const packagingConsumptions = rawPackaging.filter(
+      (p) => localPeriodOf(p.consumedAt, this.resolveEventTz(p.warehouse)) === period,
+    );
+    for (const pkg of packagingConsumptions) {
+      const amount = round2(Number(pkg.totalAmount ?? 0));
+      if (amount <= 0) continue;
+      const pkgDest = parseWarehouseAddress(pkg.warehouse?.address);
+      await fold({
+        freight: null,
+        handling: { feeType: 'PACKAGING_MATERIAL', amount, card: '包材实耗单价' },
+        originCountry: pkgDest.countryCode,
+        dest: pkgDest,
+        carrier: null,
+        appliesTo: ['HANDLING'],
+      });
+    }
+
+    // ─── Phase 3: FBA VAS & Manual Charges (+ tax at warehouse province) ─
+    const fbaCharges = rawFbaCharges.filter(
+      (f) => localPeriodOf(f.chargedAt, this.resolveEventTz(f.warehouse)) === period,
+    );
+    for (const fc of fbaCharges) {
+      const amount = round2(Number(fc.totalAmount ?? 0));
+      if (amount <= 0) continue;
+      const fcDest = parseWarehouseAddress(fc.warehouse?.address);
+      await fold({
+        freight: null,
+        handling: { feeType: 'FBA_VAS_FEE', amount, card: 'FBA增值/手工价目' },
+        originCountry: fcDest.countryCode,
+        dest: fcDest,
+        carrier: null,
+        appliesTo: ['HANDLING'],
+      });
+    }
+
+    // ─── Phase 4: Manual Receivables / Credit Memos ──────────────────
+    const manualCharges = (rawManualCharges as any[]).filter(
+      (m) => localPeriodOf(m.chargeDate, this.resolveEventTz(m.warehouse)) === period,
+    );
+    for (const mc of manualCharges) {
+      const amount = round2(Number(mc.amount ?? 0));
+      if (amount === 0) continue;
+      if (mc.taxable && mc.warehouse?.address) {
+        const mcDest = parseWarehouseAddress(mc.warehouse.address);
+        await fold({
+          freight: null,
+          handling: { feeType: 'MANUAL_RECEIVABLE', amount, card: '手工应收台账' },
+          originCountry: mcDest.countryCode,
+          dest: mcDest,
+          carrier: null,
+          appliesTo: ['HANDLING'],
+        });
+      } else {
+        addBase('MANUAL_RECEIVABLE', amount, '手工应收台账（免税）');
+      }
     }
 
     // ─── Storage: CBM·day by age band, from the daily snapshots ───────

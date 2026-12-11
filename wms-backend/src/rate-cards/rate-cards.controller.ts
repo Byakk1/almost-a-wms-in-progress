@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RateCardsService } from './rate-cards.service';
@@ -125,6 +125,42 @@ export class RateCardsController {
   @Put(':id/activate')
   async activate(@Param('id') id: string) {
     return ok(await this.svc.activate(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Post(':id/submit-review')
+  async submitReview(
+    @Param('id') id: string,
+    @Body() body: { note?: string },
+    @Req() req: { user?: { sub?: string } },
+  ) {
+    return ok(await this.svc.submitReview(id, body?.note, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post(':id/approve')
+  async approve(
+    @Param('id') id: string,
+    @Body() body: { note?: string },
+    @Req() req: { user?: { sub?: string } },
+  ) {
+    return ok(await this.svc.approve(id, body?.note, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post(':id/reject')
+  async reject(
+    @Param('id') id: string,
+    @Body() body: { reason?: string },
+    @Req() req: { user?: { sub?: string } },
+  ) {
+    return ok(await this.svc.reject(id, body?.reason || '审核未通过', req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post(':id/return-draft')
+  async returnToDraft(@Param('id') id: string) {
+    return ok(await this.svc.returnToDraft(id));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

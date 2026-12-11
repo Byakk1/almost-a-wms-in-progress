@@ -8,5 +8,6 @@ import { RateCardsModule } from '../rate-cards/rate-cards.module';
   imports: [PrismaModule, RateCardsModule],
   controllers: [FeeController],
   providers: [FeeService],
+  exports: [FeeService],
 })
 export class FeeModule {}

@@ -1,23 +1,20 @@
-import React, { useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import {
-  Button,
-  Tag,
-  Modal,
-  Form,
-  Input,
-  Select,
-  DatePicker,
-  Switch,
-  Alert,
-} from 'antd';
-import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, Button, DatePicker, Form, Input, Modal, Select, Space, Switch } from 'antd';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import RateCardDetail from './Detail';
-import { STATUS_COLOR, STATUS_LABEL, TYPE_COLOR, TYPE_LABEL } from './constants';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  IconPlus,
+  V4Card,
+  V4DataTable,
+  V4FilterBar,
+  V4PageHeader,
+  V4StatusPill,
+  type V4Column,
+  type V4Tone,
+} from '../../../components/v4';
 
 interface RateCardRow {
   id: string;
@@ -34,23 +31,84 @@ interface RateCardRow {
   customerCount: number;
 }
 
+const TYPE_TONE: Record<string, V4Tone> = {
+  STORAGE: 'primary',
+  FULFILLMENT: 'green',
+  SHIPPING: 'chart2',
+  EXTRA: 'amber',
+};
+
+const STATUS_TONE: Record<string, V4Tone> = {
+  DRAFT: 'neutral',
+  PENDING_REVIEW: 'primary',
+  REJECTED: 'red',
+  ACTIVE: 'green',
+  ARCHIVED: 'amber',
+};
+
 const RateCardManage: React.FC = () => {
-  const actionRef = useRef<ActionType>(null);
+  const { tr } = useI18n();
   const canWrite = useCan('rateCard.write');
+
+  const [rows, setRows] = useState<RateCardRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+
+  const [typeFilter, setTypeFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [carrierFilter, setCarrierFilter] = useState('');
+
   const [detailId, setDetailId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [rejectCard, setRejectCard] = useState<RateCardRow | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
   const type = Form.useWatch('type', form);
 
-  const fetchList = async (params: any) => {
-    const res: any = await request.get('/rate-cards', {
-      params: {
-        page: params.current, pageSize: params.pageSize,
-        type: params.type, status: params.status, carrier: params.carrier,
-      },
-    });
-    return { data: res?.data ?? [], success: true, total: res?.pagination?.total ?? 0 };
+  const fetchList = useCallback(
+    async (p = page, ps = pageSize, t = typeFilter, st = statusFilter, car = carrierFilter) => {
+      setLoading(true);
+      try {
+        const res: any = await request.get('/rate-cards', {
+          params: {
+            page: p,
+            pageSize: ps,
+            type: t || undefined,
+            status: st || undefined,
+            carrier: car.trim() || undefined,
+          },
+        });
+        const data: RateCardRow[] = res?.data ?? [];
+        setRows(data);
+        setTotal(res?.pagination?.total ?? data.length);
+      } catch {
+        setRows([]);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [page, pageSize, typeFilter, statusFilter, carrierFilter],
+  );
+
+  useEffect(() => {
+    void fetchList(page, pageSize, typeFilter, statusFilter, carrierFilter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, typeFilter, statusFilter]);
+
+  const handleSearch = () => {
+    setPage(1);
+    void fetchList(1, pageSize, typeFilter, statusFilter, carrierFilter);
+  };
+
+  const handleReset = () => {
+    setTypeFilter('');
+    setStatusFilter('');
+    setCarrierFilter('');
+    setPage(1);
+    void fetchList(1, pageSize, '', '', '');
   };
 
   const submit = async () => {
@@ -62,10 +120,10 @@ const RateCardManage: React.FC = () => {
         effectiveAt: v.effectiveAt?.toISOString(),
         expiredAt: v.expiredAt ? v.expiredAt.toISOString() : undefined,
       });
-      message.success('价卡已创建为草稿');
+      message.success(tr('Rate card created as draft', '价卡已创建为草稿'));
       setCreateOpen(false);
       form.resetFields();
-      actionRef.current?.reload();
+      void fetchList();
       setDetailId(res?.data?.id ?? null);
     } catch {
       // request.ts interceptor surfaces errors
@@ -74,139 +132,369 @@ const RateCardManage: React.FC = () => {
     }
   };
 
-  const columns: ProColumns<RateCardRow>[] = [
+  const typeLabel = (t: string) => {
+    if (t === 'STORAGE') return tr('Storage', '仓储');
+    if (t === 'FULFILLMENT') return tr('Fulfillment', '操作');
+    if (t === 'SHIPPING') return tr('Shipping', '运费');
+    if (t === 'EXTRA') return tr('Value-Added', '增值');
+    return t;
+  };
+
+  const statusLabel = (s: string) => {
+    if (s === 'DRAFT') return tr('Draft', '草稿');
+    if (s === 'PENDING_REVIEW') return tr('Pending Review', '待审核');
+    if (s === 'REJECTED') return tr('Rejected', '已驳回');
+    if (s === 'ACTIVE') return tr('Active', '已启用');
+    if (s === 'ARCHIVED') return tr('Archived', '已归档');
+    return s;
+  };
+
+  const handleSubmitReview = async (id: string) => {
+    await request.post(`/rate-cards/${id}/submit-review`, {});
+    message.success(tr('Submitted for finance review', '已提交财务审核'));
+    void fetchList();
+  };
+
+  const handleApproveCard = async (id: string) => {
+    await request.post(`/rate-cards/${id}/approve`, {});
+    message.success(tr('Rate card approved & activated', '价卡已审核通过并启用'));
+    void fetchList();
+  };
+
+  const handleRejectCard = async () => {
+    if (!rejectCard) return;
+    await request.post(`/rate-cards/${rejectCard.id}/reject`, { reason: rejectReason.trim() || '审核未通过' });
+    message.success(tr('Rate card rejected', '价卡已驳回'));
+    setRejectCard(null);
+    setRejectReason('');
+    void fetchList();
+  };
+
+  const handleReturnDraft = async (id: string) => {
+    await request.post(`/rate-cards/${id}/return-draft`, {});
+    message.success(tr('Returned to draft', '已退回草稿状态'));
+    void fetchList();
+  };
+
+  const columns: V4Column<RateCardRow>[] = [
     {
-      title: '价卡名称', dataIndex: 'name', width: 220, ellipsis: true, search: false,
-      render: (_, r) => (
-        <a onClick={() => setDetailId(r.id)}>
-          {r.name}
-          {r.isDefault && <Tag color="cyan" className="ml-2">默认</Tag>}
-        </a>
+      key: 'name',
+      title: tr('Rate Card Name', '价卡名称'),
+      width: 240,
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setDetailId(r.id)}
+            className="border-0 bg-transparent p-0 text-left font-semibold text-v4-primary hover:underline cursor-pointer"
+          >
+            {r.name}
+          </button>
+          {r.isDefault && <V4StatusPill label={tr('Default', '默认')} tone="primary" showDot={false} />}
+        </div>
       ),
     },
     {
-      title: '类型', dataIndex: 'type', width: 100, valueType: 'select',
-      valueEnum: {
-        STORAGE: { text: '仓储' }, FULFILLMENT: { text: '操作' },
-        SHIPPING: { text: '运费' }, EXTRA: { text: '增值' },
-      },
-      render: (_, r) => <Tag color={TYPE_COLOR[r.type]}>{TYPE_LABEL[r.type] ?? r.type}</Tag>,
+      key: 'type',
+      title: tr('Type', '类型'),
+      width: 115,
+      render: (r) => <V4StatusPill label={typeLabel(r.type)} tone={TYPE_TONE[r.type] ?? 'neutral'} showDot={false} />,
     },
-    { title: '承运商', dataIndex: 'carrier', width: 130, render: (_, r) => r.carrier || '—' },
     {
-      title: '状态', dataIndex: 'status', width: 100, valueType: 'select',
-      valueEnum: { DRAFT: { text: '草稿' }, ACTIVE: { text: '已启用' }, ARCHIVED: { text: '已归档' } },
-      render: (_, r) => <Tag color={STATUS_COLOR[r.status]}>{STATUS_LABEL[r.status] ?? r.status}</Tag>,
+      key: 'carrier',
+      title: tr('Carrier', '承运商'),
+      width: 130,
+      mono: true,
+      render: (r) => r.carrier || '—',
     },
-    { title: '币种', dataIndex: 'currency', width: 80, search: false },
     {
-      title: '有效期', width: 200, search: false,
-      render: (_, r) => (
-        <span>
-          {String(r.effectiveAt).slice(0, 10)}
-          {' → '}
-          {r.expiredAt ? String(r.expiredAt).slice(0, 10) : <span className="text-wms-ink-muted">长期</span>}
+      key: 'status',
+      title: tr('Status', '状态'),
+      width: 115,
+      render: (r) => <V4StatusPill label={statusLabel(r.status)} tone={STATUS_TONE[r.status] ?? 'neutral'} />,
+    },
+    { key: 'currency', title: tr('Currency', '币种'), dataIndex: 'currency', width: 85, mono: true },
+    {
+      key: 'effective',
+      title: tr('Validity Window', '有效期'),
+      width: 215,
+      mono: true,
+      render: (r) => (
+        <span className="v4-mono text-[12px]">
+          {String(r.effectiveAt).slice(0, 10)} →{' '}
+          {r.expiredAt ? (
+            String(r.expiredAt).slice(0, 10)
+          ) : (
+            <span className="text-v4-muted">{tr('Ongoing', '长期')}</span>
+          )}
         </span>
       ),
     },
-    { title: '明细', dataIndex: 'itemCount', width: 90, search: false, align: 'right' },
+    { key: 'itemCount', title: tr('Items', '明细'), dataIndex: 'itemCount', width: 85, align: 'right', mono: true },
     {
-      title: '分区', dataIndex: 'zoneCount', width: 90, search: false, align: 'right',
-      render: (_, r) => (r.zoneCount ? r.zoneCount.toLocaleString() : '—'),
+      key: 'zoneCount',
+      title: tr('Zones', '分区'),
+      width: 90,
+      align: 'right',
+      mono: true,
+      render: (r) => (r.zoneCount ? r.zoneCount.toLocaleString() : '—'),
     },
-    { title: '绑定客户', dataIndex: 'customerCount', width: 90, search: false, align: 'right' },
     {
-      title: '操作', width: 80, search: false, fixed: 'right',
-      render: (_, r) => <Button size="small" type="link" onClick={() => setDetailId(r.id)}>查看</Button>,
+      key: 'customerCount',
+      title: tr('Customers', '绑定客户'),
+      dataIndex: 'customerCount',
+      width: 95,
+      align: 'right',
+      mono: true,
+    },
+    {
+      key: 'reviewActions',
+      title: tr('Review Flow', '审批流转'),
+      width: 190,
+      render: (r) => (
+        <Space size={4}>
+          {r.status === 'DRAFT' && (
+            <Button size="small" type="link" onClick={() => void handleSubmitReview(r.id)}>
+              {tr('Submit Review', '提交审核')}
+            </Button>
+          )}
+          {r.status === 'PENDING_REVIEW' && canWrite && (
+            <>
+              <Button size="small" type="primary" onClick={() => void handleApproveCard(r.id)}>
+                {tr('Approve', '通过')}
+              </Button>
+              <Button
+                size="small"
+                danger
+                onClick={() => {
+                  setRejectCard(r);
+                  setRejectReason('');
+                }}
+              >
+                {tr('Reject', '驳回')}
+              </Button>
+            </>
+          )}
+          {r.status === 'REJECTED' && canWrite && (
+            <Button size="small" type="link" onClick={() => void handleReturnDraft(r.id)}>
+              {tr('Re-Draft', '转草稿修改')}
+            </Button>
+          )}
+        </Space>
+      ),
     },
   ];
 
   return (
-    <PageContainer
-      header={{ title: '价卡管理', subTitle: '仓储 / 操作 / 运费 / 增值服务的计费价目，按生效日期分版本' }}
-    >
-      <Alert
-        type="info" showIcon className="mb-4"
-        message="价格按版本管理，启用后即冻结"
-        description="启用一张价卡会先校验其梯度是否连续、无重叠、顶档开口；通过后价格不可再改。调价请新建一张生效日期更晚的价卡，旧卡归档——这样历史账单仍能按当时的价格重算。"
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Rate Cards', '价卡管理')}
+        subtitle={tr(
+          'Versioned pricing schedules for storage, fulfillment, shipping, and value-added services',
+          '仓储 / 操作 / 运费 / 增值服务的计费价目，按生效日期分版本',
+        )}
+        extra={
+          <button
+            type="button"
+            disabled={!canWrite}
+            onClick={() => setCreateOpen(true)}
+            className="v4-btn-primary"
+          >
+            <IconPlus />
+            <span>{tr('New Rate Card', '新建价卡')}</span>
+          </button>
+        }
       />
 
-      <ProTable<RateCardRow>
-        columns={columns}
-        actionRef={actionRef}
-        request={fetchList}
-        rowKey="id"
-        cardBordered
-        scroll={{ x: 1200 }}
-        search={{ labelWidth: 'auto' }}
-        pagination={{ pageSize: 20, showSizeChanger: true }}
-        headerTitle="价卡列表"
-        toolBarRender={() => [
-          <Button key="r" icon={<ReloadOutlined />} onClick={() => actionRef.current?.reload()}>刷新</Button>,
-          <Button key="a" type="primary" icon={<PlusOutlined />} disabled={!canWrite} onClick={() => setCreateOpen(true)}>
-            新建价卡
-          </Button>,
-        ]}
+      <Alert
+        type="info"
+        showIcon
+        message={tr('Rate cards are versioned and frozen once activated', '价格按版本管理，启用后即冻结')}
+        description={tr(
+          'Activating a rate card validates continuous, non-overlapping tiers with an open top band. Once active, prices are immutable — create a newer version and archive the old card so historical bills stay reproducible.',
+          '启用一张价卡会先校验其梯度是否连续、无重叠、顶档开口；通过后价格不可再改。调价请新建一张生效日期更晚的价卡，旧卡归档——这样历史账单仍能按当时的价格重算。',
+        )}
       />
+
+      <V4Card title={tr('Rate Card Catalog', '价卡列表')}>
+        <V4FilterBar
+          className="mb-4"
+          searchValue={carrierFilter}
+          onSearchChange={setCarrierFilter}
+          onSearchSubmit={handleSearch}
+          searchPlaceholder={tr('Filter by carrier (e.g. CANADAPOST)', '按承运商筛选（如 CANADAPOST）')}
+          onReset={handleReset}
+          onRefresh={() => void fetchList()}
+          loading={loading}
+          filters={
+            <>
+              <select
+                aria-label={tr('Rate card type', '价卡类型')}
+                value={typeFilter}
+                onChange={(e) => {
+                  setTypeFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Types', '全部类型')}</option>
+                <option value="STORAGE">{tr('Storage', '仓储')}</option>
+                <option value="FULFILLMENT">{tr('Fulfillment', '操作')}</option>
+                <option value="SHIPPING">{tr('Shipping', '运费')}</option>
+                <option value="EXTRA">{tr('Value-Added', '增值')}</option>
+              </select>
+              <select
+                aria-label={tr('Rate card status', '状态')}
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Statuses', '全部状态')}</option>
+                <option value="DRAFT">{tr('Draft', '草稿')}</option>
+                <option value="PENDING_REVIEW">{tr('Pending Review', '待审核')}</option>
+                <option value="REJECTED">{tr('Rejected', '已驳回')}</option>
+                <option value="ACTIVE">{tr('Active', '已启用')}</option>
+                <option value="ARCHIVED">{tr('Archived', '已归档')}</option>
+              </select>
+            </>
+          }
+        />
+
+        <V4DataTable<RateCardRow>
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          loading={loading}
+          onRowClick={(r) => setDetailId(r.id)}
+          rowActions={(r) => [
+            {
+              key: 'view',
+              label: tr('View Details', '查看'),
+              onClick: () => setDetailId(r.id),
+            },
+          ]}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+            },
+          }}
+        />
+      </V4Card>
 
       <RateCardDetail
         cardId={detailId}
         onClose={() => setDetailId(null)}
-        onChanged={() => actionRef.current?.reload()}
+        onChanged={() => void fetchList()}
       />
 
       <Modal
-        title="新建价卡"
+        title={tr('New Rate Card', '新建价卡')}
         open={createOpen}
         onCancel={() => setCreateOpen(false)}
         onOk={submit}
         confirmLoading={saving}
         destroyOnHidden
-        okText="创建草稿"
+        okText={tr('Create Draft', '创建草稿')}
+        cancelText={tr('Cancel', '取消')}
       >
         <Alert
-          type="info" showIcon className="mb-4"
-          message="创建的是草稿"
-          description="新卡以草稿状态建立，明细可随后补充；批量价目（尤其是运费的成千上万条）由导入脚本写入，不建议手工录入。"
+          type="info"
+          showIcon
+          className="mb-4"
+          message={tr('Created in Draft status', '创建的是草稿')}
+          description={tr(
+            'New cards start as Draft so line items can be added afterwards. Large shipping tables should be loaded via import scripts rather than entered manually.',
+            '新卡以草稿状态建立，明细可随后补充；批量价目（尤其是运费的成千上万条）由导入脚本写入，不建议手工录入。',
+          )}
         />
         <Form form={form} layout="vertical" initialValues={{ currency: 'CAD', isDefault: false }}>
-          <Form.Item label="价卡名称" name="name" rules={[{ required: true, message: '请填写价卡名称' }]}>
-            <Input placeholder="例如：加拿大邮政 Expedited 2026H2" />
+          <Form.Item
+            label={tr('Rate Card Name', '价卡名称')}
+            name="name"
+            rules={[{ required: true, message: tr('Please enter rate card name', '请填写价卡名称') }]}
+          >
+            <Input placeholder={tr('e.g. Canada Post Expedited 2026H2', '例如：加拿大邮政 Expedited 2026H2')} />
           </Form.Item>
-          <Form.Item label="类型" name="type" rules={[{ required: true, message: '请选择类型' }]}>
-            <Select options={[
-              { value: 'STORAGE', label: '仓储' },
-              { value: 'FULFILLMENT', label: '操作' },
-              { value: 'SHIPPING', label: '运费' },
-              { value: 'EXTRA', label: '增值服务' },
-            ]} />
+          <Form.Item
+            label={tr('Type', '类型')}
+            name="type"
+            rules={[{ required: true, message: tr('Please select type', '请选择类型') }]}
+          >
+            <Select
+              options={[
+                { value: 'STORAGE', label: tr('Storage', '仓储') },
+                { value: 'FULFILLMENT', label: tr('Fulfillment', '操作') },
+                { value: 'SHIPPING', label: tr('Shipping', '运费') },
+                { value: 'EXTRA', label: tr('Value-Added', '增值服务') },
+              ]}
+            />
           </Form.Item>
           {type === 'SHIPPING' && (
-            <Form.Item label="承运商" name="carrier" rules={[{ required: true, message: '运费价卡必须指定承运商' }]}>
-              <Input placeholder="例如 CANADAPOST" />
+            <Form.Item
+              label={tr('Carrier', '承运商')}
+              name="carrier"
+              rules={[{ required: true, message: tr('Shipping cards require a carrier', '运费价卡必须指定承运商') }]}
+            >
+              <Input placeholder={tr('e.g. CANADAPOST', '例如 CANADAPOST')} />
             </Form.Item>
           )}
-          <Form.Item label="币种" name="currency" rules={[{ required: true }]}>
+          <Form.Item label={tr('Currency', '币种')} name="currency" rules={[{ required: true }]}>
             <Input />
           </Form.Item>
-          <Form.Item label="生效日期" name="effectiveAt" rules={[{ required: true, message: '请选择生效日期' }]}>
-            <DatePicker style={{ width: '100%' }} showTime />
-          </Form.Item>
-          <Form.Item label="失效日期" name="expiredAt" extra="留空表示长期有效，直到有更晚生效的版本取代">
+          <Form.Item
+            label={tr('Effective From', '生效日期')}
+            name="effectiveAt"
+            rules={[{ required: true, message: tr('Please select effective date', '请选择生效日期') }]}
+          >
             <DatePicker style={{ width: '100%' }} showTime />
           </Form.Item>
           <Form.Item
-            label="设为默认挂牌价" name="isDefault" valuePropName="checked"
-            extra="未单独绑定价卡的客户按默认卡计费；默认卡不参与合同折扣，恒按标准价"
+            label={tr('Expires At', '失效日期')}
+            name="expiredAt"
+            extra={tr(
+              'Leave blank for ongoing validity until superseded by a newer card',
+              '留空表示长期有效，直到有更晚生效的版本取代',
+            )}
+          >
+            <DatePicker style={{ width: '100%' }} showTime />
+          </Form.Item>
+          <Form.Item
+            label={tr('Set as Default List Rate', '设为默认挂牌价')}
+            name="isDefault"
+            valuePropName="checked"
+            extra={tr(
+              'Used for customers without a dedicated card; default cards do not apply contract discounts',
+              '未单独绑定价卡的客户按默认卡计费；默认卡不参与合同折扣，恒按标准价',
+            )}
           >
             <Switch />
           </Form.Item>
-          <Form.Item label="备注" name="note">
+          <Form.Item label={tr('Notes', '备注')} name="note">
             <Input.TextArea rows={2} />
           </Form.Item>
         </Form>
       </Modal>
-    </PageContainer>
+      <Modal
+        title={tr('Reject Rate Card', '驳回价卡审核')}
+        open={Boolean(rejectCard)}
+        onOk={handleRejectCard}
+        onCancel={() => setRejectCard(null)}
+      >
+        <Input.TextArea
+          rows={3}
+          value={rejectReason}
+          onChange={(e) => setRejectReason(e.target.value)}
+          placeholder={tr('Enter rejection reason / price adjustment notes...', '请输入驳回原因或调价意见…')}
+        />
+      </Modal>
+    </div>
   );
 };
 

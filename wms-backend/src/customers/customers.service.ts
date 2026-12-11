@@ -9,6 +9,8 @@ interface ListCustomersQuery {
   pageSize?: number;
   keyword?: string;
   status?: 'ACTIVE' | 'INACTIVE';
+  scope?: 'all' | 'mine';
+  actorUserId?: string;
 }
 
 type CustomerApiRow = {
@@ -19,6 +21,11 @@ type CustomerApiRow = {
   phone: string;
   level: 'NORMAL' | 'VIP' | 'VVIP';
   status: 'ACTIVE' | 'INACTIVE';
+  billingCurrency: string;
+  salesOwnerId: string | null;
+  salesOwnerName: string | null;
+  departmentId: string | null;
+  departmentName: string | null;
   creditLimit: number;
   balance: number;
   createdAt: string;
@@ -35,23 +42,42 @@ export class CustomersService {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
 
-    const where = {
+    let mineFilter: Record<string, unknown> = {};
+    if (query.scope === 'mine' && query.actorUserId) {
+      const actor = await this.prisma.user.findUnique({
+        where: { id: query.actorUserId },
+        select: { id: true, departmentId: true },
+      });
+      if (actor?.departmentId) {
+        mineFilter = { OR: [{ salesOwnerId: actor.id }, { departmentId: actor.departmentId }] };
+      } else {
+        mineFilter = { salesOwnerId: query.actorUserId };
+      }
+    }
+
+    const keywordFilter = query.keyword
+      ? {
+          OR: [
+            { name: { contains: query.keyword, mode: 'insensitive' as const } },
+            { code: { contains: query.keyword, mode: 'insensitive' as const } },
+            { phone: { contains: query.keyword, mode: 'insensitive' as const } },
+          ],
+        }
+      : {};
+
+    const where: any = {
       ...(query.status ? { status: query.status as CustomerStatus } : {}),
-      ...(query.keyword
-        ? {
-            OR: [
-              { name: { contains: query.keyword, mode: 'insensitive' as const } },
-              { code: { contains: query.keyword, mode: 'insensitive' as const } },
-              { phone: { contains: query.keyword, mode: 'insensitive' as const } },
-            ],
-          }
-        : {}),
+      AND: [mineFilter, keywordFilter].filter((x) => Object.keys(x).length > 0),
     };
 
     const [total, rows] = await Promise.all([
       this.prisma.customer.count({ where }),
       this.prisma.customer.findMany({
         where,
+        include: {
+          salesOwner: { select: { id: true, name: true } },
+          department: { select: { id: true, name: true } },
+        },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * pageSize,
         take: pageSize,
@@ -71,6 +97,9 @@ export class CustomersService {
     phone?: string;
     level?: 'NORMAL' | 'VIP' | 'VVIP';
     creditLimit?: number;
+    billingCurrency?: string;
+    salesOwnerId?: string;
+    departmentId?: string;
   }) {
     const row = await this.prisma.$transaction(async (tx) => {
       const created = await tx.customer.create({
@@ -80,8 +109,15 @@ export class CustomersService {
           contactName: body.contactName ?? '',
           phone: body.phone ?? '',
           creditLimit: Number(body.creditLimit ?? 0),
+          billingCurrency: (body.billingCurrency || 'CAD').trim().toUpperCase(),
+          salesOwnerId: body.salesOwnerId || null,
+          departmentId: body.departmentId || null,
           balance: 0,
           status: 'ACTIVE',
+        },
+        include: {
+          salesOwner: { select: { id: true, name: true } },
+          department: { select: { id: true, name: true } },
         },
       });
       await this.opLog.log(
@@ -123,6 +159,9 @@ export class CustomersService {
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
       creditLimit: number;
+      billingCurrency: string;
+      salesOwnerId: string | null;
+      departmentId: string | null;
     }>,
   ) {
     const row = await this.prisma.$transaction(async (tx) => {
@@ -138,6 +177,13 @@ export class CustomersService {
           ...(body.contactName !== undefined ? { contactName: body.contactName } : {}),
           ...(body.phone !== undefined ? { phone: body.phone } : {}),
           ...(body.creditLimit !== undefined ? { creditLimit: Number(body.creditLimit) } : {}),
+          ...(body.billingCurrency !== undefined ? { billingCurrency: body.billingCurrency.trim().toUpperCase() } : {}),
+          ...(body.salesOwnerId !== undefined ? { salesOwnerId: body.salesOwnerId || null } : {}),
+          ...(body.departmentId !== undefined ? { departmentId: body.departmentId || null } : {}),
+        },
+        include: {
+          salesOwner: { select: { id: true, name: true } },
+          department: { select: { id: true, name: true } },
         },
       });
 
@@ -228,6 +274,11 @@ export class CustomersService {
       contactName: string | null;
       phone: string | null;
       status: CustomerStatus;
+      billingCurrency?: string | null;
+      salesOwnerId?: string | null;
+      salesOwner?: { id: string; name: string } | null;
+      departmentId?: string | null;
+      department?: { id: string; name: string } | null;
       creditLimit: unknown;
       balance: unknown;
       createdAt: Date;
@@ -242,6 +293,11 @@ export class CustomersService {
       phone: row.phone ?? '',
       level: level ?? 'NORMAL',
       status: row.status,
+      billingCurrency: row.billingCurrency ?? 'CAD',
+      salesOwnerId: row.salesOwnerId ?? null,
+      salesOwnerName: row.salesOwner?.name ?? null,
+      departmentId: row.departmentId ?? null,
+      departmentName: row.department?.name ?? null,
       creditLimit: Number(row.creditLimit),
       balance: Number(row.balance),
       createdAt: this.formatDate(row.createdAt),

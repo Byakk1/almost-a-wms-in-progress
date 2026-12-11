@@ -1,0 +1,249 @@
+import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { ok } from '../common/api-response';
+import { Roles } from '../common/decorators/roles.decorator';
+import { FinanceTemplatesService } from './finance-templates.service';
+import { ReceivablesService } from './receivables.service';
+import {
+  ApplyWeightTemplateDto,
+  AssignPricePackageDto,
+  CreateBillTemplateDto,
+  CreateCreditAppDto,
+  CreateCurrencyExchangeDto,
+  CreateFreightQuoteDto,
+  CreateFuelRateDto,
+  CreateManualChargeDto,
+  CreatePaymentNoticeDto,
+  CreatePricePackageDto,
+  CreateWeightBandTemplateDto,
+  CreateZoneSchemeDto,
+  RejectReasonDto,
+  ReviewCreditAppDto,
+  VerifyPaymentNoticeDto,
+  ZoneSchemeEntryDto,
+} from './dto/finance-ops.dto';
+
+type StaffReq = { user?: { sub?: string } };
+
+@Controller('finance-ops')
+export class FinanceOpsController {
+  constructor(
+    private readonly templates: FinanceTemplatesService,
+    private readonly receivables: ReceivablesService,
+  ) {}
+
+  // ─── Zone Schemes & Weight Templates (M6.2) ──────────────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('zone-schemes')
+  async listZoneSchemes() {
+    return ok(await this.templates.listZoneSchemes());
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('zone-schemes')
+  async createZoneScheme(@Body() dto: CreateZoneSchemeDto) {
+    return ok(await this.templates.createZoneScheme(dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('zone-schemes/:id/entries')
+  async addZoneEntries(@Param('id') id: string, @Body() body: { entries: ZoneSchemeEntryDto[] }) {
+    return ok(await this.templates.addZoneSchemeEntries(id, body.entries));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('zone-schemes/:id/apply/:rateCardId')
+  async applyZoneScheme(@Param('id') id: string, @Param('rateCardId') rateCardId: string) {
+    return ok(await this.templates.applyZoneSchemeToRateCard(id, rateCardId));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('weight-templates')
+  async listWeightTemplates() {
+    return ok(await this.templates.listWeightTemplates());
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('weight-templates')
+  async createWeightTemplate(@Body() dto: CreateWeightBandTemplateDto) {
+    return ok(await this.templates.createWeightTemplate(dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('weight-templates/:id/apply/:rateCardId')
+  async applyWeightTemplate(
+    @Param('id') id: string,
+    @Param('rateCardId') rateCardId: string,
+    @Body() dto: ApplyWeightTemplateDto,
+  ) {
+    return ok(await this.templates.applyWeightTemplateToRateCard(id, rateCardId, dto));
+  }
+
+  // ─── Fuel Surcharge Rates (M6.3) ─────────────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('fuel-rates')
+  async listFuelRates(@Query('carrier') carrier?: string) {
+    return ok(await this.templates.listFuelRates(carrier));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('fuel-rates')
+  async createFuelRate(@Body() dto: CreateFuelRateDto) {
+    return ok(await this.templates.createFuelRate(dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Put('fuel-rates/:id/toggle')
+  async toggleFuelRate(@Param('id') id: string, @Body() body: { isActive: boolean }) {
+    return ok(await this.templates.toggleFuelRate(id, Boolean(body.isActive)));
+  }
+
+  // ─── Price Packages & Quotes (M6.4) ──────────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('price-packages')
+  async listPricePackages() {
+    return ok(await this.templates.listPricePackages());
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('price-packages')
+  async createPricePackage(@Body() dto: CreatePricePackageDto) {
+    return ok(await this.templates.createPricePackage(dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('price-packages/:id/assign')
+  async assignPricePackage(@Param('id') id: string, @Body() dto: AssignPricePackageDto) {
+    return ok(await this.templates.assignPackageToCustomer(id, dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('quotes')
+  async listQuotes(@Query('customerId') customerId?: string) {
+    return ok(await this.templates.listFreightQuotes(customerId));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Post('quotes')
+  async createQuote(@Body() dto: CreateFreightQuoteDto, @Req() req: StaffReq) {
+    return ok(await this.templates.createFreightQuote(dto, req.user?.sub));
+  }
+
+  // ─── Bill Templates (M6.5) ───────────────────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('bill-templates')
+  async listBillTemplates() {
+    return ok(await this.templates.listBillTemplates());
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('bill-templates')
+  async createBillTemplate(@Body() dto: CreateBillTemplateDto) {
+    return ok(await this.templates.createBillTemplate(dto));
+  }
+
+  // ─── Payment Notices & FX Exchange (M6.6) ────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('payment-notices')
+  async listPaymentNotices(@Query('customerId') customerId?: string, @Query('status') status?: string) {
+    return ok(await this.receivables.listPaymentNotices({ customerId, status }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Post('payment-notices')
+  async createPaymentNotice(@Body() dto: CreatePaymentNoticeDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.createPaymentNotice(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('payment-notices/:id/verify')
+  async verifyPaymentNotice(
+    @Param('id') id: string,
+    @Body() dto: VerifyPaymentNoticeDto,
+    @Req() req: StaffReq,
+  ) {
+    return ok(await this.receivables.verifyPaymentNotice(id, dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('payment-notices/:id/reject')
+  async rejectPaymentNotice(@Param('id') id: string, @Body() dto: RejectReasonDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.rejectPaymentNotice(id, dto.reason, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('currency-exchanges')
+  async listCurrencyExchanges(@Query('customerId') customerId?: string) {
+    return ok(await this.receivables.listCurrencyExchanges(customerId));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('currency-exchanges')
+  async createManualExchange(@Body() dto: CreateCurrencyExchangeDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.createManualExchange(dto, req.user?.sub));
+  }
+
+  // ─── Manual Charges, Storage Fees, Fee Ledger & Credit Apps (M6.7) ───
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('manual-charges')
+  async listManualCharges(@Query('customerId') customerId?: string, @Query('status') status?: string) {
+    return ok(await this.receivables.listManualCharges({ customerId, status }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('manual-charges')
+  async createManualCharge(@Body() dto: CreateManualChargeDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.createManualCharge(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('manual-charges/:id/void')
+  async voidManualCharge(@Param('id') id: string) {
+    return ok(await this.receivables.voidManualCharge(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('credit-applications')
+  async listCreditApplications(@Query('customerId') customerId?: string, @Query('status') status?: string) {
+    return ok(await this.receivables.listCreditApplications({ customerId, status }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Post('credit-applications')
+  async createCreditApplication(@Body() dto: CreateCreditAppDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.createCreditApplication(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-applications/:id/approve')
+  async approveCreditApplication(
+    @Param('id') id: string,
+    @Body() dto: ReviewCreditAppDto,
+    @Req() req: StaffReq,
+  ) {
+    return ok(await this.receivables.approveCreditApplication(id, dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-applications/:id/reject')
+  async rejectCreditApplication(@Param('id') id: string, @Body() dto: RejectReasonDto, @Req() req: StaffReq) {
+    return ok(await this.receivables.rejectCreditApplication(id, dto.reason, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('storage-fees')
+  async queryStorageFees(@Query('customerId') customerId?: string, @Query('period') period?: string) {
+    return ok(await this.receivables.queryStorageFees({ customerId, period }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('fee-ledger')
+  async queryFeeLedger(@Query('customerId') customerId?: string, @Query('period') period?: string) {
+    return ok(await this.receivables.queryFeeLedger({ customerId, period }));
+  }
+}

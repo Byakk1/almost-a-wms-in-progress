@@ -86,9 +86,29 @@ export class FeeService {
       const probe = await ask(1);
       const q = WEIGHT_SCALED.has(probe.chargeUnit) ? await ask(chargeableWeight) : probe;
 
+      // Phase 4 (M6.3): Optional live FuelSurchargeRate lookup (non-breaking additive fields)
+      const atDate = body.at ? new Date(body.at) : new Date();
+      const fuelRow =
+        body.carrier && this.prisma.fuelSurchargeRate?.findFirst
+          ? await this.prisma.fuelSurchargeRate.findFirst({
+              where: {
+                carrier: { equals: body.carrier.trim(), mode: 'insensitive' },
+                isActive: true,
+                effectiveFrom: { lte: atDate },
+                OR: [{ effectiveTo: null }, { effectiveTo: { gt: atDate } }],
+              },
+              orderBy: { effectiveFrom: 'desc' },
+            })
+          : null;
+      const fuelSurchargePct = fuelRow ? Number(fuelRow.ratePct) : 0;
+      const fuelSurchargeAmount = q.amount !== null ? round2((Number(q.amount) * fuelSurchargePct) / 100) : 0;
+
       return {
         ...base,
         estimatedFee: q.amount,
+        fuelSurchargePct,
+        fuelSurchargeAmount,
+        estimatedTotalWithFuel: q.amount !== null ? round2(Number(q.amount) + fuelSurchargeAmount) : null,
         currency: q.currency,
         source: 'RATE_CARD' as const,
         isEstimate: false,

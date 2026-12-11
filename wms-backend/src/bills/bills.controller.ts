@@ -34,6 +34,12 @@ export class BillsController {
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('unbilled')
+  async previewUnbilled(@Query('customerId') customerId: string, @Query('period') period: string) {
+    return ok(await this.billsService.previewUnbilled(customerId, period));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
   @Get(':id')
   async getBill(@Param('id') id: string) {
     return ok(await this.billsService.getBill(id));

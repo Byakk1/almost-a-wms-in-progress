@@ -1,7 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import { PageContainer } from '@ant-design/pro-components';
-import { Card, Col, Row, Statistic, Table, Tabs, Tag, Alert, Spin } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Spin, Table, Tag } from 'antd';
 import request from '../../utils/request';
+import { message } from '../../utils/feedback';
+import { useI18n } from '../../i18n';
+import {
+  V4Card,
+  V4KpiCard,
+  V4PageHeader,
+  V4Segmented,
+  V4StatusPill,
+  IconFinance,
+  IconOutbound,
+  IconTransit,
+  IconWarehouse,
+} from '../../components/v4';
 
 interface PortalSummary {
   customer: { code: string; name: string; balance: number; creditLimit: number; settlementType?: string };
@@ -12,157 +24,556 @@ interface PortalSummary {
 }
 
 const CustomerPortal: React.FC = () => {
+  const { tr } = useI18n();
   const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'claims' | 'finance' | 'ledger'>('inventory');
   const [summary, setSummary] = useState<PortalSummary | null>(null);
+  const [announcements, setAnnouncements] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
   const [bills, setBills] = useState<any[]>([]);
   const [returns, setReturns] = useState<any[]>([]);
+  const [myClaims, setMyClaims] = useState<any[]>([]);
+  const [paymentNotices, setPaymentNotices] = useState<any[]>([]);
+  const [creditApps, setCreditApps] = useState<any[]>([]);
+  const [transactions, setTransactions] = useState<any[]>([]);
+  const [products, setProducts] = useState<any[]>([]);
+  const [warehouses, setWarehouses] = useState<any[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Unclaimed parcel exact-tracking lookup
+  const [lookupTracking, setLookupTracking] = useState('');
+  const [lookupResults, setLookupResults] = useState<any[]>([]);
+  const [claimNote, setClaimNote] = useState('');
+  const [searchingClaim, setSearchingClaim] = useState(false);
+
+  // Interactive self-service modals
+  const [inboundOpen, setInboundOpen] = useState(false);
+  const [outboundOpen, setOutboundOpen] = useState(false);
+  const [labelOrder, setLabelOrder] = useState<any | null>(null);
+  const [payOpen, setPayOpen] = useState(false);
+  const [creditOpen, setCreditOpen] = useState(false);
+
+  const [inboundForm] = Form.useForm();
+  const [outboundForm] = Form.useForm();
+  const [labelForm] = Form.useForm();
+  const [payForm] = Form.useForm();
+  const [creditForm] = Form.useForm();
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh]: any[] = await Promise.all([
+        request.get('/portal/summary'),
+        request.get('/portal/announcements').catch(() => ({ data: { items: [] } })),
+        request.get('/portal/inventory', { params: { pageSize: 50 } }),
+        request.get('/portal/orders', { params: { pageSize: 50 } }),
+        request.get('/portal/bills', { params: { pageSize: 50 } }),
+        request.get('/portal/returns', { params: { pageSize: 50 } }),
+        request.get('/portal/unclaimed/my-claims').catch(() => ({ data: [] })),
+        request.get('/portal/payment-notices').catch(() => ({ data: [] })),
+        request.get('/portal/credit-applications').catch(() => ({ data: [] })),
+        request.get('/portal/transactions').catch(() => ({ data: [] })),
+        request.get('/portal/products').catch(() => ({ data: [] })),
+        request.get('/portal/warehouses').catch(() => ({ data: [] })),
+      ]);
+      setSummary(s?.data ?? null);
+      setAnnouncements(Array.isArray(ann?.data?.items) ? ann.data.items : []);
+      setInventory(Array.isArray(inv?.data) ? inv.data : []);
+      setOrders(Array.isArray(ord?.data) ? ord.data : []);
+      setBills(Array.isArray(bill?.data) ? bill.data : []);
+      setReturns(Array.isArray(ret?.data) ? ret.data : []);
+      setMyClaims(Array.isArray(clm?.data) ? clm.data : []);
+      setPaymentNotices(Array.isArray(pn?.data) ? pn.data : []);
+      setCreditApps(Array.isArray(ca?.data) ? ca.data : []);
+      setTransactions(Array.isArray(tx?.data) ? tx.data : []);
+      setProducts(Array.isArray(prod?.data) ? prod.data : []);
+      setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
+    } catch (e: any) {
+      setErrorMsg(
+        e?.response?.data?.message ||
+          tr('Failed to load portal data; ensure account is linked to a customer.', '客户门户数据加载失败，请确认账号已绑定货主档案'),
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [tr]);
+
   useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [s, inv, ord, bill, ret]: any[] = await Promise.all([
-          request.get('/portal/summary'),
-          request.get('/portal/inventory', { params: { pageSize: 50 } }),
-          request.get('/portal/orders', { params: { pageSize: 50 } }),
-          request.get('/portal/bills', { params: { pageSize: 50 } }),
-          request.get('/portal/returns', { params: { pageSize: 50 } }),
-        ]);
-        if (!active) return;
-        setSummary(s?.data ?? null);
-        setInventory(inv?.data ?? []);
-        setOrders(ord?.data ?? []);
-        setBills(bill?.data ?? []);
-        setReturns(ret?.data ?? []);
-      } catch (e: any) {
-        if (active) setErrorMsg(e?.response?.data?.message || '客户门户数据加载失败，请确认账号已绑定货主档案');
-      } finally {
-        if (active) setLoading(false);
+    void loadAll();
+  }, [loadAll]);
+
+  const handleLookupUnclaimed = async () => {
+    if (!lookupTracking.trim()) return;
+    setSearchingClaim(true);
+    try {
+      const res: any = await request.get('/portal/unclaimed/lookup', {
+        params: { trackingNo: lookupTracking.trim() },
+      });
+      setLookupResults(Array.isArray(res?.data) ? res.data : []);
+      if (!res?.data?.length) {
+        message.info(tr('No matching unclaimed parcel found for that exact tracking number', '未查到匹配该精确运单号的无主包裹'));
       }
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
+    } finally {
+      setSearchingClaim(false);
+    }
+  };
+
+  const handleSubmitClaim = async (parcelId: string) => {
+    await request.post(`/portal/unclaimed/${parcelId}/claim`, { claimNote: claimNote.trim() || undefined });
+    message.success(tr('Claim request submitted for warehouse review', '认领申请已提交，等待仓库审核确认'));
+    setLookupResults([]);
+    setLookupTracking('');
+    setClaimNote('');
+    void loadAll();
+  };
+
+  const handleCreateInbound = async () => {
+    const v = await inboundForm.validateFields();
+    await request.post('/portal/receiving-orders', {
+      warehouseId: v.warehouseId,
+      trackingNo: v.trackingNo,
+      storageType: v.storageType || 'DROPSHIP',
+      items: [{ productId: v.productId, expectedQty: v.expectedQty }],
+    });
+    message.success(tr('Inbound forecast created', '入库预报单已创建'));
+    setInboundOpen(false);
+    inboundForm.resetFields();
+    void loadAll();
+  };
+
+  const handleCreateOutbound = async () => {
+    const v = await outboundForm.validateFields();
+    await request.post('/portal/outbound-orders', {
+      warehouseId: v.warehouseId,
+      customerRef: v.customerRef,
+      carrier: v.carrier,
+      recipientName: v.recipientName,
+      recipientPhone: v.recipientPhone,
+      recipientCountry: v.recipientCountry || 'CA',
+      recipientProvince: v.recipientProvince,
+      recipientCity: v.recipientCity,
+      recipientZip: v.recipientZip,
+      recipientAddress1: v.recipientAddress1,
+      items: [{ productId: v.productId, requiredQty: v.requiredQty }],
+    });
+    message.success(tr('Outbound order created and routed to warehouse', '出库单已自助创建并进入仓库作业队列'));
+    setOutboundOpen(false);
+    outboundForm.resetFields();
+    void loadAll();
+  };
+
+  const handleUploadLabel = async () => {
+    if (!labelOrder) return;
+    const v = await labelForm.validateFields();
+    await request.post(`/portal/outbound-orders/${labelOrder.id}/labels`, {
+      fileName: v.fileName,
+      format: v.format || 'PDF',
+      contentBase64: v.contentBase64 || btoa(v.fileName),
+      carrier: v.carrier,
+      trackingNo: v.trackingNo,
+    });
+    message.success(tr('Shipping label uploaded to order', '面单已上传并绑定至订单'));
+    setLabelOrder(null);
+    labelForm.resetFields();
+    void loadAll();
+  };
+
+  const handleSubmitPaymentNotice = async () => {
+    const v = await payForm.validateFields();
+    await request.post('/portal/payment-notices', v);
+    message.success(tr('Remittance notice submitted for finance review', '付款水单已提交，等待财务核销入账'));
+    setPayOpen(false);
+    payForm.resetFields();
+    void loadAll();
+  };
+
+  const handleSubmitCreditApp = async () => {
+    const v = await creditForm.validateFields();
+    await request.post('/portal/credit-applications', v);
+    message.success(tr('Credit limit request submitted', '信用额度申请已提交财务审核'));
+    setCreditOpen(false);
+    creditForm.resetFields();
+    void loadAll();
+  };
 
   if (loading) {
     return (
-      <PageContainer header={{ title: '客户自助门户' }}>
-        <div className="py-16 text-center"><Spin size="large" /></div>
-      </PageContainer>
+      <div className="py-20 text-center">
+        <Spin size="large" />
+      </div>
     );
   }
 
   return (
-    <PageContainer
-      header={{
-        title: summary ? `客户自助门户 · ${summary.customer.name} (${summary.customer.code})` : '客户自助门户',
-        subTitle: '多货主隔离只读视图：实时查看在库库存、出库履约进度、月结账单与退货状态',
-      }}
-    >
-      {errorMsg && <Alert type="warning" showIcon message={errorMsg} className="mb-4" />}
-      {summary && (
-        <Row gutter={[16, 16]} className="mb-4">
-          <Col xs={12} md={6}><Card><Statistic title="在库可用库存" value={summary.inventory.availableQty} suffix="件" /></Card></Col>
-          <Col xs={12} md={6}><Card><Statistic title="在途/履约中订单" value={summary.orders.inProgress} suffix="单" /></Card></Col>
-          <Col xs={12} md={6}><Card><Statistic title="已发货订单" value={summary.orders.shipped} suffix="单" /></Card></Col>
-          <Col xs={12} md={6}><Card><Statistic title="账户余额" value={summary.customer.balance} precision={2} /></Card></Col>
-        </Row>
+    <div className="space-y-5">
+      <V4PageHeader
+        title={
+          summary
+            ? `${tr('Customer Self-Service Portal', '客户自助门户')} · ${summary.customer.name} (${summary.customer.code})`
+            : tr('Customer Self-Service Portal', '客户自助门户')
+        }
+        subtitle={tr(
+          'Create inbound/outbound orders, upload labels, submit payment slips, request credit, and track inventory in real time.',
+          '一站式自助建入/出库单、上传面单、提交付款水单与调额申请，实时追踪库存与账单。',
+        )}
+        extra={
+          summary && (
+            <Space wrap>
+              <Button type="primary" onClick={() => setOutboundOpen(true)}>
+                {tr('+ Outbound Order', '+ 自助建出库单')}
+              </Button>
+              <Button onClick={() => setInboundOpen(true)}>
+                {tr('+ Inbound Forecast', '+ 建入库预报')}
+              </Button>
+              <Button onClick={() => setPayOpen(true)}>
+                {tr('Submit Remittance', '提交付款水单')}
+              </Button>
+              <Button onClick={() => setCreditOpen(true)}>
+                {tr('Request Credit', '申请信用额度')}
+              </Button>
+            </Space>
+          )
+        }
+      />
+
+      {errorMsg && <Alert type="warning" showIcon message={errorMsg} />}
+
+      {announcements.length > 0 && (
+        <div className="space-y-2">
+          {announcements.slice(0, 3).map((a) => (
+            <Alert
+              key={a.id}
+              type={a.priority === 'URGENT' ? 'error' : a.priority === 'IMPORTANT' ? 'warning' : 'info'}
+              showIcon
+              message={
+                <span>
+                  {a.isPinned && <Tag color="red">{tr('PIN', '置顶')}</Tag>}
+                  <strong>{a.title}</strong>
+                </span>
+              }
+              description={a.content}
+            />
+          ))}
+        </div>
       )}
-      <Card>
-        <Tabs
-          items={[
-            {
-              key: 'inventory',
-              label: `我的库存 (${inventory.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={inventory}
-                  columns={[
-                    { title: '仓库', dataIndex: 'warehouseCode', width: 100 },
-                    { title: 'SKU', dataIndex: 'sku', width: 140 },
-                    { title: '品名', dataIndex: 'productName' },
-                    { title: '库位', dataIndex: 'locationCode', width: 110 },
-                    { title: '可用', dataIndex: 'availableQty', width: 80 },
-                    { title: '冻结', dataIndex: 'frozenQty', width: 80 },
-                    { title: '效期', dataIndex: 'expiryDate', width: 120, render: (v) => (v ? String(v).slice(0, 10) : '—') },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: 'orders',
-              label: `我的出库单 (${orders.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={orders}
-                  columns={[
-                    { title: '出库单号', dataIndex: 'orderNo', width: 165 },
-                    { title: '参考号', dataIndex: 'customerRef', width: 145 },
-                    { title: '状态', dataIndex: 'status', width: 110, render: (v) => <Tag>{v}</Tag> },
-                    { title: '承运商', dataIndex: 'carrier', width: 110 },
-                    { title: '跟踪号', dataIndex: 'trackingNo', width: 165 },
-                    { title: '收件人', dataIndex: 'recipientName' },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: 'bills',
-              label: `我的账单 (${bills.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={bills}
-                  columns={[
-                    { title: '账单号', dataIndex: 'billNo', width: 170 },
-                    { title: '账期', dataIndex: 'period', width: 100 },
-                    { title: '金额', dataIndex: 'amount', width: 110, render: (v) => Number(v).toFixed(2) },
-                    {
-                      title: '状态',
-                      dataIndex: 'status',
-                      width: 110,
-                      render: (v) => (
-                        <Tag color={v === 'paid' ? 'success' : v === 'partially_paid' ? 'processing' : 'warning'}>
-                          {v === 'paid' ? '已结清' : v === 'partially_paid' ? '部分已付' : '待付款'}
-                        </Tag>
-                      ),
-                    },
-                    { title: '暂估', dataIndex: 'isProvisional', width: 90, render: (v) => (v ? <Tag color="orange">暂估</Tag> : <Tag color="green">已定稿</Tag>) },
-                  ]}
-                />
-              ),
-            },
-            {
-              key: 'returns',
-              label: `我的退货 (${returns.length})`,
-              children: (
-                <Table
-                  rowKey="id"
-                  size="small"
-                  dataSource={returns}
-                  columns={[
-                    { title: '退货单号', dataIndex: 'returnNo', width: 165 },
-                    { title: '原单号', dataIndex: 'originalOrderNo', width: 155 },
-                    { title: '状态', dataIndex: 'status', width: 110, render: (v) => <Tag>{v}</Tag> },
-                    { title: '预报/实收', render: (_, r) => `${r.expectedQty} / ${r.receivedQty}`, width: 110 },
-                    { title: '原因', dataIndex: 'reason' },
-                  ]}
-                />
-              ),
-            },
-          ]}
-        />
-      </Card>
-    </PageContainer>
+
+      {summary && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <V4KpiCard
+            icon={<IconWarehouse size={22} />}
+            tone="primary"
+            label={tr('Available Inventory', '可用库存件数')}
+            value={summary.inventory.availableQty}
+            subtext={`${summary.inventory.totalSkus} SKUs · ${tr('Frozen', '冻结')} ${summary.inventory.frozenQty}`}
+          />
+          <V4KpiCard
+            icon={<IconOutbound size={22} />}
+            tone="green"
+            label={tr('Active Orders', '在途/作业订单')}
+            value={summary.orders.inProgress}
+            subtext={`${tr('Shipped', '已发')} ${summary.orders.shipped}`}
+          />
+          <V4KpiCard
+            icon={<IconFinance size={22} />}
+            tone="amber"
+            label={tr('Account Balance', '账户可用余额')}
+            value={summary.customer.balance.toFixed(2)}
+            subtext={`${tr('Credit Limit', '信用额度')} ${summary.customer.creditLimit.toFixed(2)}`}
+          />
+          <V4KpiCard
+            icon={<IconTransit size={22} />}
+            tone="chart2"
+            label={tr('Unpaid Bills / Open RMA', '待付账单 / 退件')}
+            value={`${summary.unpaidBills} / ${summary.openReturns}`}
+          />
+        </div>
+      )}
+
+      <V4Card>
+        <div className="mb-4 overflow-x-auto">
+          <V4Segmented
+            value={tab}
+            onChange={(v) => setTab(v as any)}
+            options={[
+              { value: 'inventory', label: `${tr('Inventory', '库存')} (${inventory.length})` },
+              { value: 'orders', label: `${tr('Orders', '订单')} (${orders.length})` },
+              { value: 'bills', label: `${tr('Bills', '账单')} (${bills.length})` },
+              { value: 'returns', label: `${tr('Returns', '退货')} (${returns.length})` },
+              { value: 'claims', label: `${tr('Unclaimed', '认领')} (${myClaims.length})` },
+              { value: 'finance', label: `${tr('Remittances & Credit', '水单与额度')} (${paymentNotices.length + creditApps.length})` },
+              { value: 'ledger', label: `${tr('Ledger', '账户流水')} (${transactions.length})` },
+            ]}
+          />
+        </div>
+
+        {tab === 'inventory' && (
+          <Table<any>
+            rowKey="id"
+            dataSource={inventory}
+            columns={[
+              { title: tr('Warehouse', '仓库'), dataIndex: 'warehouseCode', width: 110 },
+              { title: 'SKU', dataIndex: 'sku', width: 150 },
+              { title: tr('Product', '商品名称'), dataIndex: 'productName' },
+              { title: tr('Batch', '批次'), dataIndex: 'batchNo', render: (v) => v || '—' },
+              { title: tr('Available', '可用'), dataIndex: 'availableQty', width: 95 },
+              { title: tr('Frozen', '冻结'), dataIndex: 'frozenQty', width: 90 },
+              { title: tr('Total', '总数'), dataIndex: 'totalQty', width: 90 },
+            ]}
+          />
+        )}
+
+        {tab === 'orders' && (
+          <Table<any>
+            rowKey="id"
+            dataSource={orders}
+            columns={[
+              { title: tr('Order No.', '出库单号'), dataIndex: 'orderNo', width: 165 },
+              { title: tr('Ref No.', '客户参考号'), dataIndex: 'customerRef', render: (v) => v || '—' },
+              { title: tr('Recipient', '收件人'), dataIndex: 'recipientName' },
+              { title: tr('Carrier', '承运商'), dataIndex: 'carrier', render: (v) => v || '—' },
+              { title: tr('Tracking No.', '跟踪号'), dataIndex: 'trackingNo', render: (v) => v || '—' },
+              { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <V4StatusPill label={v} tone={v === 'SHIPPED' ? 'green' : 'primary'} /> },
+              {
+                title: tr('Label', '面单'),
+                width: 130,
+                render: (_, r) => (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => {
+                      setLabelOrder(r);
+                      labelForm.setFieldsValue({ format: 'PDF', carrier: r.carrier, trackingNo: r.trackingNo });
+                    }}
+                  >
+                    {tr('Upload Label', '上传面单')}
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        )}
+
+        {tab === 'bills' && (
+          <Table<any>
+            rowKey="id"
+            dataSource={bills}
+            columns={[
+              { title: tr('Bill No.', '账单号'), dataIndex: 'billNo' },
+              { title: tr('Period', '账期'), dataIndex: 'period' },
+              { title: tr('Amount', '金额'), dataIndex: 'amount', render: (v) => Number(v).toFixed(2) },
+              { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag color={v === 'paid' ? 'green' : 'gold'}>{v}</Tag> },
+            ]}
+          />
+        )}
+
+        {tab === 'returns' && (
+          <Table<any>
+            rowKey="id"
+            dataSource={returns}
+            columns={[
+              { title: tr('Return No.', '退件单号'), dataIndex: 'returnNo' },
+              { title: tr('Tracking', '退件运单'), dataIndex: 'trackingNo', render: (v) => v || '—' },
+              { title: tr('Expected / Received', '预报/实收'), render: (_, r) => `${r.expectedQty} / ${r.receivedQty}` },
+              { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag>{v}</Tag> },
+            ]}
+          />
+        )}
+
+        {tab === 'claims' && (
+          <div className="space-y-4">
+            <Space wrap>
+              <Input
+                style={{ width: 260 }}
+                value={lookupTracking}
+                onChange={(e) => setLookupTracking(e.target.value)}
+                onPressEnter={() => void handleLookupUnclaimed()}
+                placeholder={tr('Exact tracking number to lookup...', '输入精确运单号查询无主包裹…')}
+              />
+              <Button type="primary" loading={searchingClaim} onClick={() => void handleLookupUnclaimed()}>
+                {tr('Search Unclaimed Parcel', '精确查询认领')}
+              </Button>
+            </Space>
+            {lookupResults.map((p) => (
+              <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50/60 p-3 dark:border-blue-800 dark:bg-blue-950/30">
+                <div>
+                  <strong>{p.parcelNo}</strong> · {p.trackingNo} ({p.carrier || 'Unknown'}) · {p.boxCount} box
+                </div>
+                <Space>
+                  <Input
+                    size="small"
+                    value={claimNote}
+                    onChange={(e) => setClaimNote(e.target.value)}
+                    placeholder={tr('Ownership proof note', '认领凭证说明')}
+                  />
+                  <Button size="small" type="primary" onClick={() => void handleSubmitClaim(p.id)}>
+                    {tr('Claim Parcel', '申请认领')}
+                  </Button>
+                </Space>
+              </div>
+            ))}
+            <Table<any>
+              rowKey="id"
+              dataSource={myClaims}
+              columns={[
+                { title: tr('Parcel No.', '无主单号'), dataIndex: 'parcelNo' },
+                { title: tr('Tracking No.', '运单号'), dataIndex: 'trackingNo' },
+                { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag color="blue">{v}</Tag> },
+                { title: tr('Note', '认领备注'), dataIndex: 'claimNote', render: (v) => v || '—' },
+              ]}
+            />
+          </div>
+        )}
+
+        {tab === 'finance' && (
+          <div className="space-y-6">
+            <div>
+              <h4 className="mb-2 font-semibold">{tr('My Payment Remittance Notices', '我提交的付款水单')}</h4>
+              <Table<any>
+                rowKey="id"
+                size="small"
+                pagination={false}
+                dataSource={paymentNotices}
+                columns={[
+                  { title: tr('Notice No.', '水单编号'), dataIndex: 'noticeNo' },
+                  { title: tr('Remitted', '汇款金额'), render: (_, r) => `${Number(r.remitAmount).toFixed(2)} ${r.remitCurrency}` },
+                  { title: tr('Credited', '折算入账'), render: (_, r) => `${Number(r.creditedAmount).toFixed(2)} ${r.creditedCurrency}` },
+                  { title: tr('Ref No.', '银行流水'), dataIndex: 'referenceNo', render: (v) => v || '—' },
+                  { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag color={v === 'VERIFIED' ? 'green' : v === 'REJECTED' ? 'red' : 'gold'}>{v}</Tag> },
+                ]}
+              />
+            </div>
+            <div>
+              <h4 className="mb-2 font-semibold">{tr('My Credit Limit Applications', '我的信用额度申请')}</h4>
+              <Table<any>
+                rowKey="id"
+                size="small"
+                pagination={false}
+                dataSource={creditApps}
+                columns={[
+                  { title: tr('App No.', '申请单号'), dataIndex: 'applicationNo' },
+                  { title: tr('Current -> Requested', '原额度 → 申请额度'), render: (_, r) => `${Number(r.currentLimit).toFixed(2)} → ${Number(r.requestedLimit).toFixed(2)}` },
+                  { title: tr('Reason', '申请理由'), dataIndex: 'reason' },
+                  { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag color={v === 'APPROVED' ? 'green' : v === 'REJECTED' ? 'red' : 'gold'}>{v}</Tag> },
+                ]}
+              />
+            </div>
+          </div>
+        )}
+
+        {tab === 'ledger' && (
+          <Table<any>
+            rowKey="id"
+            dataSource={transactions}
+            columns={[
+              { title: tr('Type', '交易类型'), dataIndex: 'type', width: 130, render: (v) => <Tag>{v}</Tag> },
+              {
+                title: tr('Amount', '变动金额'),
+                dataIndex: 'amount',
+                width: 130,
+                render: (v) => <strong className={Number(v) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>{Number(v).toFixed(2)}</strong>,
+              },
+              { title: tr('Description', '说明'), dataIndex: 'description' },
+              { title: tr('Time', '时间'), dataIndex: 'createdAt', width: 175, render: (v) => String(v).slice(0, 19).replace('T', ' ') },
+            ]}
+          />
+        )}
+      </V4Card>
+
+      {/* Self-service Inbound Forecast */}
+      <Modal title={tr('Create Inbound Forecast', '自助新建入库预报单')} open={inboundOpen} onOk={handleCreateInbound} onCancel={() => setInboundOpen(false)}>
+        <Form form={inboundForm} layout="vertical">
+          <Form.Item name="warehouseId" label={tr('Target Warehouse', '目标海外仓')} rules={[{ required: true }]}>
+            <Select options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))} />
+          </Form.Item>
+          <Form.Item name="productId" label={tr('My SKU', '入库商品 SKU')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))} />
+          </Form.Item>
+          <Form.Item name="expectedQty" label={tr('Expected Quantity', '预报数量')} rules={[{ required: true }]} initialValue={10}>
+            <InputNumber min={1} className="w-full" />
+          </Form.Item>
+          <Form.Item name="trackingNo" label={tr('Inbound Tracking No.', '头程/快递运单号')}>
+            <Input />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service Outbound Order */}
+      <Modal title={tr('Create Outbound Order', '自助新建出库单')} open={outboundOpen} onOk={handleCreateOutbound} onCancel={() => setOutboundOpen(false)}>
+        <Form form={outboundForm} layout="vertical">
+          <Form.Item name="warehouseId" label={tr('Fulfillment Warehouse', '发货仓库')} rules={[{ required: true }]}>
+            <Select options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))} />
+          </Form.Item>
+          <Form.Item name="productId" label={tr('My SKU', '发货 SKU')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))} />
+          </Form.Item>
+          <Form.Item name="requiredQty" label={tr('Quantity', '数量')} rules={[{ required: true }]} initialValue={1}>
+            <InputNumber min={1} className="w-full" />
+          </Form.Item>
+          <Form.Item name="customerRef" label={tr('Client Reference No.', '客户参考单号')}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="recipientName" label={tr('Recipient Name', '收件人')} rules={[{ required: true }]}>
+            <Input />
+          </Form.Item>
+          <Space className="w-full">
+            <Form.Item name="recipientCountry" label={tr('Country', '国家')} initialValue="CA"><Input style={{ width: 90 }} /></Form.Item>
+            <Form.Item name="recipientProvince" label={tr('Province/State', '省/州')}><Input style={{ width: 120 }} /></Form.Item>
+            <Form.Item name="recipientZip" label={tr('Postal Code', '邮编')}><Input style={{ width: 120 }} /></Form.Item>
+          </Space>
+          <Form.Item name="recipientAddress1" label={tr('Street Address', '详细地址')}><Input /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service Upload Label */}
+      <Modal title={tr(`Upload Label · ${labelOrder?.orderNo ?? ''}`, `上传面单 · ${labelOrder?.orderNo ?? ''}`)} open={Boolean(labelOrder)} onOk={handleUploadLabel} onCancel={() => setLabelOrder(null)}>
+        <Form form={labelForm} layout="vertical">
+          <Form.Item name="fileName" label={tr('Label File Name', '面单文件名')} rules={[{ required: true }]} initialValue="shipping-label.pdf">
+            <Input />
+          </Form.Item>
+          <Form.Item name="format" label={tr('Format', '格式')} initialValue="PDF">
+            <Select options={[{ value: 'PDF', label: 'PDF' }, { value: 'ZPL', label: 'ZPL' }, { value: 'PNG', label: 'PNG' }]} />
+          </Form.Item>
+          <Form.Item name="carrier" label={tr('Carrier', '承运商')}><Input /></Form.Item>
+          <Form.Item name="trackingNo" label={tr('Tracking No.', '跟踪号')}><Input /></Form.Item>
+          <Form.Item name="contentBase64" label={tr('Base64 Payload (optional for demo)', '面单 Base64 内容')}>
+            <Input.TextArea rows={2} placeholder="JVBERi0xLjQK..." />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service Payment Remittance */}
+      <Modal title={tr('Submit Payment Remittance Notice', '提交付款水单通知')} open={payOpen} onOk={handleSubmitPaymentNotice} onCancel={() => setPayOpen(false)}>
+        <Form form={payForm} layout="vertical">
+          <Form.Item name="billId" label={tr('Settle Specific Bill (Optional)', '关联核销账单（可选）')}>
+            <Select allowClear options={bills.filter((b) => b.status !== 'paid').map((b) => ({ value: b.id, label: `${b.billNo} (${b.period}) · ${Number(b.amount).toFixed(2)}` }))} />
+          </Form.Item>
+          <Space className="w-full">
+            <Form.Item name="remitCurrency" label={tr('Currency', '汇款币种')} initialValue="USD">
+              <Select style={{ width: 110 }} options={[{ value: 'CAD', label: 'CAD' }, { value: 'USD', label: 'USD' }, { value: 'CNY', label: 'CNY' }, { value: 'EUR', label: 'EUR' }]} />
+            </Form.Item>
+            <Form.Item name="remitAmount" label={tr('Amount', '汇款金额')} rules={[{ required: true }]}>
+              <InputNumber min={0.01} style={{ width: 200 }} />
+            </Form.Item>
+          </Space>
+          <Form.Item name="referenceNo" label={tr('Bank Wire / e-Transfer Reference', '银行流水/水单号')} rules={[{ required: true }]}>
+            <Input placeholder="WIRE-2026-8899" />
+          </Form.Item>
+          <Form.Item name="remark" label={tr('Remark', '备注')}><Input /></Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service Credit Limit Request */}
+      <Modal title={tr('Apply for Credit Limit Adjustment', '申请调整信用额度')} open={creditOpen} onOk={handleSubmitCreditApp} onCancel={() => setCreditOpen(false)}>
+        <Form form={creditForm} layout="vertical">
+          <Form.Item name="requestedLimit" label={tr('Requested Credit Limit', '申请新信用额度')} rules={[{ required: true }]}>
+            <InputNumber min={0} step={500} className="w-full" />
+          </Form.Item>
+          <Form.Item name="reason" label={tr('Business Reason', '申请说明')} rules={[{ required: true }]}>
+            <Input.TextArea rows={3} placeholder="Peak season volume growth" />
+          </Form.Item>
+        </Form>
+      </Modal>
+    </div>
   );
 };
 

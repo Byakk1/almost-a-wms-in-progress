@@ -81,6 +81,43 @@ export const routePermissions: Record<string, Role[]> = {
   '/settings/surcharges': ['SUPER_ADMIN', 'FINANCE'],
   '/settings/api-keys': ['SUPER_ADMIN'],
   '/settings/integrations': ADMIN, // P2-02 / P2-07 / P2-08 integrations, WCS & audit chain
+  // Phase 0 collaboration modules (staff only, backed by DockAppointments & Messages APIs)
+  '/dock-calendar': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/messages': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  // Phase 1 dual-mode Floor Hub, stations, intercepts, print logs & logistics config
+  '/floor': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE'],
+  '/floor/pack-sku': OPS,
+  '/floor/sort-wall': OPS,
+  '/floor/intercept-hold': OPS,
+  '/floor/print': OPS_CS,
+  '/floor/unclaimed': OPS_CS,
+  '/orders/intercepts': OPS_CS,
+  '/orders/print-logs': OPS_CS,
+  '/logistics/carriers': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  // Phase 2 warehouse supplies, reports, pickups, logistics rules/geo & master data
+  '/inventory/supplies': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/inventory/reports': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/transit/pickups': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE'],
+  '/logistics/rules': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/logistics/geo': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/settings/master-data': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE'],
+  // Phase 3 FBA Dedicated Line (M5.1-M5.4 + S12-S15)
+  '/fba/orders': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/fba/transfers': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/fba/channels': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/fba/fees': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/floor/fba-pack': OPS,
+  '/floor/fba-label': OPS,
+  '/floor/fba-first-mile': OPS,
+  '/floor/fba-last-mile': OPS,
+  // Phase 4 Finance Closeout, Announcements, Departments & Whitelabel Branding
+  '/announcements': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/finance/templates': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
+  '/finance/customer-pricing': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
+  '/finance/receipts': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
+  '/finance/ledger-credit': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
+  '/settings/departments': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'],
+  '/settings/branding': ['SUPER_ADMIN'],
 };
 
 // Capability key → roles (mirrors the stricter backend WRITE endpoints).
@@ -134,6 +171,18 @@ export const actionPermissions: Record<string, Role[]> = {
   'bill.finalize': ['SUPER_ADMIN', 'FINANCE'],
   // tax-rates / surcharges create / update — SUPER_ADMIN only (controllers).
   'billing.config': ['SUPER_ADMIN'],
+  // Phase 0: Warehouse CRUD & Collaboration modules
+  'warehouse.write': ['SUPER_ADMIN'],
+  'dock.write': OPS_CS,
+  'dock.cancel': ADMIN,
+  'messages.write': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  // Phase 1: Intercepts, Printing, Exports & Logistics
+  'intercept.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'],
+  'intercept.operate': OPS,
+  'intercept.cancel': ADMIN,
+  'printer.write': ADMIN,
+  'logistics.write': ADMIN,
+  'export.templateWrite': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'],
 };
 
 export function hasRole(allowed: Role[] | undefined, role: string | null | undefined): boolean {

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { CustomersService } from './customers.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -14,8 +14,17 @@ export class CustomersController {
     @Query('pageSize') pageSize?: number,
     @Query('keyword') keyword?: string,
     @Query('status') status?: 'ACTIVE' | 'INACTIVE',
+    @Query('scope') scope?: 'all' | 'mine',
+    @Req() req?: { user?: { sub?: string } },
   ) {
-    const result = await this.customersService.list({ page, pageSize, keyword, status });
+    const result = await this.customersService.list({
+      page,
+      pageSize,
+      keyword,
+      status,
+      scope,
+      actorUserId: req?.user?.sub,
+    });
     return ok(result.data, result.pagination);
   }
 
@@ -30,6 +39,9 @@ export class CustomersController {
       phone?: string;
       level?: 'NORMAL' | 'VIP' | 'VVIP';
       creditLimit?: number;
+      billingCurrency?: string;
+      salesOwnerId?: string;
+      departmentId?: string;
     },
   ) {
     return ok(await this.customersService.create(body));
@@ -52,6 +64,9 @@ export class CustomersController {
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
       creditLimit: number;
+      billingCurrency: string;
+      salesOwnerId: string | null;
+      departmentId: string | null;
     }>,
   ) {
     return ok(await this.customersService.update(id, body));

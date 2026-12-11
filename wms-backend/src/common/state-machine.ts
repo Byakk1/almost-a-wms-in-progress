@@ -79,9 +79,11 @@ export const BOX_TRANSITIONS: TransitionMap<string> = {
 // a later effectiveAt — the old one is ARCHIVED, never rewritten.
 
 export const RATE_CARD_TRANSITIONS: TransitionMap<string> = {
-  DRAFT:     ['ACTIVE', 'ARCHIVED'],
-  ACTIVE:    ['ARCHIVED'],
-  ARCHIVED:  [],  // terminal
+  DRAFT:          ['PENDING_REVIEW', 'ACTIVE', 'ARCHIVED'],
+  PENDING_REVIEW: ['ACTIVE', 'REJECTED', 'DRAFT'],
+  REJECTED:       ['DRAFT', 'PENDING_REVIEW', 'ARCHIVED'],
+  ACTIVE:         ['ARCHIVED'],
+  ARCHIVED:       [],  // terminal
 };
 
 // ─── Transit Order State Machine ────────────────────────────────────
@@ -171,6 +173,119 @@ export const EXCEPTION_CASE_TRANSITIONS: TransitionMap<string> = {
   CANCELLED:   [],  // terminal
 };
 
+// ─── Phase 0: Dock Appointment State Machine ─────────────────────────
+
+export const DOCK_APPOINTMENT_TRANSITIONS: TransitionMap<string> = {
+  SCHEDULED:   ['CHECKED_IN', 'IN_PROGRESS', 'CANCELLED'],
+  CHECKED_IN:  ['IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  IN_PROGRESS: ['COMPLETED', 'CANCELLED'],
+  COMPLETED:   [],  // terminal
+  CANCELLED:   [],  // terminal
+};
+
+// ─── Phase 1: Order Intercept & Secondary Sort State Machines ────────
+
+export const ORDER_INTERCEPT_TRANSITIONS: TransitionMap<string> = {
+  REQUESTED:          ['LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING', 'COMPLETED', 'CANCELLED'],
+  LOGISTICS_NOTIFIED: ['WAREHOUSE_HOLDING', 'COMPLETED', 'FAILED', 'CANCELLED'],
+  WAREHOUSE_HOLDING:  ['COMPLETED', 'FAILED', 'CANCELLED'],
+  COMPLETED:          [],  // terminal
+  FAILED:             [],  // terminal
+  CANCELLED:          [],  // terminal
+};
+
+export const SECONDARY_SORT_TRANSITIONS: TransitionMap<string> = {
+  OPEN:      ['COMPLETED', 'CANCELLED'],
+  COMPLETED: [],  // terminal
+  CANCELLED: [],  // terminal
+};
+
+// ─── Phase 2: Serials, Unclaimed Parcels, Pickups & Transit Dispatches ─
+
+export const SERIAL_TRANSITIONS: TransitionMap<string> = {
+  IN_STOCK:       ['BOUND_OUTBOUND', 'DAMAGED', 'SCRAPPED'],
+  BOUND_OUTBOUND: ['IN_STOCK', 'SHIPPED'],
+  SHIPPED:        ['RETURNED'],
+  RETURNED:       ['IN_STOCK', 'DAMAGED', 'SCRAPPED'],
+  DAMAGED:        ['IN_STOCK', 'SCRAPPED'],
+  SCRAPPED:       [],  // terminal
+};
+
+export const UNCLAIMED_PARCEL_TRANSITIONS: TransitionMap<string> = {
+  UNCLAIMED:           ['CLAIM_REQUESTED', 'CLAIMED', 'DISPOSED'],
+  CLAIM_REQUESTED:     ['CLAIMED', 'UNCLAIMED', 'DISPOSED'],
+  CLAIMED:             ['CONVERTED_RECEIVING', 'CONVERTED_RETURN', 'DISPOSED'],
+  CONVERTED_RECEIVING: [],  // terminal
+  CONVERTED_RETURN:    [],  // terminal
+  DISPOSED:            [],  // terminal
+};
+
+export const PICKUP_ORDER_TRANSITIONS: TransitionMap<string> = {
+  REQUESTED: ['SCHEDULED', 'CANCELLED'],
+  SCHEDULED: ['PICKED_UP', 'CANCELLED'],
+  PICKED_UP: ['CONVERTED'],
+  CONVERTED: [],  // terminal
+  CANCELLED: [],  // terminal
+};
+
+export const TRANSIT_DISPATCH_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:      ['DISPATCHED', 'CANCELLED'],
+  DISPATCHED: ['COMPLETED'],
+  COMPLETED:  [],  // terminal
+  CANCELLED:  [],  // terminal
+};
+
+// ─── Phase 3: FBA Order & FBA Transfer State Machines ────────────────
+
+export const FBA_ORDER_TRANSITIONS: TransitionMap<string> = {
+  PENDING:    ['ALLOCATED', 'CANCELLED'],
+  ALLOCATED:  ['PICKING', 'PICKED', 'CANCELLED'],
+  PICKING:    ['PICKED', 'CANCELLED'],
+  PICKED:     ['PACKED', 'CANCELLED'],
+  PACKED:     ['LABELED', 'DISPATCHED', 'CANCELLED'],
+  LABELED:    ['DISPATCHED'],
+  DISPATCHED: [],  // terminal
+  CANCELLED:  [],  // terminal
+};
+
+export const FBA_TRANSFER_TRANSITIONS: TransitionMap<string> = {
+  PENDING:               ['FIRST_MILE_RECEIVED', 'EXCEPTION', 'CANCELLED'],
+  FIRST_MILE_RECEIVED:   ['PACKED_LABELED', 'EXCEPTION', 'CANCELLED'],
+  PACKED_LABELED:        ['FIRST_MILE_DISPATCHED', 'LAST_MILE_DISPATCHED', 'EXCEPTION', 'CANCELLED'],
+  FIRST_MILE_DISPATCHED: ['LAST_MILE_RECEIVED', 'EXCEPTION'],
+  LAST_MILE_RECEIVED:    ['LAST_MILE_DISPATCHED', 'EXCEPTION'],
+  LAST_MILE_DISPATCHED:  ['COMPLETED', 'EXCEPTION'],
+  EXCEPTION:             ['PENDING', 'FIRST_MILE_RECEIVED', 'PACKED_LABELED', 'FIRST_MILE_DISPATCHED', 'LAST_MILE_RECEIVED', 'CANCELLED'],
+  COMPLETED:             [],  // terminal
+  CANCELLED:             [],  // terminal
+};
+
+// ─── Phase 4: Payment Notices, Credit Limit Applications, Manual Charges & Announcements ─
+
+export const PAYMENT_NOTICE_TRANSITIONS: TransitionMap<string> = {
+  PENDING:  ['VERIFIED', 'REJECTED'],
+  VERIFIED: [],  // terminal
+  REJECTED: [],  // terminal
+};
+
+export const CREDIT_APP_TRANSITIONS: TransitionMap<string> = {
+  PENDING:  ['APPROVED', 'REJECTED'],
+  APPROVED: [],  // terminal
+  REJECTED: [],  // terminal
+};
+
+export const MANUAL_CHARGE_TRANSITIONS: TransitionMap<string> = {
+  PENDING: ['BILLED', 'VOID'],
+  BILLED:  [],  // terminal
+  VOID:    [],  // terminal
+};
+
+export const ANNOUNCEMENT_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:     ['PUBLISHED', 'ARCHIVED'],
+  PUBLISHED: ['ARCHIVED', 'DRAFT'],
+  ARCHIVED:  ['DRAFT'],
+};
+
 // ─── Status labels (operator-facing messages) ───────────────────────
 // Same wording as the status tags on the frontend list pages.
 
@@ -186,7 +301,9 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
   }],
   [WAVE_TRANSITIONS, { PENDING: '待发放', RELEASED: '已发放', COMPLETED: '已完成', CANCELLED: '已取消' }],
   [BOX_TRANSITIONS, { PENDING: '待测量', MEASURED: '已测量', SIGNED_OUT: '已签出' }],
-  [RATE_CARD_TRANSITIONS, { DRAFT: '草稿', ACTIVE: '已启用', ARCHIVED: '已归档' }],
+  [RATE_CARD_TRANSITIONS, {
+    DRAFT: '草稿', PENDING_REVIEW: '待审核', REJECTED: '已驳回', ACTIVE: '已启用', ARCHIVED: '已归档',
+  }],
   [TRANSIT_TRANSITIONS, { PENDING: '待收货', RECEIVED: '已收货', SHIPPED: '已发出' }],
   [STOCK_COUNT_TRANSITIONS, { DRAFT: '草稿', COUNTING: '盘点中', REVIEW: '待审批', APPROVED: '已审批', CANCELLED: '已取消' }],
   [RETURN_ORDER_TRANSITIONS, { EXPECTED: '预报中', RECEIVED: '已收货', INSPECTING: '质检中', COMPLETED: '已完成', CANCELLED: '已取消' }],
@@ -200,6 +317,52 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
   }],
   [EXCEPTION_CASE_TRANSITIONS, {
     OPEN: '待处理', IN_PROGRESS: '处理中', RESOLVED: '已解决', CLOSED: '已关闭', CANCELLED: '已取消',
+  }],
+  [DOCK_APPOINTMENT_TRANSITIONS, {
+    SCHEDULED: '已预约', CHECKED_IN: '已签到', IN_PROGRESS: '作业中', COMPLETED: '已完工', CANCELLED: '已取消',
+  }],
+  [ORDER_INTERCEPT_TRANSITIONS, {
+    REQUESTED: '已申请拦截', LOGISTICS_NOTIFIED: '已通知物流拦截', WAREHOUSE_HOLDING: '仓内找货截留中',
+    COMPLETED: '拦截完成', FAILED: '拦截失败', CANCELLED: '已取消拦截',
+  }],
+  [SECONDARY_SORT_TRANSITIONS, {
+    OPEN: '分拣中', COMPLETED: '分拣完成', CANCELLED: '已取消',
+  }],
+  [SERIAL_TRANSITIONS, {
+    IN_STOCK: '在库可用', BOUND_OUTBOUND: '已绑定出库', SHIPPED: '已出库',
+    RETURNED: '已退回', DAMAGED: '已破损', SCRAPPED: '已报废',
+  }],
+  [UNCLAIMED_PARCEL_TRANSITIONS, {
+    UNCLAIMED: '待认领', CLAIM_REQUESTED: '客户申请认领中', CLAIMED: '已确认归属',
+    CONVERTED_RECEIVING: '已转入库单', CONVERTED_RETURN: '已转退件单', DISPOSED: '已销毁处置',
+  }],
+  [PICKUP_ORDER_TRANSITIONS, {
+    REQUESTED: '待排车', SCHEDULED: '已排车', PICKED_UP: '已提货',
+    CONVERTED: '已转中转单', CANCELLED: '已取消',
+  }],
+  [TRANSIT_DISPATCH_TRANSITIONS, {
+    DRAFT: '待发运', DISPATCHED: '已发运签出', COMPLETED: '已签收完成', CANCELLED: '已取消',
+  }],
+  [FBA_ORDER_TRANSITIONS, {
+    PENDING: '待分配', ALLOCATED: '已分配库存', PICKING: '拣货中', PICKED: '拣货完成',
+    PACKED: '已装箱', LABELED: '已贴标核验', DISPATCHED: '已签出派送', CANCELLED: '已取消',
+  }],
+  [FBA_TRANSFER_TRANSITIONS, {
+    PENDING: '待头程到货', FIRST_MILE_RECEIVED: '头程已收货', PACKED_LABELED: '已装箱贴标',
+    FIRST_MILE_DISPATCHED: '头程已签出', LAST_MILE_RECEIVED: '尾程已收货',
+    LAST_MILE_DISPATCHED: '尾程已签出', COMPLETED: '已送达FC', EXCEPTION: '转运异常', CANCELLED: '已取消',
+  }],
+  [PAYMENT_NOTICE_TRANSITIONS, {
+    PENDING: '待审核入账', VERIFIED: '已核销入账', REJECTED: '已驳回',
+  }],
+  [CREDIT_APP_TRANSITIONS, {
+    PENDING: '待财务审核', APPROVED: '已批准调额', REJECTED: '已驳回',
+  }],
+  [MANUAL_CHARGE_TRANSITIONS, {
+    PENDING: '待出账', BILLED: '已入账单', VOID: '已作废',
+  }],
+  [ANNOUNCEMENT_TRANSITIONS, {
+    DRAFT: '草稿', PUBLISHED: '已发布', ARCHIVED: '已归档',
   }],
 ]);
 

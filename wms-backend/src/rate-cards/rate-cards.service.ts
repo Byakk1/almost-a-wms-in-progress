@@ -311,6 +311,131 @@ export class RateCardsService {
     return updated;
   }
 
+  /** Phase 4 (M6.1): Submit DRAFT or REJECTED card for formal Finance review. */
+  async submitReview(id: string, note?: string, operatorId?: string) {
+    const card = await this.prisma.rateCard.findUnique({ where: { id }, include: { items: true } });
+    if (!card) throw new NotFoundException('价卡不存在');
+    assertTransition(card.status, 'PENDING_REVIEW', RATE_CARD_TRANSITIONS, '价卡');
+    if (!card.items.length) throw new BadRequestException('价卡没有任何明细，无法提交审核');
+    if (card.type === 'SHIPPING') {
+      const zones = await this.prisma.shippingZone.count({ where: { rateCardId: id } });
+      if (!zones) throw new BadRequestException('运费价卡未配置任何分区，无法提交审核');
+    }
+    assertTiersAreSound(card.items);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.rateCard.update({
+        where: { id },
+        data: {
+          status: 'PENDING_REVIEW',
+          reviewNote: note?.trim() || null,
+          submittedAt: new Date(),
+          submittedBy: operatorId || null,
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: ENTITY,
+          entityId: id,
+          action: 'SUBMIT_REVIEW',
+          beforeData: { status: card.status },
+          afterData: { status: u.status, reviewNote: u.reviewNote },
+          description: `提交价卡「${u.name}」进入财务审核`,
+        },
+        tx,
+      );
+      return u;
+    });
+    this.invalidateCache();
+    return updated;
+  }
+
+  /** Phase 4 (M6.1): Approve PENDING_REVIEW card -> ACTIVE (validates tiers & freezes prices). */
+  async approve(id: string, note?: string, operatorId?: string) {
+    const card = await this.prisma.rateCard.findUnique({ where: { id }, include: { items: true } });
+    if (!card) throw new NotFoundException('价卡不存在');
+    assertTransition(card.status, 'ACTIVE', RATE_CARD_TRANSITIONS, '价卡');
+    if (!card.items.length) throw new BadRequestException('价卡没有任何明细，无法审核通过');
+    if (card.type === 'SHIPPING') {
+      const zones = await this.prisma.shippingZone.count({ where: { rateCardId: id } });
+      if (!zones) throw new BadRequestException('运费价卡未配置任何分区，无法审核通过');
+    }
+    assertTiersAreSound(card.items);
+    await this.assertDefaultNamespaceIsClear(card);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.rateCard.update({
+        where: { id },
+        data: {
+          status: 'ACTIVE',
+          reviewNote: note?.trim() || card.reviewNote,
+          reviewedAt: new Date(),
+          reviewedBy: operatorId || null,
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: ENTITY,
+          entityId: id,
+          action: 'APPROVE',
+          beforeData: { status: card.status },
+          afterData: { status: u.status, reviewNote: u.reviewNote },
+          description: `财务审核通过并启用价卡「${u.name}」`,
+        },
+        tx,
+      );
+      return u;
+    });
+    this.invalidateCache();
+    return updated;
+  }
+
+  /** Phase 4 (M6.1): Reject PENDING_REVIEW card -> REJECTED with reason. */
+  async reject(id: string, reason: string, operatorId?: string) {
+    const card = await this.prisma.rateCard.findUnique({ where: { id } });
+    if (!card) throw new NotFoundException('价卡不存在');
+    assertTransition(card.status, 'REJECTED', RATE_CARD_TRANSITIONS, '价卡');
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.rateCard.update({
+        where: { id },
+        data: {
+          status: 'REJECTED',
+          reviewNote: reason?.trim() || '审核未通过',
+          reviewedAt: new Date(),
+          reviewedBy: operatorId || null,
+        },
+      });
+      await this.opLog.log(
+        {
+          entityType: ENTITY,
+          entityId: id,
+          action: 'REJECT',
+          beforeData: { status: card.status },
+          afterData: { status: u.status, reviewNote: u.reviewNote },
+          description: `驳回价卡「${u.name}」：${u.reviewNote}`,
+        },
+        tx,
+      );
+      return u;
+    });
+    this.invalidateCache();
+    return updated;
+  }
+
+  /** Phase 4 (M6.1): Return REJECTED card back to DRAFT for price edits. */
+  async returnToDraft(id: string) {
+    const card = await this.prisma.rateCard.findUnique({ where: { id } });
+    if (!card) throw new NotFoundException('价卡不存在');
+    assertTransition(card.status, 'DRAFT', RATE_CARD_TRANSITIONS, '价卡');
+    const updated = await this.prisma.rateCard.update({
+      where: { id },
+      data: { status: 'DRAFT' },
+    });
+    this.invalidateCache();
+    return updated;
+  }
+
   async archive(id: string) {
     const card = await this.prisma.rateCard.findUnique({ where: { id } });
     if (!card) throw new NotFoundException('价卡不存在');
