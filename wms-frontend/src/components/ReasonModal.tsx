@@ -57,7 +57,7 @@ const ReasonModal: React.FC<Props> = ({
       confirmLoading={submitting}
       onCancel={onClose}
       maskClosable={false}
-      destroyOnClose
+      destroyOnHidden
     >
       <Form form={form} name="reason-form" layout="vertical" preserve={false}>
         {types && (

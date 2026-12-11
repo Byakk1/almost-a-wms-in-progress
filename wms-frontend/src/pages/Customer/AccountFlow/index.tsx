@@ -289,7 +289,7 @@ const AccountFlow: React.FC = () => {
         onCancel={() => setOpen(false)}
         onOk={submit}
         confirmLoading={saving}
-        destroyOnClose
+        destroyOnHidden
         okText={tr('Submit', '提交')}
       >
         <Form form={form} layout="vertical" initialValues={{ type: 'topup' }}>

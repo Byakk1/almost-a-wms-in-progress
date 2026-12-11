@@ -443,7 +443,7 @@ const CustomerList: React.FC = () => {
         onCancel={() => setModalOpen(false)}
         onOk={handleSave}
         confirmLoading={saving}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} layout="vertical">
           <div className="grid grid-cols-2 gap-3">

@@ -68,7 +68,7 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+      <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
         {workspaceMode && onSetWorkspaceMode && (
           <div
             role="group"
@@ -132,7 +132,7 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
               aria-label={tr('Select Warehouse', '切换仓库')}
               value={activeWarehouseCode ?? ''}
               onChange={(e) => onSelectWarehouse(e.target.value)}
-              className="v4-select h-[38px] bg-v4-card shadow-[var(--card-shadow)] border-[var(--card-border)]"
+              className="v4-select appearance-none h-[38px] max-w-[200px] bg-v4-card shadow-[var(--card-shadow)] border-[var(--card-border)]"
             >
               <option value="">
                 {tr(`All Warehouses (${warehouses.length})`, `全仓视图 (${warehouses.length}仓)`)}

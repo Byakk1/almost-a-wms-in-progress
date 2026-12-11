@@ -272,10 +272,10 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 .v4-select {
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
-  background-image: none;
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  background-image: none !important;
   height: 38px;
   padding: 0 32px 0 14px;
   border-radius: 999px;

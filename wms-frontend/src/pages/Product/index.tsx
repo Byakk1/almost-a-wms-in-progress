@@ -487,7 +487,7 @@ const ProductManage: React.FC = () => {
         onCancel={() => setEditModal({ open: false, mode: 'create' })}
         okText={tr('Save', '保存')}
         width={960}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} layout="vertical" className="mt-2">
           <Tabs

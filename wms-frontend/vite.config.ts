@@ -11,6 +11,11 @@ export default defineConfig({
           if (!id.includes('node_modules')) return undefined;
           if (id.includes('echarts') || id.includes('zrender')) return 'vendor-echarts';
           if (id.includes('@dnd-kit')) return 'vendor-dnd';
+          if (/[\\/](axios|dayjs|lucide-react|zustand)[\\/]/.test(id)) return 'vendor-utils';
+          if (/[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/.test(id)) {
+            return 'vendor-react';
+          }
+          if (/[\\/](rc-|@rc-component)/.test(id)) return 'vendor-rc';
           return undefined;
         },
       },

@@ -59,7 +59,7 @@ export const QuickOrderModal: React.FC<QuickOrderModalProps> = ({
       footer={null}
       width={540}
       title={tr('Quick Warehouse Actions', '快捷仓储作业入口')}
-      destroyOnClose
+      destroyOnHidden
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
         {shortcuts.map((item) => (
