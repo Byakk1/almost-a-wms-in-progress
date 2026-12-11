@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReceivingOrderStatus } from '@prisma/client';
 import { assertTransition, RECEIVING_TRANSITIONS, statusLabel } from '../common/state-machine';
@@ -7,6 +7,7 @@ import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { STORAGE_TYPES } from '../storage/storage-types';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
+import { SerialsService } from '../serials/serials.service';
 
 interface ListReceivingQuery {
   page?: number;
@@ -20,6 +21,7 @@ export class ReceivingOrdersService {
   constructor(
     private prisma: PrismaService,
     private opLog: OperationLogService,
+    @Optional() private readonly serials?: SerialsService,
   ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
@@ -214,7 +216,7 @@ export class ReceivingOrdersService {
 
   // ─── Action: Receive / Scan (扫码收货) ──────────────────────────────
 
-  async receive(id: string, body: { sku: string; qty: number; locationId?: string }) {
+  async receive(id: string, body: { sku: string; qty: number; locationId?: string; serialNos?: string[] }) {
     const qty = Number(body.qty);
     if (!Number.isInteger(qty) || qty < 1) {
       throw new BadRequestException('收货数量必须为正整数');
@@ -238,6 +240,26 @@ export class ReceivingOrdersService {
       // Find matching item by SKU
       const item = order.items.find((i) => i.product.sku === body.sku);
       if (!item) throw new NotFoundException(`订单中不存在 SKU: ${body.sku}`);
+
+      // Phase 2: Enforce SN scan when product.hasSerialNumber === true
+      const serialNos = (body.serialNos ?? []).map((s) => s.trim()).filter(Boolean);
+      if (item.product.hasSerialNumber) {
+        if (serialNos.length !== qty) {
+          throw new BadRequestException(
+            `商品 ${item.product.sku} 开启了序列号管理，需录入 ${qty} 个唯一序列号（当前 ${serialNos.length} 个）`,
+          );
+        }
+        if (this.serials) {
+          await this.serials.registerReceivedSerialsInTx(tx, {
+            warehouseId: order.warehouseId,
+            customerId: order.customerId,
+            productId: item.productId,
+            receivingOrderId: order.id,
+            locationId: body.locationId,
+            serialNos,
+          });
+        }
+      }
 
       // Atomic bounded increment prevents concurrent over-receipt under READ COMMITTED.
       const itemClaimed = await tx.receivingItem.updateMany({

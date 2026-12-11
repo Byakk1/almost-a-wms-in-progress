@@ -59,6 +59,11 @@ export class ReceiveScanDto {
   @IsOptional()
   @IsString()
   locationId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  serialNos?: string[];
 }
 
 export class ReceivingExceptionDto {

@@ -1,8 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { PageContainer, ProTable } from '@ant-design/pro-components';
-import type { ActionType, ProColumns } from '@ant-design/pro-components';
-import { Select, Space, Empty } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Select } from 'antd';
 import request from '../../../utils/request';
+import { useI18n } from '../../../i18n';
+import {
+  V4Card,
+  V4DataTable,
+  V4FilterBar,
+  V4PageHeader,
+  V4StatusPill,
+  type V4Column,
+  type V4Tone,
+} from '../../../components/v4';
 
 interface InventoryTx {
   id: string;
@@ -23,18 +31,36 @@ interface WarehouseOpt {
   code: string;
   name: string;
 }
+
 interface SelectOpt {
   value: string;
   label: string;
 }
 
+const TX_TYPE_META: Record<string, { tone: V4Tone; en: string; zh: string }> = {
+  INBOUND: { tone: 'green', en: 'Inbound', zh: '入库' },
+  OUTBOUND: { tone: 'red', en: 'Outbound', zh: '出库' },
+  ADJUST: { tone: 'amber', en: 'Adjust', zh: '调整' },
+  FREEZE: { tone: 'primary', en: 'Freeze', zh: '冻结' },
+  UNFREEZE: { tone: 'neutral', en: 'Unfreeze', zh: '解冻' },
+  TRANSFER: { tone: 'chart2', en: 'Transfer', zh: '移库' },
+  PUTAWAY: { tone: 'green', en: 'Putaway', zh: '上架' },
+  COUNT: { tone: 'chart2', en: 'Count', zh: '盘点' },
+};
+
 const InventoryFlow: React.FC = () => {
-  const actionRef = useRef<ActionType>(null);
+  const { tr, locale } = useI18n();
   const [warehouses, setWarehouses] = useState<WarehouseOpt[]>([]);
-  const [warehouseId, setWarehouseId] = useState<string>();
-  const [productId, setProductId] = useState<string>();
+  const [warehouseId, setWarehouseId] = useState<string>('');
+  const [productId, setProductId] = useState<string | undefined>();
   const [productOpts, setProductOpts] = useState<SelectOpt[]>([]);
   const [searching, setSearching] = useState(false);
+
+  const [rows, setRows] = useState<InventoryTx[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
 
   useEffect(() => {
     request
@@ -50,9 +76,16 @@ const InventoryFlow: React.FC = () => {
     }
     setSearching(true);
     try {
-      const res: any = await request.get('/products', { params: { keyword: kw, pageSize: 20 } });
-      const rows = res?.data ?? [];
-      setProductOpts(rows.map((p: any) => ({ value: p.id, label: `${p.sku}${p.name ? ` · ${p.name}` : ''}` })));
+      const res: any = await request.get('/products', {
+        params: { keyword: kw, pageSize: 20 },
+      });
+      const list = res?.data ?? [];
+      setProductOpts(
+        list.map((p: any) => ({
+          value: p.id,
+          label: `${p.sku}${p.name ? ` · ${p.name}` : ''}`,
+        }))
+      );
     } catch {
       setProductOpts([]);
     } finally {
@@ -60,97 +93,249 @@ const InventoryFlow: React.FC = () => {
     }
   };
 
-  const fetchList = async (params: any) => {
-    if (!warehouseId || !productId) return { data: [], success: true, total: 0 };
-    const { current, pageSize } = params || {};
-    const res: any = await request.get('/audit/inventory-transactions', {
-      params: { warehouseId, productId, page: current, pageSize },
-    });
-    return {
-      data: res?.data ?? [],
-      success: true,
-      total: res?.pagination?.total ?? (res?.data?.length ?? 0),
-    };
+  const loadList = useCallback(
+    async (
+      targetWarehouseId = warehouseId,
+      targetProductId = productId,
+      targetPage = page,
+      targetPageSize = pageSize
+    ) => {
+      if (!targetWarehouseId || !targetProductId) {
+        setRows([]);
+        setTotal(0);
+        return;
+      }
+      setLoading(true);
+      try {
+        const res: any = await request.get('/audit/inventory-transactions', {
+          params: {
+            warehouseId: targetWarehouseId,
+            productId: targetProductId,
+            page: targetPage,
+            pageSize: targetPageSize,
+          },
+        });
+        const list: InventoryTx[] = res?.data ?? [];
+        setRows(list);
+        setTotal(res?.pagination?.total ?? list.length);
+      } catch {
+        setRows([]);
+        setTotal(0);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [warehouseId, productId, page, pageSize]
+  );
+
+  useEffect(() => {
+    loadList(warehouseId, productId, page, pageSize);
+  }, [loadList, warehouseId, productId, page, pageSize]);
+
+  const handleReset = () => {
+    setWarehouseId('');
+    setProductId(undefined);
+    setProductOpts([]);
+    setPage(1);
+    setRows([]);
+    setTotal(0);
   };
 
-  const columns: ProColumns<InventoryTx>[] = [
-    { title: '时间', dataIndex: 'createdAt', valueType: 'dateTime', width: 170 },
+  const formatDateTime = (iso: string) =>
+    new Date(iso).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', {
+      hour12: false,
+    });
+
+  const columns: V4Column<InventoryTx>[] = [
     {
-      title: '类型',
+      key: 'createdAt',
+      title: tr('Timestamp', '时间'),
+      dataIndex: 'createdAt',
+      sortable: true,
+      width: 170,
+      render: (r) => (
+        <span className="v4-mono text-[12px] text-v4-muted">
+          {formatDateTime(r.createdAt)}
+        </span>
+      ),
+    },
+    {
+      key: 'type',
+      title: tr('Type', '类型'),
       dataIndex: 'type',
-      width: 90,
-      valueEnum: {
-        INBOUND: { text: '入库', status: 'Success' },
-        OUTBOUND: { text: '出库', status: 'Error' },
-        ADJUST: { text: '调整', status: 'Warning' },
-        FREEZE: { text: '冻结', status: 'Processing' },
-        UNFREEZE: { text: '解冻', status: 'Default' },
-        TRANSFER: { text: '移库', status: 'Processing' },
-        PUTAWAY: { text: '上架', status: 'Success' },
+      width: 115,
+      render: (r) => {
+        const meta = TX_TYPE_META[r.type] ?? {
+          tone: 'neutral' as V4Tone,
+          en: r.type,
+          zh: r.type,
+        };
+        return <V4StatusPill tone={meta.tone} label={tr(meta.en, meta.zh)} />;
       },
     },
-    { title: '变更前', dataIndex: 'qtyBefore', width: 90 },
     {
-      title: '变更量',
+      key: 'qtyBefore',
+      title: tr('Before', '变更前'),
+      dataIndex: 'qtyBefore',
+      align: 'right',
+      mono: true,
+      width: 95,
+    },
+    {
+      key: 'qtyChange',
+      title: tr('Delta', '变更量'),
       dataIndex: 'qtyChange',
+      align: 'right',
       width: 100,
-      render: (_, r) => (
-        <span className={r.qtyChange >= 0 ? 'text-green-600 font-medium' : 'text-red-500 font-medium'}>
+      render: (r) => (
+        <span
+          className="v4-mono font-bold"
+          style={{
+            color: r.qtyChange >= 0 ? 'var(--status-green)' : 'var(--status-red)',
+          }}
+        >
           {r.qtyChange >= 0 ? `+${r.qtyChange}` : r.qtyChange}
         </span>
       ),
     },
-    { title: '变更后', dataIndex: 'qtyAfter', width: 90 },
-    { title: '批次', dataIndex: 'batchNo', width: 140, ellipsis: true, render: (_, r) => r.batchNo || '—' },
-    { title: '来源单据', dataIndex: 'refNo', width: 170, ellipsis: true, render: (_, r) => r.refNo || r.refType || '—' },
-    { title: '原因', dataIndex: 'reason', ellipsis: true, render: (_, r) => r.reason || '—' },
-    { title: '操作人', dataIndex: 'operatorName', width: 110, render: (_, r) => r.operatorName || '系统' },
+    {
+      key: 'qtyAfter',
+      title: tr('After', '变更后'),
+      dataIndex: 'qtyAfter',
+      align: 'right',
+      mono: true,
+      width: 95,
+    },
+    {
+      key: 'batchNo',
+      title: tr('Batch No', '批次'),
+      dataIndex: 'batchNo',
+      mono: true,
+      width: 145,
+      render: (r) => (
+        <span className="v4-mono text-[12px] text-v4-muted">{r.batchNo || '—'}</span>
+      ),
+    },
+    {
+      key: 'refNo',
+      title: tr('Reference Doc', '来源单据'),
+      width: 175,
+      render: (r) => (
+        <span className="v4-mono text-[12.5px] text-v4-heading">
+          {r.refNo || r.refType || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'reason',
+      title: tr('Reason', '原因'),
+      render: (r) => (
+        <div className="max-w-[240px] truncate text-v4-ink" title={r.reason || undefined}>
+          {r.reason || '—'}
+        </div>
+      ),
+    },
+    {
+      key: 'operatorName',
+      title: tr('Operator', '操作人'),
+      width: 115,
+      render: (r) => (
+        <span className="text-v4-muted">
+          {r.operatorName || tr('System', '系统')}
+        </span>
+      ),
+    },
   ];
 
-  const filterBar = (
-    <Space size="middle" wrap>
-      <Select
-        placeholder="选择仓库"
-        style={{ width: 220 }}
-        value={warehouseId}
-        onChange={setWarehouseId}
-        options={warehouses.map((w) => ({ value: w.id, label: `${w.code}${w.name ? ` · ${w.name}` : ''}` }))}
-      />
-      <Select
-        showSearch
-        placeholder="搜索商品（SKU / 名称）"
-        style={{ width: 300 }}
-        value={productId}
-        filterOption={false}
-        loading={searching}
-        onSearch={searchProducts}
-        onChange={setProductId}
-        options={productOpts}
-        notFoundContent={searching ? '搜索中…' : null}
-      />
-    </Space>
-  );
-
   return (
-    <PageContainer header={{ title: '库存变动流水', subTitle: '按仓库 + 商品查询库存事务（冻结 / 出库 / 调整等）的逐笔流水' }}>
-      <ProTable<InventoryTx>
-        columns={columns}
-        actionRef={actionRef}
-        cardBordered
-        request={fetchList}
-        params={{ warehouseId, productId }}
-        rowKey="id"
-        search={false}
-        pagination={{ pageSize: 20, showSizeChanger: true }}
-        dateFormatter="string"
-        headerTitle={filterBar}
-        locale={{
-          emptyText: (
-            <Empty description={!warehouseId || !productId ? '请先选择仓库和商品' : '暂无流水'} />
-          ),
-        }}
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Stock Ledger', '库存变动流水')}
+        subtitle={tr(
+          'Trace transaction-by-transaction stock movements (inbound, outbound, freeze, adjust, transfer) by warehouse & product',
+          '按仓库 + 商品查询库存事务（冻结 / 出库 / 调整等）的逐笔流水'
+        )}
       />
-    </PageContainer>
+
+      <V4Card
+        title={tr('Transaction History', '逐笔库存台账')}
+        subtitle={tr(
+          'Select both a warehouse and a product SKU to query its immutable ledger',
+          '请选择仓库与商品 SKU 查询对应库存变动记录'
+        )}
+      >
+        <V4FilterBar
+          className="mb-4"
+          filters={
+            <>
+              <select
+                aria-label={tr('Select Warehouse', '选择仓库')}
+                value={warehouseId}
+                onChange={(e) => {
+                  setWarehouseId(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select min-w-[220px]"
+              >
+                <option value="">{tr('Select Warehouse...', '选择仓库…')}</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.code}
+                    {w.name ? ` · ${w.name}` : ''}
+                  </option>
+                ))}
+              </select>
+
+              <Select
+                showSearch
+                allowClear
+                placeholder={tr('Search product (SKU / name)', '搜索商品（SKU / 名称）')}
+                style={{ width: 300 }}
+                value={productId}
+                filterOption={false}
+                loading={searching}
+                onSearch={searchProducts}
+                onChange={(val) => {
+                  setProductId(val);
+                  setPage(1);
+                }}
+                options={productOpts}
+                notFoundContent={
+                  searching ? tr('Searching...', '搜索中…') : null
+                }
+              />
+            </>
+          }
+          onReset={handleReset}
+          onRefresh={() => loadList(warehouseId, productId, page, pageSize)}
+          loading={loading}
+        />
+
+        <V4DataTable<InventoryTx>
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          loading={loading}
+          emptyText={
+            !warehouseId || !productId
+              ? tr(
+                  'Select both a warehouse and a product to view transactions',
+                  '请先选择仓库和商品'
+                )
+              : tr('No inventory transactions found', '暂无流水')
+          }
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            onChange: (nextPage, nextSize) => {
+              setPage(nextPage);
+              setPageSize(nextSize);
+            },
+          }}
+        />
+      </V4Card>
+    </div>
   );
 };
 

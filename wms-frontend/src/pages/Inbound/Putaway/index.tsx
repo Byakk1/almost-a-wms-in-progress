@@ -1,29 +1,21 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { PageContainer } from '@ant-design/pro-components';
-import {
-  Card,
-  Row,
-  Col,
-  Input,
-  InputNumber,
-  Button,
-  Table,
-  Tag,
-  Alert,
-  Space,
-  Select,
-  Statistic,
-  Divider,
-  Badge,
-  Progress,
-} from 'antd';
-import {
-  ScanOutlined, CheckCircleOutlined, ArrowUpOutlined,
-  ArrowLeftOutlined, EnvironmentOutlined, SaveOutlined, ExceptionOutlined
-} from '@ant-design/icons';
+import { Alert, Button, Input, InputNumber, Progress, Select, Space } from 'antd';
+import { ScanOutlined, EnvironmentOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  V4PageHeader,
+  V4Card,
+  V4DataTable,
+  V4StatusPill,
+  IconChevronLeft,
+  IconAlert,
+  IconPda,
+  IconWarehouse,
+  type V4Column,
+} from '../../../components/v4';
 
 const { Option } = Select;
 
@@ -64,6 +56,7 @@ interface PutawayItem {
 }
 
 const PutawayWorkbench: React.FC = () => {
+  const { tr } = useI18n();
   const navigate = useNavigate();
   const scanRef = useRef<any>(null);
 
@@ -75,7 +68,6 @@ const PutawayWorkbench: React.FC = () => {
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
   const [quickMode, setQuickMode] = useState(false);
 
-  // ─── Real backend data ──────────────────────────────────────────────
   const [pendingTasks, setPendingTasks] = useState<BackendTask[]>([]);
   const [locations, setLocations] = useState<BackendLocation[]>([]);
 
@@ -101,22 +93,19 @@ const PutawayWorkbench: React.FC = () => {
     const trimmed = raw.trim();
     if (!trimmed) return;
 
-    // Match scanned value against task SKU. (Backend has product.barcode but
-    // PutawayTask.list flattens to sku only — match by sku for now.)
     const task = pendingTasks.find((t) => t.sku === trimmed);
     if (!task) {
       setLastStatus('error');
-      setLastMsg(`❌ 未找到 SKU 为 ${trimmed} 的待上架任务`);
-      message.error(`未识别：${trimmed}`);
+      setLastMsg(tr(`No pending putaway task found for SKU ${trimmed}`, `未找到 SKU 为 ${trimmed} 的待上架任务`));
+      message.error(tr(`Unrecognized SKU: ${trimmed}`, `未识别：${trimmed}`));
       setScanValue('');
       return;
     }
 
-    // Already staged?
     const stagedIdx = items.findIndex((i) => i.taskId === task.id);
     if (stagedIdx !== -1) {
       setLastStatus('dup');
-      setLastMsg(`⚠️ 任务 ${task.taskNo} 已在列表中`);
+      setLastMsg(tr(`Task ${task.taskNo} is already staged`, `任务 ${task.taskNo} 已在列表中`));
       setScanValue('');
       return;
     }
@@ -126,8 +115,6 @@ const PutawayWorkbench: React.FC = () => {
         ? locations.find((l) => l.id === selectedLocationId)
         : null;
 
-    // Without quick mode, fall back to the backend's recommended location — but
-    // only if it is still EMPTY/available in the loaded locations list.
     const recLoc =
       !quickLoc && task.recommendedLocationId
         ? locations.find((l) => l.id === task.recommendedLocationId)
@@ -149,12 +136,14 @@ const PutawayWorkbench: React.FC = () => {
       actualLocationCode: assignedLoc?.code ?? null,
       actualLocationId: assignedLoc?.id ?? null,
       status: assignedLoc ? 'DONE' : 'PENDING',
-      scannedAt: new Date().toLocaleTimeString('zh-CN'),
+      scannedAt: new Date().toLocaleTimeString('en-GB'),
     };
     setItems((prev) => [newItem, ...prev]);
     setLastStatus('ok');
     setLastMsg(
-      `✅ ${task.productName} × ${task.qty}${assignedLoc ? ` → ${assignedLoc.code}` : '（待分配库位）'}`
+      `${task.productName} × ${task.qty}${
+        assignedLoc ? ` → ${assignedLoc.code}` : tr(' (bin pending)', '（待分配库位）')
+      }`,
     );
     setScanValue('');
   };
@@ -187,12 +176,17 @@ const PutawayWorkbench: React.FC = () => {
   const handleSubmit = async () => {
     const pending = items.filter((i) => i.status === 'PENDING');
     if (pending.length > 0) {
-      message.warning(`还有 ${pending.length} 件商品未分配库位`);
+      message.warning(tr(`${pending.length} item(s) still missing a bin location`, `还有 ${pending.length} 件商品未分配库位`));
       return;
     }
     const missingReason = items.find((i) => i.actualQty !== i.qty && !i.diffReason.trim());
     if (missingReason) {
-      message.warning(`任务 ${missingReason.taskNo} 存在数量差异，请填写差异原因`);
+      message.warning(
+        tr(
+          `Task ${missingReason.taskNo} has a quantity variance — enter a reason`,
+          `任务 ${missingReason.taskNo} 存在数量差异，请填写差异原因`,
+        ),
+      );
       return;
     }
     setIsSubmitting(true);
@@ -218,11 +212,16 @@ const PutawayWorkbench: React.FC = () => {
     if (errCount === 0) {
       message.success(
         diffCount > 0
-          ? `上架完成！共 ${okCount} 个任务已归位，其中 ${diffCount} 个已自动生成差异复核单`
-          : `上架完成！共 ${okCount} 个任务已归位`,
+          ? tr(
+              `Putaway complete: ${okCount} task(s) stowed (${diffCount} variance ticket(s) opened)`,
+              `上架完成！共 ${okCount} 个任务已归位，其中 ${diffCount} 个已自动生成差异复核单`,
+            )
+          : tr(`Putaway complete: ${okCount} task(s) stowed`, `上架完成！共 ${okCount} 个任务已归位`),
       );
     } else {
-      message.warning(`完成 ${okCount} / ${items.length}，失败 ${errCount}`);
+      message.warning(
+        tr(`Completed ${okCount}/${items.length}, failed ${errCount}`, `完成 ${okCount} / ${items.length}，失败 ${errCount}`),
+      );
     }
     setItems([]);
     setLastStatus('idle');
@@ -231,30 +230,56 @@ const PutawayWorkbench: React.FC = () => {
   };
 
   const doneCount = items.filter((i) => i.status === 'DONE').length;
+  const pendingAssignCount = items.filter((i) => i.status === 'PENDING').length;
   const progress = items.length === 0 ? 0 : Math.round((doneCount / items.length) * 100);
 
   const alertMap: Record<string, 'success' | 'error' | 'warning' | 'info'> = {
-    ok: 'success', error: 'error', dup: 'warning', idle: 'info',
+    ok: 'success',
+    error: 'error',
+    dup: 'warning',
+    idle: 'info',
   };
 
-  const columns = [
+  const columns: V4Column<PutawayItem>[] = [
     {
-      title: '任务号',
-      dataIndex: 'taskNo',
+      key: 'taskNo',
+      title: tr('Task No', '任务号'),
       width: 145,
-      render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code>,
+      mono: true,
+      render: (r) => (
+        <code className="v4-mono text-[12px] bg-v4-elevated border border-v4-border text-v4-heading px-2 py-0.5 rounded-[8px]">
+          {r.taskNo}
+        </code>
+      ),
     },
-    { title: 'SKU', dataIndex: 'sku', width: 120, render: (v: string) => <span className="wms-mono font-medium">{v}</span> },
-    { title: '商品名称', dataIndex: 'productName', ellipsis: true },
-    { title: '计划数量', dataIndex: 'qty', width: 78, render: (v: number) => <span className="wms-mono font-semibold">{v}</span> },
     {
-      title: '实收数量 / 差异原因',
-      dataIndex: 'actualQty',
+      key: 'sku',
+      title: 'SKU',
+      width: 120,
+      mono: true,
+      render: (r) => <span className="v4-mono font-semibold text-v4-ink">{r.sku}</span>,
+    },
+    {
+      key: 'productName',
+      title: tr('Product', '商品名称'),
+      render: (r) => <span className="text-v4-ink">{r.productName}</span>,
+    },
+    {
+      key: 'qty',
+      title: tr('Plan', '计划数量'),
+      width: 78,
+      align: 'right',
+      mono: true,
+      render: (r) => <span className="v4-mono font-semibold text-v4-ink">{r.qty}</span>,
+    },
+    {
+      key: 'actualQty',
+      title: tr('Actual Qty / Variance', '实收数量 / 差异原因'),
       width: 195,
-      render: (_: number, record: PutawayItem) => {
+      render: (record) => {
         const diff = record.actualQty - record.qty;
         return (
-          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <div className="flex flex-col gap-1.5">
             <Space size={6}>
               <InputNumber
                 size="small"
@@ -265,121 +290,159 @@ const PutawayWorkbench: React.FC = () => {
                 style={{ width: 76 }}
               />
               {diff !== 0 && (
-                <Tag color={diff > 0 ? 'blue' : 'red'} className="wms-mono">
-                  {diff > 0 ? `+${diff}` : diff}
-                </Tag>
+                <V4StatusPill
+                  showDot={false}
+                  tone={diff > 0 ? 'primary' : 'red'}
+                  label={<span className="v4-mono">{diff > 0 ? `+${diff}` : diff}</span>}
+                />
               )}
             </Space>
             {diff !== 0 && (
               <Input
                 size="small"
-                placeholder="必填：差异原因"
+                placeholder={tr('Required: variance reason', '必填：差异原因')}
                 maxLength={200}
                 value={record.diffReason}
                 onChange={(e) => handleDiffReasonChange(record.key, e.target.value)}
                 status={!record.diffReason.trim() ? 'error' : undefined}
               />
             )}
-          </Space>
+          </div>
         );
       },
     },
     {
-      title: '建议库位',
-      dataIndex: 'recommendedLocationCode',
-      width: 150,
-      render: (v: string | null, record: PutawayItem) => {
-        if (!v) return <span className="text-wms-ink-muted">—</span>;
+      key: 'recommendedLocationCode',
+      title: tr('Suggested Bin', '建议库位'),
+      width: 145,
+      render: (record) => {
+        if (!record.recommendedLocationCode) return <span className="text-v4-muted">—</span>;
         const stillEmpty = locations.some((l) => l.id === record.recommendedLocationId);
         const adopted = record.actualLocationId === record.recommendedLocationId;
         return (
-          <Space size={4}>
-            <Tag color="blue" className="wms-mono">{v}</Tag>
+          <Space size={6}>
+            <V4StatusPill
+              showDot={false}
+              tone="primary"
+              label={<span className="v4-mono">{record.recommendedLocationCode}</span>}
+            />
             {!adopted && stillEmpty && (
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0 }}
+              <button
+                type="button"
+                className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer"
                 onClick={() => handleAssignLocation(record.key, record.recommendedLocationId!)}
               >
-                采用
-              </Button>
+                {tr('Apply', '采用')}
+              </button>
             )}
           </Space>
         );
       },
     },
     {
-      title: '实际库位',
-      dataIndex: 'actualLocationCode',
-      width: 180,
-      render: (v: string | null, record: PutawayItem) =>
-        v ? (
-          <Tag color="success" icon={<CheckCircleOutlined />} className="wms-mono">{v}</Tag>
+      key: 'actualLocationCode',
+      title: tr('Target Bin', '实际库位'),
+      width: 175,
+      render: (record) =>
+        record.actualLocationCode ? (
+          <V4StatusPill
+            tone="green"
+            label={<span className="v4-mono">{record.actualLocationCode}</span>}
+          />
         ) : (
           <Select
             size="small"
-            style={{ width: 160 }}
-            placeholder="选择库位"
+            style={{ width: 155 }}
+            placeholder={tr('Select bin', '选择库位')}
             onChange={(loc) => handleAssignLocation(record.key, loc)}
             showSearch
             optionFilterProp="children"
           >
             {locations.map((l) => (
-              <Option key={l.id} value={l.id}>{l.code}</Option>
+              <Option key={l.id} value={l.id}>
+                {l.code}
+              </Option>
             ))}
           </Select>
         ),
     },
     {
-      title: '状态',
-      dataIndex: 'status',
-      width: 90,
-      render: (v: string) =>
-        v === 'DONE'
-          ? <Tag color="success">已分配</Tag>
-          : <Tag color="warning">待分配</Tag>,
+      key: 'status',
+      title: tr('Status', '状态'),
+      width: 95,
+      render: (r) =>
+        r.status === 'DONE' ? (
+          <V4StatusPill label={tr('Assigned', '已分配')} tone="green" />
+        ) : (
+          <V4StatusPill label={tr('Unassigned', '待分配')} tone="amber" />
+        ),
     },
-    { title: '扫描时间', dataIndex: 'scannedAt', width: 90, render: (v: string) => <span className="wms-mono text-[12px] text-wms-ink-muted">{v}</span> },
+    {
+      key: 'scannedAt',
+      title: tr('Time', '扫描时间'),
+      width: 85,
+      mono: true,
+      render: (r) => <span className="v4-mono text-[12px] text-v4-muted">{r.scannedAt}</span>,
+    },
   ];
 
   return (
-    <PageContainer
-      header={{
-        title: '上架管理工作台',
-        subTitle: `扫描入库商品 SKU，分配仓库库位完成上架（当前 ${pendingTasks.length} 个待上架任务，${locations.length} 个空库位）`,
-        extra: [
-          <Button key="diff" icon={<ExceptionOutlined />} onClick={() => navigate('/inbound/putaway/diff')}>
-            上架差异单
-          </Button>,
-          <Button key="back" icon={<ArrowLeftOutlined />} onClick={() => navigate('/inbound/receiving')}>
-            返回收货列表
-          </Button>,
-        ],
-      }}
-    >
-      <Row gutter={[16, 16]}>
-        {/* Left: Scan + Config */}
-        <Col xs={24} lg={8}>
-          <Card
-            title={<Space><ScanOutlined className="text-wms-accent" /><span>扫码上架</span></Space>}
-            style={{ position: 'sticky', top: 16 }}
+    <div className="flex flex-col gap-5">
+      <V4PageHeader
+        title={tr('Putaway Bench', '上架管理工作台')}
+        subtitle={tr(
+          `Scan received SKUs and assign warehouse bins (${pendingTasks.length} pending tasks · ${locations.length} empty bins)`,
+          `扫描入库商品 SKU，分配仓库库位完成上架（当前 ${pendingTasks.length} 个待上架任务，${locations.length} 个空库位）`,
+        )}
+        extra={
+          <>
+            <button
+              type="button"
+              onClick={() => navigate('/inbound/putaway/diff')}
+              className="v4-btn-ghost"
+            >
+              <IconAlert size={15} />
+              <span>{tr('Putaway Variances', '上架差异单')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/inbound/receiving')}
+              className="v4-btn-ghost"
+            >
+              <IconChevronLeft size={15} />
+              <span>{tr('Receiving Orders', '返回收货列表')}</span>
+            </button>
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="lg:col-span-4 lg:sticky lg:top-4">
+          <V4Card
+            title={
+              <span className="inline-flex items-center gap-2">
+                <IconPda size={18} className="text-v4-primary" />
+                <span>{tr('Scan Putaway', '扫码上架')}</span>
+              </span>
+            }
           >
-            <div className="mb-4 p-3 wms-surface-panel">
+            <div className="mb-4 rounded-[16px] bg-v4-elevated border border-v4-border p-3.5">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-semibold text-wms-ink">快捷上架模式</span>
-                <Button
-                  size="small"
-                  type={quickMode ? 'primary' : 'default'}
+                <span className="text-[13px] font-semibold text-v4-heading">
+                  {tr('Quick Bin Mode', '快捷上架模式')}
+                </span>
+                <button
+                  type="button"
                   onClick={() => setQuickMode(!quickMode)}
+                  className={quickMode ? 'v4-btn-primary h-7 px-3 text-[11.5px]' : 'v4-btn-ghost h-7 px-3 text-[11.5px]'}
                 >
-                  {quickMode ? '已开启' : '开启'}
-                </Button>
+                  {quickMode ? tr('Enabled', '已开启') : tr('Enable', '开启')}
+                </button>
               </div>
               {quickMode && (
                 <Select
                   style={{ width: '100%' }}
-                  placeholder="选择目标库位"
+                  placeholder={tr('Select target bin', '选择目标库位')}
                   onChange={setSelectedLocationId}
                   value={selectedLocationId}
                   showSearch
@@ -387,13 +450,16 @@ const PutawayWorkbench: React.FC = () => {
                 >
                   {locations.map((l) => (
                     <Option key={l.id} value={l.id}>
-                      <EnvironmentOutlined className="mr-1" />{l.code}
+                      <EnvironmentOutlined className="mr-1" />
+                      {l.code}
                     </Option>
                   ))}
                 </Select>
               )}
-              <p className="text-xs text-wms-ink-muted mt-2 mb-0">
-                {quickMode ? '扫码后将自动分配到所选库位' : '开启后可批量分配同一库位'}
+              <p className="text-[11.5px] text-v4-muted mt-2 mb-0">
+                {quickMode
+                  ? tr('Scanned items will auto-assign to the selected bin', '扫码后将自动分配到所选库位')
+                  : tr('Enable to batch-assign scans to a single target bin', '开启后可批量分配同一库位')}
               </p>
             </div>
 
@@ -403,40 +469,35 @@ const PutawayWorkbench: React.FC = () => {
               value={scanValue}
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
-              placeholder="扫描商品 SKU / Enter 确认"
-              prefix={<ScanOutlined className="text-wms-accent" />}
+              placeholder={tr('Scan SKU + Enter', '扫描商品 SKU / Enter 确认')}
+              prefix={<ScanOutlined className="text-v4-primary" />}
               autoFocus
               allowClear
-              className="wms-mono"
+              className="v4-mono"
               style={{ fontSize: 15 }}
             />
 
             {lastStatus !== 'idle' && (
-              <Alert
-                className="mt-3"
-                type={alertMap[lastStatus]}
-                message={lastMsg}
-                showIcon
-              />
+              <Alert className="mt-3" type={alertMap[lastStatus]} message={lastMsg} showIcon />
             )}
 
-            <Divider />
-
-            <Row gutter={16} className="text-center mb-4">
-              <Col span={12}>
-                <Statistic title="已扫任务" value={items.length} valueStyle={{ color: 'var(--wms-accent)', fontSize: 26 }} />
-              </Col>
-              <Col span={12}>
-                <Statistic title="已分配" value={doneCount} valueStyle={{ color: 'var(--wms-status-outbound)', fontSize: 26 }} />
-              </Col>
-            </Row>
+            <div className="my-5 grid grid-cols-2 gap-3">
+              <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
+                <div className="text-[11px] font-medium text-v4-muted">{tr('Staged Tasks', '已扫任务')}</div>
+                <div className="mt-1 v4-mono text-[26px] font-bold text-v4-primary leading-tight">
+                  {items.length}
+                </div>
+              </div>
+              <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
+                <div className="text-[11px] font-medium text-v4-muted">{tr('Assigned', '已分配')}</div>
+                <div className="mt-1 v4-mono text-[26px] font-bold text-v4-green leading-tight">
+                  {doneCount}
+                </div>
+              </div>
+            </div>
 
             {items.length > 0 && (
-              <Progress
-                percent={progress}
-                strokeColor="var(--wms-accent)"
-                className="mb-4"
-              />
+              <Progress percent={progress} strokeColor="var(--primary)" className="mb-4" />
             )}
 
             <Button
@@ -450,64 +511,83 @@ const PutawayWorkbench: React.FC = () => {
               style={{ height: 46 }}
             >
               {doneCount < items.length && items.length > 0
-                ? `还有 ${items.length - doneCount} 件待分配`
-                : `提交上架 (${doneCount} 件)`}
+                ? tr(`${items.length - doneCount} item(s) awaiting bin`, `还有 ${items.length - doneCount} 件待分配`)
+                : tr(`Submit Putaway (${doneCount})`, `提交上架 (${doneCount} 件)`)}
             </Button>
-          </Card>
-        </Col>
+          </V4Card>
+        </div>
 
-        {/* Right: Item List */}
-        <Col xs={24} lg={16}>
-          <Card
+        <div className="lg:col-span-8 flex flex-col gap-4">
+          <V4Card
             title={
-              <Space>
-                <ArrowUpOutlined className="text-wms-accent" />
-                <span>待上架商品</span>
-                <Badge count={items.filter((i) => i.status === 'PENDING').length} color="var(--wms-status-picking)" />
-              </Space>
+              <span className="inline-flex items-center gap-2">
+                <IconWarehouse size={18} className="text-v4-primary" />
+                <span>{tr('Staged Putaway Items', '待上架商品')}</span>
+                {pendingAssignCount > 0 && (
+                  <V4StatusPill
+                    label={`${pendingAssignCount} ${tr('pending', '待分配')}`}
+                    tone="amber"
+                  />
+                )}
+              </span>
             }
             extra={
               items.length > 0 && (
-                <Button type="text" danger size="small" onClick={() => { setItems([]); setLastStatus('idle'); }}>
-                  清空
-                </Button>
+                <button
+                  type="button"
+                  className="v4-btn-danger h-8 px-3 text-[12px]"
+                  onClick={() => {
+                    setItems([]);
+                    setLastStatus('idle');
+                  }}
+                >
+                  {tr('Clear All', '清空')}
+                </button>
               )
             }
           >
             {items.length === 0 ? (
-              <div className="text-center py-16 text-wms-ink-muted">
-                <ArrowUpOutlined style={{ fontSize: 44, opacity: 0.35 }} />
-                <p className="mt-3">
+              <div className="text-center py-16 text-v4-muted">
+                <div className="inline-flex h-14 w-14 items-center justify-center rounded-full bg-v4-elevated text-v4-primary mb-3">
+                  <IconWarehouse size={26} />
+                </div>
+                <p className="m-0 text-[13.5px] font-medium text-v4-ink">
                   {pendingTasks.length === 0
-                    ? '当前无待上架任务，请先完成入库收货'
-                    : `请扫描 SKU 开始上架（${pendingTasks.length} 个待上架）`}
+                    ? tr('No pending putaway tasks — complete receiving first', '当前无待上架任务，请先完成入库收货')
+                    : tr(
+                        `Scan a SKU to begin putaway (${pendingTasks.length} pending)`,
+                        `请扫描 SKU 开始上架（${pendingTasks.length} 个待上架）`,
+                      )}
                 </p>
               </div>
             ) : (
-              <Table
-                dataSource={items}
+              <V4DataTable<PutawayItem>
                 columns={columns}
-                size="small"
+                dataSource={items}
                 rowKey="key"
                 pagination={false}
-                scroll={{ y: 520 }}
-                rowClassName={(r) => (r.status === 'DONE' ? 'wms-row-success' : 'wms-row-warning')}
               />
             )}
-          </Card>
+          </V4Card>
 
-          <Card size="small" className="mt-3">
-            <Space wrap>
-              <Tag color="processing">操作提示</Tag>
-              <span className="text-xs text-wms-ink-secondary">• 仅 EMPTY 状态库位会出现在选择列表</span>
-              <span className="text-xs text-wms-ink-secondary">• “建议库位”由上架策略自动推荐，扫码后自动预填，可点“采用”快速分配</span>
-              <span className="text-xs text-wms-ink-secondary">• 开启快捷模式可批量上架到同一库位</span>
-              <span className="text-xs text-wms-ink-secondary">• 所有商品分配库位后方可提交</span>
-            </Space>
-          </Card>
-        </Col>
-      </Row>
-    </PageContainer>
+          <V4Card className="py-3.5 px-5" noPadding>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-v4-muted">
+              <V4StatusPill label={tr('Tips', '操作提示')} tone="primary" showDot={false} />
+              <span>• {tr('Only EMPTY bins appear in the selector', '仅 EMPTY 状态库位会出现在选择列表')}</span>
+              <span>
+                •{' '}
+                {tr(
+                  'Suggested bins are prefilled automatically from putaway rules',
+                  '“建议库位”由上架策略自动推荐，扫码后自动预填，可点“采用”快速分配',
+                )}
+              </span>
+              <span>• {tr('Enable Quick Mode to stow multiple tasks into one bin', '开启快捷模式可批量上架到同一库位')}</span>
+              <span>• {tr('All items require a target bin before submission', '所有商品分配库位后方可提交')}</span>
+            </div>
+          </V4Card>
+        </div>
+      </div>
+    </div>
   );
 };
 

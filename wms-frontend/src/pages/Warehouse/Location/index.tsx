@@ -1,28 +1,43 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { PageContainer } from '@ant-design/pro-components';
 import {
-  Card,
-  Row,
-  Col,
-  Tag,
-  Tooltip,
-  Select,
-  Badge,
-  Space,
-  Statistic,
   Button,
-  Modal,
-  Empty,
-  Spin,
-  theme,
   Descriptions,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tooltip,
 } from 'antd';
-import { EnvironmentOutlined, ReloadOutlined } from '@ant-design/icons';
+import { EnvironmentOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
+import WarehouseConfigDrawer from './WarehouseConfigDrawer';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  V4Card,
+  V4KpiCard,
+  V4PageHeader,
+  V4Segmented,
+  V4StatusPill,
+  IconAlert,
+  IconDashboard,
+  IconInbound,
+  IconOutbound,
+  IconRefresh,
+  IconTransit,
+  IconWarehouse,
+  type V4Tone,
+} from '../../../components/v4';
 
 type LocationStatus = 'EMPTY' | 'OCCUPIED' | 'RESERVED' | 'DISABLED';
+type StatusFilter = 'ALL' | LocationStatus;
 
 // Mirrors the Prisma Location row returned by GET /locations.
 // zone / row / col / floor are all nullable in the schema and are null on most
@@ -43,47 +58,67 @@ interface WarehouseOpt {
   id: string;
   code: string;
   name: string;
+  address?: string | null;
+  timezone?: string;
+  isActive?: boolean;
 }
 
-const STATUS_TEXT: Record<LocationStatus, string> = {
-  OCCUPIED: '已占用',
-  EMPTY: '空闲',
-  RESERVED: '预留',
-  DISABLED: '停用',
+const STATUS_META: Record<
+  LocationStatus,
+  { tone: V4Tone; en: string; zh: string }
+> = {
+  OCCUPIED: { tone: 'green', en: 'Occupied', zh: '已占用' },
+  EMPTY: { tone: 'neutral', en: 'Empty', zh: '空闲' },
+  RESERVED: { tone: 'amber', en: 'Reserved', zh: '预留' },
+  DISABLED: { tone: 'red', en: 'Disabled', zh: '停用' },
 };
 
-const STATUS_TAG: Record<LocationStatus, string> = {
-  OCCUPIED: 'success',
-  EMPTY: 'default',
-  RESERVED: 'warning',
-  DISABLED: 'default',
+const TILE_STYLE: Record<LocationStatus, React.CSSProperties> = {
+  OCCUPIED: {
+    backgroundColor: 'var(--status-green-bg)',
+    color: 'var(--status-green)',
+    border: '1px solid var(--status-green)',
+  },
+  EMPTY: {
+    backgroundColor: 'var(--bg-elevated)',
+    color: 'var(--text-secondary)',
+    border: '1px solid var(--border-subtle)',
+  },
+  RESERVED: {
+    backgroundColor: 'var(--status-amber-bg)',
+    color: 'var(--status-amber)',
+    border: '1px solid var(--status-amber-dot)',
+  },
+  DISABLED: {
+    backgroundColor: 'var(--status-red-bg)',
+    color: 'var(--status-red)',
+    border: '1px dashed var(--status-red)',
+    opacity: 0.72,
+  },
 };
 
-const UNZONED = '未分区';
+const UNZONED_KEY = '__UNZONED__';
 
 const LocationMap: React.FC = () => {
-  const { token } = theme.useToken();
+  const { tr } = useI18n();
   const canWrite = useCan('location.write'); // PUT /locations/:id — admin only
+  const canManageWarehouses = useCan('warehouse.write'); // POST/PUT /warehouses — SUPER_ADMIN only
 
   const [locations, setLocations] = useState<LocationRow[]>([]);
   const [warehouses, setWarehouses] = useState<WarehouseOpt[]>([]);
-  const [warehouseId, setWarehouseId] = useState<string>();
-  const [status, setStatus] = useState<string>('ALL');
+  const [allWarehouses, setAllWarehouses] = useState<WarehouseOpt[]>([]);
+  const [whDrawerOpen, setWhDrawerOpen] = useState(false);
+  const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
+  const [whModalOpen, setWhModalOpen] = useState(false);
+  const [editingWh, setEditingWh] = useState<WarehouseOpt | null>(null);
+  const [whSaving, setWhSaving] = useState(false);
+  const [whForm] = Form.useForm();
+  const [warehouseId, setWarehouseId] = useState<string>('');
+  const [status, setStatus] = useState<StatusFilter>('ALL');
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<LocationRow | null>(null);
   const [nextStatus, setNextStatus] = useState<LocationStatus>('EMPTY');
   const [saving, setSaving] = useState(false);
-
-  // Status colours follow the active theme so the board tracks the palette.
-  const STATUS_COLOR: Record<LocationStatus, string> = useMemo(
-    () => ({
-      OCCUPIED: token.colorSuccess,
-      EMPTY: token.colorFillSecondary,
-      RESERVED: token.colorWarning,
-      DISABLED: token.colorTextDisabled,
-    }),
-    [token],
-  );
 
   const loadLocations = useCallback(async () => {
     setLoading(true);
@@ -102,12 +137,93 @@ const LocationMap: React.FC = () => {
     }
   }, [warehouseId, status]);
 
+  const loadWarehouses = useCallback(async () => {
+    try {
+      const res: any = await request.get('/warehouses');
+      setWarehouses(res?.data ?? []);
+      if (canManageWarehouses) {
+        const allRes: any = await request.get('/warehouses', {
+          params: { includeInactive: 'true' },
+        });
+        setAllWarehouses(allRes?.data ?? []);
+      }
+    } catch {
+      // handled by interceptor
+    }
+  }, [canManageWarehouses]);
+
   useEffect(() => {
-    request
-      .get('/warehouses')
-      .then((res: any) => setWarehouses(res?.data ?? []))
-      .catch(() => {});
-  }, []);
+    loadWarehouses();
+  }, [loadWarehouses]);
+
+  const notifyWarehousesUpdated = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cherry-wms:warehouses-updated'));
+    }
+  };
+
+  const openCreateWarehouse = () => {
+    setEditingWh(null);
+    whForm.resetFields();
+    whForm.setFieldsValue({ timezone: 'America/Toronto' });
+    setWhModalOpen(true);
+  };
+
+  const openEditWarehouse = (row: WarehouseOpt) => {
+    setEditingWh(row);
+    whForm.setFieldsValue({
+      code: row.code,
+      name: row.name,
+      address: row.address ?? '',
+      timezone: row.timezone ?? 'UTC',
+    });
+    setWhModalOpen(true);
+  };
+
+  const handleSaveWarehouse = async () => {
+    const values = await whForm.validateFields();
+    setWhSaving(true);
+    try {
+      if (editingWh) {
+        await request.put(`/warehouses/${editingWh.id}`, {
+          name: String(values.name).trim(),
+          address: values.address?.trim() || '',
+          timezone: values.timezone?.trim() || 'UTC',
+        });
+        message.success(tr('Warehouse updated', '仓库信息已更新'));
+      } else {
+        await request.post('/warehouses', {
+          code: String(values.code).trim().toUpperCase(),
+          name: String(values.name).trim(),
+          address: values.address?.trim() || undefined,
+          timezone: values.timezone?.trim() || 'UTC',
+        });
+        message.success(tr('Warehouse created', '仓库创建成功'));
+      }
+      setWhModalOpen(false);
+      await loadWarehouses();
+      notifyWarehousesUpdated();
+    } catch {
+      // handled by interceptor
+    } finally {
+      setWhSaving(false);
+    }
+  };
+
+  const handleToggleWarehouse = async (row: WarehouseOpt, isActive: boolean) => {
+    try {
+      await request.put(`/warehouses/${row.id}/status`, { isActive });
+      message.success(
+        isActive
+          ? tr(`Warehouse ${row.code} enabled`, `仓库 ${row.code} 已启用`)
+          : tr(`Warehouse ${row.code} disabled`, `仓库 ${row.code} 已停用`),
+      );
+      await loadWarehouses();
+      notifyWarehousesUpdated();
+    } catch {
+      // handled by interceptor
+    }
+  };
 
   useEffect(() => {
     loadLocations();
@@ -116,7 +232,8 @@ const LocationMap: React.FC = () => {
   // Stats are computed over whatever the current filter returned, so the header
   // always describes the board actually on screen.
   const stats = useMemo(() => {
-    const by = (s: LocationStatus) => locations.filter((l) => l.status === s).length;
+    const by = (s: LocationStatus) =>
+      locations.filter((l) => l.status === s).length;
     const occupied = by('OCCUPIED');
     const reserved = by('RESERVED');
     const usable = locations.filter((l) => l.status !== 'DISABLED').length;
@@ -134,11 +251,15 @@ const LocationMap: React.FC = () => {
   const zones = useMemo(() => {
     const map = new Map<string, LocationRow[]>();
     for (const l of locations) {
-      const key = l.zone || UNZONED;
+      const key = l.zone || UNZONED_KEY;
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(l);
     }
-    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+    return [...map.entries()].sort(([a], [b]) => {
+      if (a === UNZONED_KEY) return 1;
+      if (b === UNZONED_KEY) return -1;
+      return a.localeCompare(b);
+    });
   }, [locations]);
 
   const openDetail = (loc: LocationRow) => {
@@ -151,7 +272,13 @@ const LocationMap: React.FC = () => {
     setSaving(true);
     try {
       await request.put(`/locations/${detail.id}`, { status: nextStatus });
-      message.success(`${detail.code} 状态已更新为${STATUS_TEXT[nextStatus]}`);
+      const meta = STATUS_META[nextStatus];
+      message.success(
+        tr(
+          `${detail.code} status updated to ${meta.en}`,
+          `${detail.code} 状态已更新为${meta.zh}`
+        )
+      );
       setDetail(null);
       loadLocations();
     } catch {
@@ -162,141 +289,222 @@ const LocationMap: React.FC = () => {
   };
 
   return (
-    <PageContainer
-      header={{
-        title: '仓库库位大屏',
-        subTitle: '按库区查看库位使用状态',
-        extra: [
-          <Button key="refresh" icon={<ReloadOutlined />} type="primary" loading={loading} onClick={loadLocations}>
-            刷新
-          </Button>,
-        ],
-      }}
-    >
-      <Row gutter={[16, 16]} className="mb-4">
-        {[
-          { label: '库位总数', value: stats.total },
-          { label: '已占用', value: stats.occupied, color: token.colorSuccess },
-          { label: '空闲', value: stats.empty },
-          { label: '预留', value: stats.reserved, color: token.colorWarning },
-          { label: '停用', value: stats.disabled, color: token.colorTextDisabled },
-          { label: '利用率', value: `${stats.utilRate}%`, color: token.colorPrimary },
-        ].map((s) => (
-          <Col key={s.label} xs={12} sm={8} md={4}>
-            <Card size="small" className="text-center shadow-sm">
-              <Statistic title={s.label} value={s.value} valueStyle={{ color: s.color, fontSize: 22 }} />
-            </Card>
-          </Col>
-        ))}
-      </Row>
-
-      <Card className="mb-4" size="small">
-        <Space wrap>
-          <span className="font-medium text-wms-ink-secondary">仓库：</span>
-          <Select
-            allowClear
-            placeholder="全部仓库"
-            style={{ width: 220 }}
-            value={warehouseId}
-            onChange={setWarehouseId}
-            options={warehouses.map((w) => ({
-              value: w.id,
-              label: `${w.code}${w.name ? ` · ${w.name}` : ''}`,
-            }))}
-          />
-          <span className="ml-4 font-medium text-wms-ink-secondary">状态：</span>
-          <Select
-            value={status}
-            onChange={setStatus}
-            style={{ width: 120 }}
-            options={[
-              { value: 'ALL', label: '全部' },
-              { value: 'OCCUPIED', label: '已占用' },
-              { value: 'EMPTY', label: '空闲' },
-              { value: 'RESERVED', label: '预留' },
-              { value: 'DISABLED', label: '停用' },
-            ]}
-          />
-          <Space className="ml-4" size="middle">
-            <Badge color={STATUS_COLOR.OCCUPIED} text="占用" />
-            <Badge color={STATUS_COLOR.EMPTY} text="空闲" />
-            <Badge color={STATUS_COLOR.RESERVED} text="预留" />
-            <Badge color={STATUS_COLOR.DISABLED} text="停用" />
+    <div className="space-y-5">
+      <V4PageHeader
+        title={tr('Bin Location Map', '仓库库位大屏')}
+        subtitle={tr(
+          'Monitor bin occupancy, reservations, and availability grouped by warehouse zone',
+          '按库区查看库位使用状态'
+        )}
+        extra={
+          <Space>
+            {canManageWarehouses && (
+              <button
+                type="button"
+                onClick={() => {
+                  loadWarehouses();
+                  setWhDrawerOpen(true);
+                }}
+                className="v4-btn-ghost"
+              >
+                <IconWarehouse size={16} />
+                <span>{tr('Manage Warehouses', '仓库管理')}</span>
+              </button>
+            )}
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setConfigDrawerOpen(true)}
+                className="v4-btn-ghost"
+              >
+                <span>{tr('Zones & Bin Types', '分区 / 库位类型')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={loadLocations}
+              disabled={loading}
+              className="v4-btn-primary"
+            >
+              <IconRefresh className={loading ? 'animate-spin' : ''} />
+              <span>{tr('Refresh', '刷新')}</span>
+            </button>
           </Space>
-        </Space>
-      </Card>
+        }
+      />
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
+        <V4KpiCard
+          icon={<IconWarehouse size={21} />}
+          value={stats.total}
+          label={tr('Total Bins', '库位总数')}
+          tone="neutral"
+        />
+        <V4KpiCard
+          icon={<IconInbound size={21} />}
+          value={stats.occupied}
+          label={tr('Occupied', '已占用')}
+          tone="green"
+        />
+        <V4KpiCard
+          icon={<IconOutbound size={21} />}
+          value={stats.empty}
+          label={tr('Empty', '空闲')}
+          tone="chart2"
+        />
+        <V4KpiCard
+          icon={<IconTransit size={21} />}
+          value={stats.reserved}
+          label={tr('Reserved', '预留')}
+          tone="amber"
+        />
+        <V4KpiCard
+          icon={<IconAlert size={21} />}
+          value={stats.disabled}
+          label={tr('Disabled', '停用')}
+          tone="red"
+        />
+        <V4KpiCard
+          icon={<IconDashboard size={21} />}
+          value={`${stats.utilRate}%`}
+          label={tr('Utilization', '利用率')}
+          tone="primary"
+        />
+      </div>
+
+      <V4Card>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <select
+              aria-label={tr('Warehouse', '仓库')}
+              value={warehouseId}
+              onChange={(e) => setWarehouseId(e.target.value)}
+              className="v4-select min-w-[210px]"
+            >
+              <option value="">{tr('All Warehouses', '全部仓库')}</option>
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.code}
+                  {w.name ? ` · ${w.name}` : ''}
+                </option>
+              ))}
+            </select>
+
+            <V4Segmented<StatusFilter>
+              value={status}
+              onChange={setStatus}
+              options={[
+                { value: 'ALL', label: tr('All', '全部') },
+                { value: 'OCCUPIED', label: tr('Occupied', '已占用') },
+                { value: 'EMPTY', label: tr('Empty', '空闲') },
+                { value: 'RESERVED', label: tr('Reserved', '预留') },
+                { value: 'DISABLED', label: tr('Disabled', '停用') },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(Object.keys(STATUS_META) as LocationStatus[]).map((key) => (
+              <V4StatusPill
+                key={key}
+                tone={STATUS_META[key].tone}
+                label={tr(STATUS_META[key].en, STATUS_META[key].zh)}
+              />
+            ))}
+          </div>
+        </div>
+      </V4Card>
 
       <Spin spinning={loading}>
         {zones.length === 0 ? (
-          <Card className="shadow-sm">
-            <Empty description="当前筛选条件下没有库位" />
-          </Card>
+          <V4Card>
+            <Empty
+              description={tr(
+                'No bin locations match the current filter',
+                '当前筛选条件下没有库位'
+              )}
+            />
+          </V4Card>
         ) : (
-          zones.map(([zone, list]) => (
-            <Card
-              key={zone}
-              className="shadow-sm mb-4"
-              title={
-                <Space>
-                  <EnvironmentOutlined style={{ color: token.colorPrimary }} />
-                  <span>{zone === UNZONED ? UNZONED : `${zone} 区`}</span>
-                  <Tag>{list.length}</Tag>
-                </Space>
-              }
-            >
-              <div className="flex flex-wrap gap-2">
-                {list.map((loc) => (
-                  <Tooltip
-                    key={loc.id}
-                    title={
-                      <div>
-                        <div className="font-bold">{loc.code}</div>
-                        <div>状态：{STATUS_TEXT[loc.status]}</div>
-                        {loc.row && <div>排：{loc.row}</div>}
-                        {loc.col != null && <div>列：{loc.col}</div>}
-                      </div>
-                    }
-                  >
-                    <div
-                      onClick={() => openDetail(loc)}
-                      className="wms-mono"
-                      style={{
-                        minWidth: 92,
-                        height: 46,
-                        padding: '0 10px',
-                        borderRadius: token.borderRadius,
-                        backgroundColor: STATUS_COLOR[loc.status],
-                        color: loc.status === 'EMPTY' ? token.colorTextSecondary : 'var(--color-on-primary)',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: 12,
-                        fontWeight: 600,
-                      }}
-                    >
-                      {loc.code}
-                    </div>
-                  </Tooltip>
-                ))}
-              </div>
-            </Card>
-          ))
+          <div className="space-y-4">
+            {zones.map(([zone, list]) => {
+              const zoneTitle =
+                zone === UNZONED_KEY
+                  ? tr('Unzoned', '未分区')
+                  : tr(`Zone ${zone}`, `${zone} 区`);
+              return (
+                <V4Card
+                  key={zone}
+                  title={
+                    <span className="inline-flex items-center gap-2">
+                      <EnvironmentOutlined style={{ color: 'var(--primary)' }} />
+                      <span>{zoneTitle}</span>
+                      <V4StatusPill
+                        tone="primary"
+                        showDot={false}
+                        label={<span className="v4-mono">{list.length}</span>}
+                      />
+                    </span>
+                  }
+                >
+                  <div className="flex flex-wrap gap-2.5">
+                    {list.map((loc) => {
+                      const meta = STATUS_META[loc.status];
+                      return (
+                        <Tooltip
+                          key={loc.id}
+                          title={
+                            <div>
+                              <div className="v4-mono font-bold">{loc.code}</div>
+                              <div>
+                                {tr('Status:', '状态：')} {tr(meta.en, meta.zh)}
+                              </div>
+                              {loc.row && (
+                                <div>
+                                  {tr('Row:', '排：')} {loc.row}
+                                </div>
+                              )}
+                              {loc.col != null && (
+                                <div>
+                                  {tr('Col:', '列：')} {loc.col}
+                                </div>
+                              )}
+                            </div>
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openDetail(loc)}
+                            className="v4-mono flex h-[46px] min-w-[96px] items-center justify-center rounded-[12px] px-3 text-[12px] font-semibold transition-transform hover:-translate-y-0.5 cursor-pointer"
+                            style={TILE_STYLE[loc.status]}
+                          >
+                            {loc.code}
+                          </button>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+                </V4Card>
+              );
+            })}
+          </div>
         )}
       </Spin>
 
       <Modal
         title={
           <Space>
-            <EnvironmentOutlined style={{ color: token.colorPrimary }} />
-            {detail?.code}
+            <EnvironmentOutlined style={{ color: 'var(--primary)' }} />
+            <span className="v4-mono">{detail?.code}</span>
           </Space>
         }
         open={!!detail}
         onCancel={() => setDetail(null)}
         destroyOnHidden
         footer={[
-          <Button key="close" onClick={() => setDetail(null)}>关闭</Button>,
+          <Button key="close" onClick={() => setDetail(null)}>
+            {tr('Close', '关闭')}
+          </Button>,
           <Button
             key="save"
             type="primary"
@@ -304,37 +512,153 @@ const LocationMap: React.FC = () => {
             disabled={!canWrite || nextStatus === detail?.status}
             onClick={saveStatus}
           >
-            保存状态
+            {tr('Save Status', '保存状态')}
           </Button>,
         ]}
       >
         {detail && (
           <Descriptions column={2} size="small" bordered>
-            <Descriptions.Item label="库位编码" span={2}>{detail.code}</Descriptions.Item>
-            <Descriptions.Item label="库区">{detail.zone || '—'}</Descriptions.Item>
-            <Descriptions.Item label="楼层">{detail.floor ?? '—'}</Descriptions.Item>
-            <Descriptions.Item label="排">{detail.row || '—'}</Descriptions.Item>
-            <Descriptions.Item label="列">{detail.col ?? '—'}</Descriptions.Item>
-            <Descriptions.Item label="当前状态" span={2}>
-              <Tag color={STATUS_TAG[detail.status]}>{STATUS_TEXT[detail.status]}</Tag>
+            <Descriptions.Item label={tr('Bin Code', '库位编码')} span={2}>
+              <span className="v4-mono font-semibold text-v4-heading">
+                {detail.code}
+              </span>
             </Descriptions.Item>
-            <Descriptions.Item label="变更为" span={2}>
+            <Descriptions.Item label={tr('Zone', '库区')}>
+              {detail.zone || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Floor', '楼层')}>
+              {detail.floor ?? '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Row', '排')}>
+              {detail.row || '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Column', '列')}>
+              {detail.col ?? '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Current Status', '当前状态')} span={2}>
+              <V4StatusPill
+                tone={STATUS_META[detail.status].tone}
+                label={tr(
+                  STATUS_META[detail.status].en,
+                  STATUS_META[detail.status].zh
+                )}
+              />
+            </Descriptions.Item>
+            <Descriptions.Item label={tr('Change Status', '变更为')} span={2}>
               <Select
                 value={nextStatus}
                 onChange={(v) => setNextStatus(v as LocationStatus)}
                 disabled={!canWrite}
-                style={{ width: 160 }}
-                options={(Object.keys(STATUS_TEXT) as LocationStatus[]).map((s) => ({
-                  value: s,
-                  label: STATUS_TEXT[s],
-                }))}
+                style={{ width: 170 }}
+                options={(Object.keys(STATUS_META) as LocationStatus[]).map(
+                  (s) => ({
+                    value: s,
+                    label: tr(STATUS_META[s].en, STATUS_META[s].zh),
+                  })
+                )}
               />
-              {!canWrite && <span className="ml-3 text-xs text-wms-ink-muted">仅管理员可修改</span>}
+              {!canWrite && (
+                <span className="ml-3 text-[12px] text-v4-muted">
+                  {tr('Admin permission required', '仅管理员可修改')}
+                </span>
+              )}
             </Descriptions.Item>
           </Descriptions>
         )}
       </Modal>
-    </PageContainer>
+
+      <Drawer
+        open={whDrawerOpen}
+        title={tr('Warehouse Configuration', '仓库配置管理')}
+        width={680}
+        onClose={() => setWhDrawerOpen(false)}
+        extra={
+          <Button type="primary" onClick={openCreateWarehouse}>
+            {tr('New Warehouse', '新建仓库')}
+          </Button>
+        }
+      >
+        <Table
+          rowKey="id"
+          size="small"
+          pagination={false}
+          dataSource={allWarehouses}
+          columns={[
+            {
+              title: tr('Code', '仓库编码'),
+              dataIndex: 'code',
+              render: (v: string) => <span className="font-mono font-semibold">{v}</span>,
+            },
+            { title: tr('Name', '仓库名称'), dataIndex: 'name' },
+            {
+              title: tr('Timezone', '时区'),
+              dataIndex: 'timezone',
+              render: (v?: string) => v || 'UTC',
+            },
+            {
+              title: tr('Status', '启用状态'),
+              dataIndex: 'isActive',
+              render: (v: boolean, row: WarehouseOpt) => (
+                <Switch
+                  checked={v !== false}
+                  onChange={(checked) => handleToggleWarehouse(row, checked)}
+                />
+              ),
+            },
+            {
+              title: tr('Action', '操作'),
+              key: 'action',
+              render: (_: unknown, row: WarehouseOpt) => (
+                <Button size="small" onClick={() => openEditWarehouse(row)}>
+                  {tr('Edit', '编辑')}
+                </Button>
+              ),
+            },
+          ]}
+        />
+      </Drawer>
+
+      <Modal
+        open={whModalOpen}
+        title={editingWh ? tr('Edit Warehouse', '编辑仓库') : tr('New Warehouse', '新建仓库')}
+        onCancel={() => setWhModalOpen(false)}
+        onOk={handleSaveWarehouse}
+        confirmLoading={whSaving}
+        okText={tr('Save', '保存')}
+      >
+        <Form form={whForm} layout="vertical">
+          <Form.Item
+            name="code"
+            label={tr('Warehouse Code', '仓库编码')}
+            rules={[{ required: true, message: tr('Code is required', '请输入仓库编码') }]}
+          >
+            <Input disabled={Boolean(editingWh)} placeholder="e.g. CAYYZ9" />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label={tr('Warehouse Name', '仓库名称')}
+            rules={[{ required: true, message: tr('Name is required', '请输入仓库名称') }]}
+          >
+            <Input placeholder={tr('e.g. Toronto East Hub', '如：多伦多东区仓')} />
+          </Form.Item>
+          <Form.Item name="address" label={tr('Address', '仓库地址')}>
+            <Input placeholder={tr('Street, City, Province, Postal Code', '街道、城市、省/州、邮编')} />
+          </Form.Item>
+          <Form.Item name="pickupAddress" label={tr('Default Pickup Address', '默认揽收地址')}>
+            <Input placeholder={tr('Dock / Carrier pickup address (optional)', '月台/承运商默认揽收地址（可选）')} />
+          </Form.Item>
+          <Form.Item name="timezone" label={tr('Timezone (IANA)', '时区')}>
+            <Input placeholder="America/Toronto" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <WarehouseConfigDrawer
+        open={configDrawerOpen}
+        onClose={() => setConfigDrawerOpen(false)}
+        warehouseId={warehouseId || undefined}
+      />
+    </div>
   );
 };
 

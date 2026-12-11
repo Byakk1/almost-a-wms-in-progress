@@ -1,38 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { PageContainer } from '@ant-design/pro-components';
-import {
-  Card,
-  Row,
-  Col,
-  Input,
-  Button,
-  Table,
-  Tag,
-  Alert,
-  Select,
-  Empty,
-  Space,
-  Statistic,
-  Divider,
-  Progress,
-  Popconfirm,
-  theme,
-} from 'antd';
-import {
-  ScanOutlined, CheckCircleOutlined, SaveOutlined,
-  ArrowLeftOutlined, InboxOutlined,
-} from '@ant-design/icons';
+import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Select, Tag } from 'antd';
+import { ScanOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
+import { useI18n } from '../../../i18n';
+import {
+  V4PageHeader,
+  V4Card,
+  V4DataTable,
+  V4StatusPill,
+  IconChevronLeft,
+  IconPda,
+  IconInbound,
+  type V4Column,
+} from '../../../components/v4';
 
-// GET /receiving-orders/:id returns the order with items -> product joined.
 interface ReceivingItem {
   id: string;
   expectedQty: number;
   receivedQty: number;
-  product: { id: string; sku: string; name: string; barcode: string | null };
+  product: { id: string; sku: string; name: string; barcode: string | null; hasSerialNumber?: boolean };
 }
 
 interface ReceivingOrder {
@@ -50,13 +39,12 @@ interface OrderOption {
   customer?: { name: string } | null;
 }
 
-// Only these two states accept a scan (receiving-orders.service.ts#receive).
 const SCANNABLE = ['CHECKING', 'RECEIVING'];
 
 const ReceivingWorkbench: React.FC = () => {
+  const { tr } = useI18n();
   const navigate = useNavigate();
   const scanRef = useRef<any>(null);
-  const { token } = theme.useToken();
   const canReceive = useCan('receiving.receive');
 
   const [options, setOptions] = useState<OrderOption[]>([]);
@@ -67,9 +55,9 @@ const ReceivingWorkbench: React.FC = () => {
   const [lastMsg, setLastMsg] = useState('');
   const busyRef = useRef(false);
   const [completing, setCompleting] = useState(false);
+  const [snTarget, setSnTarget] = useState<ReceivingItem | null>(null);
+  const [snInput, setSnInput] = useState('');
 
-  // The list endpoint filters by a single status, so the scannable queue is the
-  // union of the two states that accept a scan.
   const loadOptions = useCallback(async () => {
     try {
       const results = await Promise.all(
@@ -84,8 +72,6 @@ const ReceivingWorkbench: React.FC = () => {
     }
   }, []);
 
-  // Item quantities are re-read from the server after every scan — receivedQty is
-  // owned by the backend (it enforces the over-receipt guard), never accumulated here.
   const loadOrder = useCallback(async (id: string) => {
     try {
       const res: any = await request.get(`/receiving-orders/${id}`);
@@ -105,8 +91,6 @@ const ReceivingWorkbench: React.FC = () => {
     else setOrder(null);
   }, [orderId, loadOrder]);
 
-  // The scan box is disabled until a receipt is loaded, and focus() on a disabled
-  // input does nothing — so the cursor is placed once the box is actually usable.
   const loadedId = order?.id;
   useEffect(() => {
     if (loadedId) scanRef.current?.focus();
@@ -117,30 +101,32 @@ const ReceivingWorkbench: React.FC = () => {
     if (!v) return;
     if (!order) {
       setLastStatus('error');
-      setLastMsg('请先选择一张收货单');
+      setLastMsg(tr('Please select a receiving order first', '请先选择一张收货单'));
       setScanValue('');
       return;
     }
 
-    // The receive endpoint keys on SKU, so a scanned barcode is resolved to its
-    // SKU against this order's items before the call.
     const hit = order.items.find(
       (i) => i.product.sku === v || (i.product.barcode && i.product.barcode === v),
     );
     if (!hit) {
       setLastStatus('error');
-      setLastMsg(`❌ 该收货单中没有匹配的商品：${v}`);
-      message.error('条码/SKU 不在本收货单内');
+      setLastMsg(tr(`No matching product on this order: ${v}`, `该收货单中没有匹配的商品：${v}`));
+      message.error(tr('Barcode/SKU not on this receiving order', '条码/SKU 不在本收货单内'));
       setScanValue('');
       return;
     }
 
-    // The box stays enabled while a request runs (a scanner gun needs the cursor
-    // back after every scan), so a scan that arrives too early is refused out loud
-    // rather than dropped or sent twice.
+    if (hit.product.hasSerialNumber) {
+      setScanValue('');
+      setSnInput('');
+      setSnTarget(hit);
+      return;
+    }
+
     if (busyRef.current) {
       setLastStatus('error');
-      setLastMsg(`❌ 上一次扫描还在处理，请重新扫描：${v}`);
+      setLastMsg(tr(`Previous scan still processing, please rescan: ${v}`, `上一次扫描还在处理，请重新扫描：${v}`));
       setScanValue('');
       return;
     }
@@ -149,12 +135,39 @@ const ReceivingWorkbench: React.FC = () => {
     try {
       await request.post(`/receiving-orders/${order.id}/receive`, { sku: hit.product.sku, qty: 1 });
       setLastStatus('ok');
-      setLastMsg(`✅ ${hit.product.name}（${hit.product.sku}）+1`);
+      setLastMsg(`${hit.product.name} (${hit.product.sku}) +1`);
       await loadOrder(order.id);
     } catch {
-      // Interceptor already showed the server's reason (e.g. over-receipt).
       setLastStatus('warn');
-      setLastMsg(`⚠️ ${hit.product.sku} 收货未成功，请查看提示`);
+      setLastMsg(tr(`${hit.product.sku} scan failed — check notice`, `${hit.product.sku} 收货未成功，请查看提示`));
+    } finally {
+      busyRef.current = false;
+      scanRef.current?.focus();
+    }
+  };
+
+  const handleSubmitSnReceive = async () => {
+    if (!order || !snTarget) return;
+    const sn = snInput.trim();
+    if (!sn) {
+      message.warning(tr('Please scan or enter a unique serial number', '请扫描或输入唯一序列号'));
+      return;
+    }
+    busyRef.current = true;
+    try {
+      await request.post(`/receiving-orders/${order.id}/receive`, {
+        sku: snTarget.product.sku,
+        qty: 1,
+        serialNos: [sn],
+      });
+      setLastStatus('ok');
+      setLastMsg(`${snTarget.product.sku} +1 (SN: ${sn})`);
+      setSnTarget(null);
+      setSnInput('');
+      await loadOrder(order.id);
+    } catch {
+      setLastStatus('warn');
+      setLastMsg(tr(`SN scan failed for ${snTarget.product.sku}`, `${snTarget.product.sku} 序列号收货失败`));
     } finally {
       busyRef.current = false;
       scanRef.current?.focus();
@@ -166,7 +179,7 @@ const ReceivingWorkbench: React.FC = () => {
     setCompleting(true);
     try {
       await request.post(`/receiving-orders/${order.id}/complete`);
-      message.success(`收货单 ${order.receivingNo} 已完成收货`);
+      message.success(tr(`Receiving order ${order.receivingNo} completed`, `收货单 ${order.receivingNo} 已完成收货`));
       await Promise.all([loadOptions(), loadOrder(order.id)]);
     } catch {
       // request.ts interceptor surfaces errors
@@ -177,23 +190,61 @@ const ReceivingWorkbench: React.FC = () => {
 
   const totalExpected = order?.items.reduce((s, i) => s + i.expectedQty, 0) ?? 0;
   const totalReceived = order?.items.reduce((s, i) => s + i.receivedQty, 0) ?? 0;
-  const allReceived = !!order && order.items.length > 0 && order.items.every((i) => i.receivedQty >= i.expectedQty);
+  const allReceived =
+    !!order && order.items.length > 0 && order.items.every((i) => i.receivedQty >= i.expectedQty);
 
   const alertType: Record<string, 'success' | 'error' | 'warning'> = {
-    ok: 'success', error: 'error', warn: 'warning', idle: 'success',
+    ok: 'success',
+    error: 'error',
+    warn: 'warning',
+    idle: 'success',
   };
 
-  const columns = [
-    { title: 'SKU', dataIndex: ['product', 'sku'], width: 150,
-      render: (v: string) => <code className="wms-mono text-xs bg-wms-sunken border border-wms-border text-wms-ink px-1.5 py-0.5 rounded-[4px]">{v}</code> },
-    { title: '商品名称', dataIndex: ['product', 'name'], ellipsis: true },
-    { title: '条码', dataIndex: ['product', 'barcode'], width: 145, render: (v?: string) => <span className="wms-mono text-wms-ink-secondary">{v || '—'}</span> },
-    { title: '预期', dataIndex: 'expectedQty', width: 70, render: (v: number) => <span className="wms-mono">{v}</span> },
-    { title: '已收', dataIndex: 'receivedQty', width: 70,
-      render: (v: number) => <span className="wms-mono font-semibold text-wms-accent">{v}</span> },
+  const columns: V4Column<ReceivingItem>[] = [
     {
-      title: '进度', width: 150,
-      render: (_: any, r: ReceivingItem) => (
+      key: 'sku',
+      title: 'SKU',
+      width: 155,
+      mono: true,
+      render: (r) => (
+        <code className="v4-mono text-[12px] bg-v4-elevated border border-v4-border text-v4-heading px-2 py-0.5 rounded-[8px]">
+          {r.product.sku}
+        </code>
+      ),
+    },
+    {
+      key: 'name',
+      title: tr('Product', '商品名称'),
+      render: (r) => <span className="font-medium text-v4-ink">{r.product.name}</span>,
+    },
+    {
+      key: 'barcode',
+      title: tr('Barcode', '条码'),
+      width: 145,
+      mono: true,
+      render: (r) => <span className="v4-mono text-[12px] text-v4-muted">{r.product.barcode || '—'}</span>,
+    },
+    {
+      key: 'expectedQty',
+      title: tr('Expected', '预期'),
+      width: 78,
+      align: 'right',
+      mono: true,
+      render: (r) => <span className="v4-mono text-v4-ink">{r.expectedQty}</span>,
+    },
+    {
+      key: 'receivedQty',
+      title: tr('Received', '已收'),
+      width: 78,
+      align: 'right',
+      mono: true,
+      render: (r) => <span className="v4-mono font-bold text-v4-primary">{r.receivedQty}</span>,
+    },
+    {
+      key: 'progress',
+      title: tr('Progress', '进度'),
+      width: 145,
+      render: (r) => (
         <Progress
           percent={r.expectedQty ? Math.round((r.receivedQty / r.expectedQty) * 100) : 0}
           size="small"
@@ -202,42 +253,67 @@ const ReceivingWorkbench: React.FC = () => {
       ),
     },
     {
-      title: '状态', width: 90,
-      render: (_: any, r: ReceivingItem) =>
-        r.receivedQty >= r.expectedQty
-          ? <Tag color="success" icon={<CheckCircleOutlined />}>已收齐</Tag>
-          : <Tag color="processing">待收</Tag>,
+      key: 'status',
+      title: tr('Status', '状态'),
+      width: 105,
+      render: (r) =>
+        r.receivedQty >= r.expectedQty ? (
+          <V4StatusPill label={tr('Complete', '已收齐')} tone="green" />
+        ) : (
+          <V4StatusPill label={tr('Pending', '待收')} tone="primary" />
+        ),
     },
   ];
 
   return (
-    <PageContainer
-      header={{
-        title: '收货操作工作台',
-        subTitle: '选择收货单后扫描商品条码 / SKU，逐件登记入库',
-        extra: [
-          <Button key="back" icon={<ArrowLeftOutlined />} onClick={() => navigate('/inbound/receiving')}>
-            返回列表
-          </Button>,
-        ],
-      }}
-    >
-      <Row gutter={[16, 16]}>
-        <Col xs={24} lg={8}>
-          <Card
-            title={<Space><ScanOutlined style={{ color: token.colorPrimary }} /><span>扫码收货</span></Space>}
-            style={{ position: 'sticky', top: 16 }}
+    <div className="flex flex-col gap-5">
+      <V4PageHeader
+        title={tr('Receiving Bench', '收货操作工作台')}
+        subtitle={tr(
+          'Select a receiving order and scan item barcodes / SKUs unit by unit',
+          '选择收货单后扫描商品条码 / SKU，逐件登记入库',
+        )}
+        extra={
+          <button
+            type="button"
+            onClick={() => navigate('/inbound/receiving')}
+            className="v4-btn-ghost"
           >
-            <div className="mb-3">
-              <div className="text-xs text-wms-ink-secondary mb-1.5 font-medium">收货单（仅验收中 / 收货中可扫描）</div>
+            <IconChevronLeft size={15} />
+            <span>{tr('Back to Orders', '返回列表')}</span>
+          </button>
+        }
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="lg:col-span-4 lg:sticky lg:top-4">
+          <V4Card
+            title={
+              <span className="inline-flex items-center gap-2">
+                <IconPda size={18} className="text-v4-primary" />
+                <span>{tr('Barcode Scanner', '扫码收货')}</span>
+              </span>
+            }
+          >
+            <div className="mb-4">
+              <div className="text-[12px] font-medium text-v4-muted mb-1.5">
+                {tr('Receiving Order (Checking / Receiving only)', '收货单（仅验收中 / 收货中可扫描）')}
+              </div>
               <Select
                 allowClear
                 showSearch
                 optionFilterProp="label"
-                placeholder={options.length ? '选择收货单' : '当前没有可扫描的收货单'}
+                placeholder={
+                  options.length
+                    ? tr('Select receiving order', '选择收货单')
+                    : tr('No scannable receiving orders', '当前没有可扫描的收货单')
+                }
                 style={{ width: '100%' }}
                 value={orderId}
-                onChange={(v) => { setOrderId(v); setLastStatus('idle'); }}
+                onChange={(v) => {
+                  setOrderId(v);
+                  setLastStatus('idle');
+                }}
                 options={options.map((o) => ({
                   value: o.id,
                   label: `${o.receivingNo} · ${o.customer?.name ?? '—'} · ${o.status}`,
@@ -251,50 +327,65 @@ const ReceivingWorkbench: React.FC = () => {
               value={scanValue}
               onChange={(e) => setScanValue(e.target.value)}
               onPressEnter={() => handleScan(scanValue)}
-              placeholder="扫描条码 / SKU 后按 Enter"
-              prefix={<ScanOutlined className="text-wms-accent" />}
+              placeholder={tr('Scan barcode / SKU + Enter', '扫描条码 / SKU 后按 Enter')}
+              prefix={<ScanOutlined className="text-v4-primary" />}
               disabled={!order || !canReceive}
               allowClear
-              className="wms-mono"
+              className="v4-mono"
               style={{ fontSize: 15 }}
             />
+
             {lastStatus !== 'idle' && (
               <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />
             )}
 
-            <Divider />
-            <Row gutter={16} className="text-center">
-              <Col span={12}>
-                <Statistic title="已收件数" value={totalReceived} valueStyle={{ color: token.colorPrimary, fontSize: 26 }} />
-              </Col>
-              <Col span={12}>
-                <Statistic title="预期件数" value={totalExpected} valueStyle={{ fontSize: 26 }} />
-              </Col>
-            </Row>
+            <div className="my-5 grid grid-cols-2 gap-3">
+              <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
+                <div className="text-[11px] font-medium text-v4-muted">{tr('Received Units', '已收件数')}</div>
+                <div className="mt-1 v4-mono text-[26px] font-bold text-v4-primary leading-tight">
+                  {totalReceived}
+                </div>
+              </div>
+              <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
+                <div className="text-[11px] font-medium text-v4-muted">{tr('Expected Units', '预期件数')}</div>
+                <div className="mt-1 v4-mono text-[26px] font-bold text-v4-heading leading-tight">
+                  {totalExpected}
+                </div>
+              </div>
+            </div>
 
             {order && (
-              <div className="mt-3 text-center">
-                <Tag color={order.status === 'RECEIVING' ? 'processing' : 'default'}>{order.status}</Tag>
+              <div className="mb-4 text-center">
+                <V4StatusPill
+                  label={order.status}
+                  tone={order.status === 'RECEIVING' ? 'primary' : 'neutral'}
+                />
               </div>
             )}
 
-            {order && totalReceived > 0 && totalReceived < totalExpected && order.status === 'RECEIVING' && canReceive ? (
+            {order &&
+            totalReceived > 0 &&
+            totalReceived < totalExpected &&
+            order.status === 'RECEIVING' &&
+            canReceive ? (
               <Popconfirm
-                title="尚有商品未收齐，确定按实收数量完成收货并生成上架任务吗？"
-                okText="确认完成"
-                cancelText="继续收货"
+                title={tr(
+                  'Some items are short-received. Complete with actual quantity and generate putaway tasks?',
+                  '尚有商品未收齐，确定按实收数量完成收货并生成上架任务吗？',
+                )}
+                okText={tr('Confirm Complete', '确认完成')}
+                cancelText={tr('Continue Scanning', '继续收货')}
                 onConfirm={handleComplete}
               >
                 <Button
                   type="primary"
                   block
                   size="large"
-                  className="mt-4"
                   icon={<SaveOutlined />}
                   loading={completing}
                   style={{ height: 46 }}
                 >
-                  完成收货（部分实收）
+                  {tr('Complete Receiving (Partial)', '完成收货（部分实收）')}
                 </Button>
               </Popconfirm>
             ) : (
@@ -302,56 +393,103 @@ const ReceivingWorkbench: React.FC = () => {
                 type="primary"
                 block
                 size="large"
-                className="mt-4"
                 icon={<SaveOutlined />}
                 loading={completing}
                 disabled={!order || totalReceived <= 0 || !canReceive || order.status !== 'RECEIVING'}
                 onClick={handleComplete}
                 style={{ height: 46 }}
               >
-                完成收货
+                {tr('Complete Receiving', '完成收货')}
               </Button>
             )}
+
             {order && order.status !== 'RECEIVING' && !allReceived && (
-              <div className="mt-2 text-center text-xs text-wms-ink-muted">
-                {order.status === 'CHECKING' ? '请先至少扫码实收 1 件商品' : '当前状态不可重复完成收货'}
+              <div className="mt-2.5 text-center text-[11.5px] text-v4-muted">
+                {order.status === 'CHECKING'
+                  ? tr('Scan at least 1 unit to begin receiving', '请先至少扫码实收 1 件商品')
+                  : tr('Order already finalized', '当前状态不可重复完成收货')}
               </div>
             )}
             {!canReceive && (
-              <div className="mt-2 text-center text-xs text-wms-ink-muted">当前角色无收货权限</div>
+              <div className="mt-2.5 text-center text-[11.5px] text-v4-muted">
+                {tr('Your role does not have receiving permission', '当前角色无收货权限')}
+              </div>
             )}
-          </Card>
-        </Col>
+          </V4Card>
+        </div>
 
-        <Col xs={24} lg={16}>
-          <Card
+        <div className="lg:col-span-8">
+          <V4Card
             title={
-              <Space>
-                <InboxOutlined style={{ color: token.colorPrimary }} />
-                <span className="wms-mono">{order ? `${order.receivingNo} 商品明细` : '商品明细'}</span>
-                {order && <Tag>{order.items.length} SKU</Tag>}
-              </Space>
+              <span className="inline-flex items-center gap-2">
+                <IconInbound size={18} className="text-v4-primary" />
+                <span className="v4-mono">
+                  {order
+                    ? `${order.receivingNo} · ${tr('Line Items', '商品明细')}`
+                    : tr('Line Items', '商品明细')}
+                </span>
+              </span>
+            }
+            extra={
+              order && (
+                <V4StatusPill
+                  label={`${order.items.length} SKU`}
+                  tone="primary"
+                  showDot={false}
+                />
+              )
             }
           >
             {!order ? (
               <div className="py-16">
-                <Empty description="请选择一张收货单开始扫码" />
+                <Empty description={tr('Select a receiving order to begin scanning', '请选择一张收货单开始扫码')} />
               </div>
             ) : (
-              <Table
-                dataSource={order.items}
+              <V4DataTable<ReceivingItem>
                 columns={columns}
-                size="small"
+                dataSource={order.items}
                 rowKey="id"
                 pagination={false}
-                scroll={{ y: 520 }}
-                rowClassName={(r) => (r.receivedQty >= r.expectedQty ? 'wms-row-success' : '')}
               />
             )}
-          </Card>
-        </Col>
-      </Row>
-    </PageContainer>
+          </V4Card>
+        </div>
+      </div>
+
+      <Modal
+        open={!!snTarget}
+        title={tr(
+          `Serial Number Required — ${snTarget?.product.sku ?? ''}`,
+          `序列号强控收货 — ${snTarget?.product.sku ?? ''}`,
+        )}
+        onCancel={() => {
+          setSnTarget(null);
+          setSnInput('');
+          scanRef.current?.focus();
+        }}
+        onOk={handleSubmitSnReceive}
+        okText={tr('Confirm SN Receive', '确认录入 SN 并收货 +1')}
+      >
+        <div className="space-y-3">
+          <div className="text-[12.5px] text-v4-muted">
+            <Tag color="purple">SN</Tag>
+            {tr(
+              'This SKU enforces unit-level serial tracking. Scan the unique serial number to receive +1 unit.',
+              '该商品已开启序列号全链路强控，请逐件扫描唯一序列号完成收货 +1。',
+            )}
+          </div>
+          <Input
+            autoFocus
+            size="large"
+            value={snInput}
+            onChange={(e) => setSnInput(e.target.value)}
+            onPressEnter={handleSubmitSnReceive}
+            placeholder={tr('Scan unique Serial No...', '请扫描唯一序列号 (SN)…')}
+            className="font-mono"
+          />
+        </div>
+      </Modal>
+    </div>
   );
 };
 
