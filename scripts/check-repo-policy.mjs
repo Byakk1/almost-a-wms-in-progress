@@ -230,7 +230,7 @@ check('ui-design-invariants', () => {
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
   const chromeFiles = [
     'wms-frontend/src/router/routes.tsx',
-    ...walkFiles('wms-frontend/src/layouts/modern', ['.ts', '.tsx']),
+    ...walkFiles('wms-frontend/src/layouts/v4', ['.ts', '.tsx']),
   ];
   for (const rel of chromeFiles) {
     const code = stripComments(read(rel));
@@ -260,6 +260,22 @@ check('customer-role-isolation', () => {
     'wms-backend/src/dashboard/dashboard.controller.ts',
     'wms-backend/src/users/users.controller.ts',
     'wms-backend/src/rate-cards/rate-cards.controller.ts',
+    'wms-backend/src/dock-appointments/dock-appointments.controller.ts',
+    'wms-backend/src/messages/messages.controller.ts',
+    'wms-backend/src/intercepts/intercepts.controller.ts',
+    'wms-backend/src/printing/printing.controller.ts',
+    'wms-backend/src/exports/exports.controller.ts',
+    'wms-backend/src/logistics/logistics.controller.ts',
+    'wms-backend/src/warehouse-config/warehouse-config.controller.ts',
+    'wms-backend/src/serials/serials.controller.ts',
+    'wms-backend/src/unclaimed/unclaimed.controller.ts',
+    'wms-backend/src/master-data/master-data.controller.ts',
+    'wms-backend/src/transit-ops/transit-ops.controller.ts',
+    'wms-backend/src/reports/reports.controller.ts',
+    'wms-backend/src/fba/fba.controller.ts',
+    'wms-backend/src/finance-ops/finance-ops.controller.ts',
+    'wms-backend/src/org-system/announcements.controller.ts',
+    'wms-backend/src/org-system/departments.controller.ts',
   ];
   for (const rel of staffOnlyControllers) {
     const code = stripComments(read(rel));
@@ -356,11 +372,34 @@ check('all-workflow-services-use-state-machine', () => {
     'wms-backend/src/replenishment/replenishment.service.ts',
     'wms-backend/src/wcs/wcs.service.ts',
     'wms-backend/src/common/exception-case.service.ts',
+    'wms-backend/src/dock-appointments/dock-appointments.service.ts',
+    'wms-backend/src/intercepts/intercepts.service.ts',
+    'wms-backend/src/serials/serials.service.ts',
+    'wms-backend/src/unclaimed/unclaimed.service.ts',
+    'wms-backend/src/transit-ops/transit-ops.service.ts',
+    'wms-backend/src/fba/fba-orders.service.ts',
+    'wms-backend/src/fba/fba-transfers.service.ts',
+    'wms-backend/src/finance-ops/receivables.service.ts',
+    'wms-backend/src/org-system/announcements.service.ts',
   ];
   for (const rel of workflowServices) {
     const code = stripComments(read(rel));
     if (!/\bassertTransition\s*\(/.test(code)) {
       throw new Error(`${rel}: stateful workflow service must route status mutations through assertTransition()`);
+    }
+  }
+});
+
+// ── Rule 20 (Phase 0): Collaboration screens must be API-backed, never localStorage mocks ─
+check('no-local-mock-collab-screens', () => {
+  const collabFiles = [
+    'wms-frontend/src/pages/DockCalendar/index.tsx',
+    'wms-frontend/src/pages/Messages/index.tsx',
+  ];
+  for (const rel of collabFiles) {
+    const code = stripComments(read(rel));
+    if (/\blocalStorage\b|INITIAL_EVENTS|INITIAL_THREADS|Local Preview/.test(code)) {
+      throw new Error(`${rel}: collaboration screen must use live backend APIs, not localStorage mock data`);
     }
   }
 });
