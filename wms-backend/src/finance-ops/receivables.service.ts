@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -20,7 +21,7 @@ import {
   ReviewCreditAppDto,
   VerifyPaymentNoticeDto,
 } from './dto/finance-ops.dto';
-import { createWithDocNoRetry } from './doc-sequence.util';
+import { createWithDocNoRetry, nextSequentialDocNo } from './doc-sequence.util';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -162,18 +163,18 @@ export class ReceivablesService {
         throw new BadRequestException('该收款通知已被处理，请刷新页面');
       }
 
-      const cust = await tx.customer.findUniqueOrThrow({ where: { id: notice.customerId } });
-      const before = round2(Number(cust.balance));
-      const after = round2(before + creditedAmount);
-
-      await tx.customer.update({
-        where: { id: cust.id },
-        data: { balance: after },
+      // Atomic balance increment avoids lost updates under concurrent payment/billing mutations.
+      const updatedCustomer = await tx.customer.update({
+        where: { id: notice.customerId },
+        data: { balance: { increment: creditedAmount } },
+        select: { id: true, balance: true },
       });
+      const after = round2(Number(updatedCustomer.balance));
+      const before = round2(after - creditedAmount);
 
       await tx.customerTransaction.create({
         data: {
-          customerId: cust.id,
+          customerId: updatedCustomer.id,
           type: 'topup',
           amount: creditedAmount,
           currency: notice.creditedCurrency,
@@ -188,38 +189,42 @@ export class ReceivablesService {
 
       let fxRecord: { id: string; exchangeNo: string } | null = null;
       if (notice.remitCurrency.toUpperCase() !== notice.creditedCurrency.toUpperCase()) {
-        fxRecord = await createWithDocNoRetry(
-          'FX',
-          async (dayPrefix) => {
-            const last = await tx.currencyExchangeRecord.findFirst({
-              where: { exchangeNo: { startsWith: dayPrefix } },
-              orderBy: { exchangeNo: 'desc' },
-              select: { exchangeNo: true },
-            });
-            return last?.exchangeNo ?? null;
+        // Advisory transaction lock prevents P2002 / 25P02 aborted-tx collisions inside open $transaction.
+        if (typeof tx.$executeRaw === 'function') {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('fx_exchange_no'))`;
+        }
+        const exchangeNo = await nextSequentialDocNo('FX', async (dayPrefix) => {
+          const last = await tx.currencyExchangeRecord.findFirst({
+            where: { exchangeNo: { startsWith: dayPrefix } },
+            orderBy: { exchangeNo: 'desc' },
+            select: { exchangeNo: true },
+          });
+          return last?.exchangeNo ?? null;
+        });
+        fxRecord = await tx.currencyExchangeRecord.create({
+          data: {
+            exchangeNo,
+            customerId: updatedCustomer.id,
+            paymentNoticeId: notice.id,
+            fromCurrency: notice.remitCurrency.toUpperCase(),
+            fromAmount: Number(notice.remitAmount),
+            toCurrency: notice.creditedCurrency.toUpperCase(),
+            toAmount: creditedAmount,
+            exchangeRate: fxRate,
+            operatorId: operatorId || null,
+            remark: `关联收款通知 ${notice.noticeNo}`,
           },
-          (exchangeNo) =>
-            tx.currencyExchangeRecord.create({
-              data: {
-                exchangeNo,
-                customerId: cust.id,
-                paymentNoticeId: notice.id,
-                fromCurrency: notice.remitCurrency.toUpperCase(),
-                fromAmount: Number(notice.remitAmount),
-                toCurrency: notice.creditedCurrency.toUpperCase(),
-                toAmount: creditedAmount,
-                exchangeRate: fxRate,
-                operatorId: operatorId || null,
-                remark: `关联收款通知 ${notice.noticeNo}`,
-              },
-              select: { id: true, exchangeNo: true },
-            }),
-        );
+          select: { id: true, exchangeNo: true },
+        });
       }
 
       let billSettled = false;
       let billSettlementStatus: string | null = null;
       if (shouldSettleBill && notice.billId) {
+        // Row-lock the bill to serialize partial/full settlement against concurrent verifyPaymentNotice() & markPaid().
+        if (typeof tx.$executeRaw === 'function') {
+          await tx.$executeRaw`SELECT id FROM "CustomerBill" WHERE id = ${notice.billId} FOR UPDATE`;
+        }
         const bill = await tx.customerBill.findUnique({ where: { id: notice.billId } });
         if (bill && (bill.status === 'unpaid' || bill.status === 'partially_paid')) {
           const billTotal = round2(Number(bill.amount));
@@ -277,23 +282,31 @@ export class ReceivablesService {
     if (!notice) throw new NotFoundException('收款通知不存在');
     assertTransition(notice.status, 'REJECTED', PAYMENT_NOTICE_TRANSITIONS, '收款通知');
 
-    const updated = await this.prisma.paymentNotice.update({
-      where: { id },
-      data: {
-        status: 'REJECTED',
-        rejectReason: reason.trim(),
-        verifiedBy: operatorId || null,
-        verifiedAt: new Date(),
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.paymentNotice.updateMany({
+        where: { id, status: 'PENDING' },
+        data: {
+          status: 'REJECTED',
+          rejectReason: reason.trim(),
+          verifiedBy: operatorId || null,
+          verifiedAt: new Date(),
+        },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException('该收款通知已被处理，请刷新页面');
+      }
+      await this.opLog.log(
+        {
+          entityType: 'PaymentNotice',
+          entityId: id,
+          action: 'REJECT',
+          afterData: { status: 'REJECTED', rejectReason: reason.trim() },
+          description: `驳回收款通知 ${notice.noticeNo}：${reason.trim()}`,
+        },
+        tx,
+      );
+      return tx.paymentNotice.findUniqueOrThrow({ where: { id } });
     });
-    await this.opLog.log({
-      entityType: 'PaymentNotice',
-      entityId: id,
-      action: 'REJECT',
-      afterData: { status: 'REJECTED', rejectReason: reason.trim() },
-      description: `驳回收款通知 ${notice.noticeNo}：${reason.trim()}`,
-    });
-    return updated;
   }
 
   // ─── Currency Exchange Ledger (M6.6) ─────────────────────────────────
@@ -324,36 +337,39 @@ export class ReceivablesService {
     const toAmount = round2(dto.fromAmount * rate);
 
     return this.prisma.$transaction(async (tx) => {
-      const fx = await createWithDocNoRetry(
-        'FX',
-        async (dayPrefix) => {
-          const last = await tx.currencyExchangeRecord.findFirst({
-            where: { exchangeNo: { startsWith: dayPrefix } },
-            orderBy: { exchangeNo: 'desc' },
-            select: { exchangeNo: true },
-          });
-          return last?.exchangeNo ?? null;
+      if (typeof tx.$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('fx_exchange_no'))`;
+      }
+      const exchangeNo = await nextSequentialDocNo('FX', async (dayPrefix) => {
+        const last = await tx.currencyExchangeRecord.findFirst({
+          where: { exchangeNo: { startsWith: dayPrefix } },
+          orderBy: { exchangeNo: 'desc' },
+          select: { exchangeNo: true },
+        });
+        return last?.exchangeNo ?? null;
+      });
+      const fx = await tx.currencyExchangeRecord.create({
+        data: {
+          exchangeNo,
+          customerId: customer.id,
+          fromCurrency,
+          fromAmount: round2(dto.fromAmount),
+          toCurrency,
+          toAmount,
+          exchangeRate: rate,
+          operatorId: operatorId || null,
+          remark: dto.remark?.trim() || null,
         },
-        (exchangeNo) =>
-          tx.currencyExchangeRecord.create({
-            data: {
-              exchangeNo,
-              customerId: customer.id,
-              fromCurrency,
-              fromAmount: round2(dto.fromAmount),
-              toCurrency,
-              toAmount,
-              exchangeRate: rate,
-              operatorId: operatorId || null,
-              remark: dto.remark?.trim() || null,
-            },
-            include: { customer: { select: { id: true, code: true, name: true } } },
-          }),
-      );
+        include: { customer: { select: { id: true, code: true, name: true } } },
+      });
 
-      const before = round2(Number(customer.balance));
-      const after = round2(before + toAmount);
-      await tx.customer.update({ where: { id: customer.id }, data: { balance: after } });
+      const updatedCust = await tx.customer.update({
+        where: { id: customer.id },
+        data: { balance: { increment: toAmount } },
+        select: { balance: true },
+      });
+      const after = round2(Number(updatedCust.balance));
+      const before = round2(after - toAmount);
       await tx.customerTransaction.create({
         data: {
           customerId: customer.id,
@@ -455,7 +471,12 @@ export class ReceivablesService {
     const existing = await this.prisma.manualCharge.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('手工应收记录不存在');
     assertTransition(existing.status, 'VOID', MANUAL_CHARGE_TRANSITIONS, '手工应收');
-    return this.prisma.manualCharge.update({ where: { id }, data: { status: 'VOID' } });
+    const claimed = await this.prisma.manualCharge.updateMany({
+      where: { id, status: 'PENDING' },
+      data: { status: 'VOID' },
+    });
+    if (claimed.count === 0) throw new ConflictException('该手工应收已入账或已作废，请刷新页面');
+    return this.prisma.manualCharge.findUniqueOrThrow({ where: { id } });
   }
 
   // ─── Credit Limit Applications (M6.7 + /portal) ──────────────────────
@@ -563,8 +584,8 @@ export class ReceivablesService {
     if (!app) throw new NotFoundException('额度申请不存在');
     assertTransition(app.status, 'REJECTED', CREDIT_APP_TRANSITIONS, '额度申请');
 
-    return this.prisma.creditLimitApplication.update({
-      where: { id },
+    const claimed = await this.prisma.creditLimitApplication.updateMany({
+      where: { id, status: 'PENDING' },
       data: {
         status: 'REJECTED',
         reviewedBy: operatorId || null,
@@ -572,6 +593,8 @@ export class ReceivablesService {
         reviewNote: reason.trim(),
       },
     });
+    if (claimed.count === 0) throw new ConflictException('该额度申请已处理，请刷新页面');
+    return this.prisma.creditLimitApplication.findUniqueOrThrow({ where: { id } });
   }
 
   // ─── Storage Fee Query & All-Charge Fee Ledger (M6.7) ────────────────
@@ -640,21 +663,36 @@ export class ReceivablesService {
   }
 
   async queryFeeLedger(params: { customerId?: string; period?: string }) {
+    let dateRange: { gte: Date; lt: Date } | undefined;
+    if (params.period && /^\d{4}-(0[1-9]|1[0-2])$/.test(params.period)) {
+      const [y, m] = params.period.split('-').map(Number);
+      dateRange = { gte: new Date(Date.UTC(y, m - 1, 1)), lt: new Date(Date.UTC(y, m, 1)) };
+    }
+
     const [manual, fba, packaging] = await Promise.all([
       this.prisma.manualCharge.findMany({
-        where: params.customerId ? { customerId: params.customerId } : undefined,
+        where: {
+          ...(params.customerId ? { customerId: params.customerId } : {}),
+          ...(dateRange ? { chargeDate: dateRange } : {}),
+        },
         include: { customer: { select: { code: true, name: true } } },
         orderBy: { chargeDate: 'desc' },
         take: 100,
       }),
       this.prisma.fbaChargeRecord.findMany({
-        where: params.customerId ? { customerId: params.customerId } : undefined,
+        where: {
+          ...(params.customerId ? { customerId: params.customerId } : {}),
+          ...(dateRange ? { chargedAt: dateRange } : {}),
+        },
         include: { customer: { select: { code: true, name: true } } },
         orderBy: { chargedAt: 'desc' },
         take: 100,
       }),
       this.prisma.packagingConsumption.findMany({
-        where: params.customerId ? { customerId: params.customerId } : undefined,
+        where: {
+          ...(params.customerId ? { customerId: params.customerId } : {}),
+          ...(dateRange ? { consumedAt: dateRange } : {}),
+        },
         include: { customer: { select: { code: true, name: true } }, material: { select: { code: true, name: true } } },
         orderBy: { consumedAt: 'desc' },
         take: 100,

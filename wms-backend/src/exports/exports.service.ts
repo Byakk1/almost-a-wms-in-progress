@@ -211,7 +211,7 @@ export class ExportsService {
     const scope = scopedWarehouseId();
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     return this.prisma.exportJob.findMany({
-      where: scope ? { OR: [{ warehouseId: scope }, { warehouseId: null }] } : {},
+      where: scope ? { warehouseId: scope } : {},
       orderBy: { createdAt: 'desc' },
       take: 50,
       select: {
@@ -450,7 +450,7 @@ export class ExportsService {
   async getJobDownload(id: string) {
     const job = await this.prisma.exportJob.findUnique({ where: { id } });
     if (!job) throw new NotFoundException('导出任务不存在');
-    if (job.warehouseId) assertWarehouseAccess(job.warehouseId);
+    assertWarehouseAccess(job.warehouseId);
     if (job.status !== 'COMPLETED' || job.csvContent === null) {
       throw new BadRequestException('导出任务尚未完成或无内容可下载');
     }

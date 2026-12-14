@@ -109,6 +109,7 @@ type Computed = {
     returnOrders: number;
     packagingConsumptions?: number;
   };
+  includedManualChargeIds: string[];
 };
 
 const LABEL: Record<string, string> = {
@@ -231,13 +232,12 @@ export class BillsService {
             include: { items: true },
           });
 
-          // Phase 4: Mark included PENDING manual charges as BILLED against this bill
-          if (tx.manualCharge?.updateMany) {
+          // Phase 4: Mark strictly the ManualCharge IDs included by compute() (respecting warehouse timezone) as BILLED
+          if (tx.manualCharge?.updateMany && c.includedManualChargeIds.length > 0) {
             await tx.manualCharge.updateMany({
               where: {
-                customerId,
+                id: { in: c.includedManualChargeIds },
                 status: 'PENDING',
-                chargeDate: { gte: from, lt: to },
               },
               data: { status: 'BILLED', billId: bill.id },
             });
@@ -245,16 +245,18 @@ export class BillsService {
 
           // The balance is the point of a bill. Posting it here — in the same
           // transaction — is what makes the customer's account reflect what they
-          // owe; previously a "generated" bill moved no money at all.
-          if (c.total > 0) {
+          // owe (or credit back when a net negative credit memo bill is issued).
+          if (c.total !== 0) {
             await tx.customerTransaction.create({
               data: {
-                customerId, type: 'deduction', amount: -c.total,
+                customerId,
+                type: c.total > 0 ? 'deduction' : 'adjustment',
+                amount: -c.total,
                 description: `${period} 月度账单 ${billNo}`,
               },
             });
           }
-          const { before, after } = await this.moveBalance(tx, customerId, c.total > 0 ? -c.total : 0);
+          const { before, after } = await this.moveBalance(tx, customerId, c.total !== 0 ? -c.total : 0);
 
           await this.opLog.log({
             entityType: 'CustomerBill', entityId: bill.id, action: 'GENERATE',
@@ -332,7 +334,7 @@ export class BillsService {
         total: Number(bill.amount),
       };
     }
-    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations);
+    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations, bill.id);
     return {
       isProvisional: c.isProvisional,
       pendingCodes: c.pendingCodes,
@@ -348,7 +350,7 @@ export class BillsService {
       new BadRequestException(`账单 ${bill.billNo} 不是待确认状态，无需 finalize`);
     if (!bill.isProvisional) throw notProvisional();
 
-    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations);
+    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations, bill.id);
 
     if (c.isProvisional) {
       const parts: string[] = [];
@@ -592,6 +594,7 @@ export class BillsService {
     period: string,
     actualsIn: ActualDto[],
     confirmations: ConfirmationCode[],
+    forBillId?: string,
   ): Promise<Computed> {
     const { to, utcFrom, utcTo, queryFrom, queryTo } = this.periodBounds(period);
     // Prices (and tax rates, and surcharge windows) are resolved AS OF the end of
@@ -718,7 +721,9 @@ export class BillsService {
           ? this.prisma.manualCharge.findMany({
               where: {
                 customerId,
-                status: { in: ['PENDING', 'BILLED'] },
+                ...(forBillId
+                  ? { OR: [{ status: 'PENDING' }, { billId: forBillId }] }
+                  : { status: 'PENDING' }),
                 chargeDate: { gte: queryFrom, lt: queryTo },
               },
               include: {
@@ -1039,9 +1044,11 @@ export class BillsService {
     const manualCharges = (rawManualCharges as any[]).filter(
       (m) => localPeriodOf(m.chargeDate, this.resolveEventTz(m.warehouse)) === period,
     );
+    const includedManualChargeIds: string[] = [];
     for (const mc of manualCharges) {
       const amount = round2(Number(mc.amount ?? 0));
       if (amount === 0) continue;
+      includedManualChargeIds.push(mc.id);
       if (mc.taxable && mc.warehouse?.address) {
         const mcDest = parseWarehouseAddress(mc.warehouse.address);
         await fold({
@@ -1179,6 +1186,7 @@ export class BillsService {
         receivingOrders: receipts.length,
         returnOrders: returns.length,
       },
+      includedManualChargeIds,
     };
   }
 

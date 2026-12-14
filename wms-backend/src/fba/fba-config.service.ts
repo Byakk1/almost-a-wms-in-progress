@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { isUniqueViolation } from '../common/doc-no';
 import {
+  assertWarehouseAccess,
   NO_WAREHOUSE_SENTINEL,
   resolveScopedWarehouseForWrite,
   scopedWarehouseId,
@@ -217,11 +218,19 @@ export class FbaConfigService {
     if (dto.fbaOrderId) {
       const ord = await this.prisma.fbaOrder.findUnique({ where: { id: dto.fbaOrderId } });
       if (!ord) throw new NotFoundException('关联的 FBA 订单不存在');
+      assertWarehouseAccess(ord.warehouseId);
+      if (ord.customerId !== dto.customerId) {
+        throw new BadRequestException('关联的 FBA 订单不属于所选客户');
+      }
       warehouseId = ord.warehouseId;
       refNo = refNo || ord.orderNo;
     } else if (dto.fbaTransferId) {
       const tr = await this.prisma.fbaTransfer.findUnique({ where: { id: dto.fbaTransferId } });
       if (!tr) throw new NotFoundException('关联的 FBA 转运单不存在');
+      assertWarehouseAccess(tr.warehouseId);
+      if (tr.customerId !== dto.customerId) {
+        throw new BadRequestException('关联的 FBA 转运单不属于所选客户');
+      }
       warehouseId = tr.warehouseId;
       refNo = refNo || tr.transferNo;
     }

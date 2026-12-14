@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -25,6 +26,14 @@ export class ZoneSchemeEntryDto {
 
   @IsString()
   zone: string;
+}
+
+export class AddZoneSchemeEntriesDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => ZoneSchemeEntryDto)
+  entries: ZoneSchemeEntryDto[];
 }
 
 export class CreateZoneSchemeDto {

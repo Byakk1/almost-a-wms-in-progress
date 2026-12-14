@@ -7,6 +7,11 @@ import { PortalClaimRequestDto } from '../unclaimed/dto/unclaimed.dto';
 import { ReceivablesService } from '../finance-ops/receivables.service';
 import { AnnouncementsService } from '../org-system/announcements.service';
 import { PortalCreditAppDto, PortalPaymentNoticeDto } from '../finance-ops/dto/finance-ops.dto';
+import {
+  PortalCreateOutboundDto,
+  PortalCreateReceivingDto,
+  PortalUploadLabelDto,
+} from './dto/portal.dto';
 
 type PortalReq = { user: { sub: string; customerId: string; email?: string; role?: string } };
 
@@ -141,39 +146,12 @@ export class PortalController {
   }
 
   @Post('receiving-orders')
-  async createReceivingOrder(
-    @Req() req: PortalReq,
-    @Body()
-    body: {
-      warehouseId: string;
-      trackingNo?: string;
-      storageType?: string;
-      items: Array<{ productId: string; expectedQty: number }>;
-    },
-  ) {
+  async createReceivingOrder(@Req() req: PortalReq, @Body() body: PortalCreateReceivingDto) {
     return ok(await this.portal.createReceivingOrder(req.user.customerId, body));
   }
 
   @Post('outbound-orders')
-  async createOutboundOrder(
-    @Req() req: PortalReq,
-    @Body()
-    body: {
-      warehouseId: string;
-      customerRef?: string;
-      carrier?: string;
-      trackingNo?: string;
-      recipientName: string;
-      recipientPhone?: string;
-      recipientCountry?: string;
-      recipientProvince?: string;
-      recipientCity?: string;
-      recipientZip?: string;
-      recipientAddress1?: string;
-      remark?: string;
-      items: Array<{ productId: string; requiredQty: number }>;
-    },
-  ) {
+  async createOutboundOrder(@Req() req: PortalReq, @Body() body: PortalCreateOutboundDto) {
     return ok(await this.portal.createOutboundOrder(req.user.customerId, body));
   }
 
@@ -181,7 +159,7 @@ export class PortalController {
   async uploadOrderLabel(
     @Req() req: PortalReq,
     @Param('id') id: string,
-    @Body() body: { fileName: string; format?: string; contentBase64: string; carrier?: string; trackingNo?: string },
+    @Body() body: PortalUploadLabelDto,
   ) {
     return ok(await this.portal.uploadOrderLabel(req.user.customerId, id, body, req.user.sub));
   }

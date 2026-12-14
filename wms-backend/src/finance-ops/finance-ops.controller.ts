@@ -4,6 +4,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { FinanceTemplatesService } from './finance-templates.service';
 import { ReceivablesService } from './receivables.service';
 import {
+  AddZoneSchemeEntriesDto,
   ApplyWeightTemplateDto,
   AssignPricePackageDto,
   CreateBillTemplateDto,
@@ -47,7 +48,7 @@ export class FinanceOpsController {
 
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post('zone-schemes/:id/entries')
-  async addZoneEntries(@Param('id') id: string, @Body() body: { entries: ZoneSchemeEntryDto[] }) {
+  async addZoneEntries(@Param('id') id: string, @Body() body: AddZoneSchemeEntriesDto) {
     return ok(await this.templates.addZoneSchemeEntries(id, body.entries));
   }
 
