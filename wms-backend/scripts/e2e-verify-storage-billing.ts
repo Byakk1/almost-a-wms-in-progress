@@ -62,18 +62,7 @@ async function wipe(prisma: PrismaService, custIds: string[]) {
   const tasks = await prisma.putawayTask.findMany({ where: { receivingOrderId: { in: receiptIds } }, select: { id: true } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
   const users = await prisma.user.findMany({ where: { email: { in: Object.values(EMAILS) } }, select: { id: true } });
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        {
-          entityId: {
-            in: [...bills, ...receipts, ...tasks, ...cards, ...users].map((r) => r.id),
-          },
-        },
-        { entityType: 'STORAGE_SNAPSHOT', entityId: { lt: '2025-01-01' } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.user.deleteMany({ where: { email: { in: Object.values(EMAILS) } } });
   await prisma.customerBill.deleteMany({ where: { customerId: { in: custIds } } });
   await prisma.customerTransaction.deleteMany({ where: { customerId: { in: custIds } } });
@@ -102,7 +91,7 @@ async function main() {
   const custB = await mkCust(CUST_B);
   const address = 'CA/ON/Test//1 Test Rd///M1M1M1';
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: { address }, create: { code: WH, name: 'Storage E2E Warehouse', address },
+    where: { code: WH }, update: { isActive: false,  address }, create: { isActive: false,  code: WH, name: 'Storage E2E Warehouse', address },
   });
   // 100 × 50 × 40 cm = 0.2 CBM per unit.
   const product = await prisma.product.upsert({
@@ -124,6 +113,10 @@ async function main() {
   const checks: Array<[string, boolean]> = [];
   const push = (n: string, ok: boolean) => checks.push([n, ok]);
   let app: any;
+  const origSnapTz = process.env.SNAPSHOT_TIMEZONE;
+  const origBillTz = process.env.BILLING_TIMEZONE;
+  process.env.SNAPSHOT_TIMEZONE = 'UTC';
+  process.env.BILLING_TIMEZONE = 'UTC';
 
   try {
     await wipe(prisma, custIds);
@@ -392,8 +385,13 @@ async function main() {
     push('H: an operator cannot read the coverage (403)',
       (await http.get('/api/v1/storage-snapshots?period=2024-03').set(auth(opToken))).status === 403);
   } finally {
+    if (origSnapTz === undefined) delete process.env.SNAPSHOT_TIMEZONE;
+    else process.env.SNAPSHOT_TIMEZONE = origSnapTz;
+    if (origBillTz === undefined) delete process.env.BILLING_TIMEZONE;
+    else process.env.BILLING_TIMEZONE = origBillTz;
     if (app) await app.close();
     await wipe(prisma, custIds);
+    await prisma.warehouse.update({ where: { id: wh.id }, data: { isActive: false } });
   }
 
   let allOk = true;

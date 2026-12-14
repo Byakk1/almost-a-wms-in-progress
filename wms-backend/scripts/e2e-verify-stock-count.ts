@@ -54,14 +54,7 @@ async function wipe(prisma: PrismaService) {
   const invIds = invs.map((i) => i.id);
 
   const allEntityIds = [...userIds, ...whIds, ...(cust ? [cust.id] : []), ...prodIds, ...locIds, ...countIds, ...invIds];
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (countIds.length) {
     await prisma.stockCountLine.deleteMany({ where: { stockCountId: { in: countIds } } });

@@ -79,16 +79,7 @@ async function wipe(prisma: PrismaService) {
     ...invIds,
   ];
 
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-        { description: { contains: TAG } },
-        { operatorName: { endsWith: `@${DOMAIN}` } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (whIds.length || cust || prodIds.length) {
     await prisma.inventoryTransaction.deleteMany({
@@ -377,7 +368,7 @@ async function main() {
       .post(`/api/v1/putaway-tasks/diffs/${r10.id}/resolve`)
       .set('Authorization', `Bearer ${waAToken}`)
       .send({ resolution: 'duplicate resolve' });
-    check('P1-02: duplicate resolve rejected (400)', dupResolve.status === 400, `status=${dupResolve.status}`);
+    check('P1-02: duplicate resolve rejected (409 STALE_STATE)', dupResolve.status === 409, `status=${dupResolve.status}`);
 
     const auditRow = await prisma.operationLog.findFirst({
       where: { entityType: 'EXCEPTION_CASE', entityId: r10.id, action: 'PUTAWAY_DIFF_RESOLVE' },

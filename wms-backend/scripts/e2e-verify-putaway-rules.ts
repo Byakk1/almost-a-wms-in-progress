@@ -21,8 +21,8 @@ const WH_CODE = 'WH-PUTRULE-E2E';
 async function seedFixture(prisma: PrismaService) {
   const wh = await prisma.warehouse.upsert({
     where: { code: WH_CODE },
-    update: {},
-    create: { code: WH_CODE, name: 'Putaway-Rule E2E Warehouse' },
+    update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'Putaway-Rule E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: 'CUST-PUTRULE-E2E' },

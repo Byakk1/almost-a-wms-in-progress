@@ -33,9 +33,7 @@ async function wipeDynamic(prisma: PrismaService, custId: string) {
     select: { id: true },
   });
   if (boxes.length) {
-    await prisma.operationLog.deleteMany({
-      where: { entityType: 'BOX', entityId: { in: boxes.map((b) => b.id) } },
-    });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   await prisma.box.deleteMany({ where: { transitOrder: { customerId: custId } } });
   await prisma.transitOrder.deleteMany({ where: { customerId: custId } });
@@ -56,8 +54,8 @@ async function main() {
   await prisma.$connect();
 
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH_CODE }, update: {},
-    create: { code: WH_CODE, name: 'Box E2E Warehouse' },
+    where: { code: WH_CODE }, update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'Box E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE }, update: {},

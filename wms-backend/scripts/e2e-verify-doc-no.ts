@@ -28,9 +28,7 @@ async function wipe(prisma: PrismaService, custId: string) {
   const ids = orders.map((o) => o.id);
   if (ids.length) {
     await prisma.putawayTask.deleteMany({ where: { receivingOrderId: { in: ids } } });
-    await prisma.operationLog.deleteMany({
-      where: { entityType: 'RECEIVING_ORDER', entityId: { in: ids } },
-    });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   await prisma.receivingOrder.deleteMany({ where: { customerId: custId } });
 }
@@ -58,8 +56,8 @@ async function main() {
 
   // ─── Fixture ─────────────────────────────────────────────────────────
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH_CODE }, update: {},
-    create: { code: WH_CODE, name: 'DocNo E2E Warehouse' },
+    where: { code: WH_CODE }, update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'DocNo E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE }, update: {},
@@ -95,7 +93,7 @@ async function main() {
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: b.id } });
   await prisma.receivingOrder.delete({ where: { id: b.id } });
   // Its audit rows go with it: wipe() finds them through the receipt, which is now gone.
-  await prisma.operationLog.deleteMany({ where: { entityType: 'RECEIVING_ORDER', entityId: b.id } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   let collided = false;
   let d: any = null;

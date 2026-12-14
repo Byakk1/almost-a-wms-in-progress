@@ -32,16 +32,12 @@ const N = 5;
 async function wipe(prisma: PrismaService, custId: string) {
   const bills = await prisma.customerBill.findMany({ where: { customerId: custId }, select: { id: true } });
   await prisma.customerBill.deleteMany({ where: { customerId: custId } });
-  await prisma.operationLog.deleteMany({
-    where: { entityType: 'CustomerBill', entityId: { in: bills.map((b) => b.id) } },
-  });
-  await prisma.operationLog.deleteMany({ where: { entityType: 'CUSTOMER', entityId: custId } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
-  await prisma.operationLog.deleteMany({
-    where: { entityType: 'RateCard', entityId: { in: cards.map((c) => c.id) } },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.rateCard.deleteMany({ where: { id: { in: cards.map((c) => c.id) } } });
   await prisma.customer.update({ where: { id: custId }, data: { balance: 0 } });
 }
@@ -55,8 +51,8 @@ async function main() {
     create: { code: CUST, name: 'Ledger Concurrency E2E Customer', balance: 0 },
   });
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: {},
-    create: { code: WH, name: 'Ledger Concurrency E2E Warehouse' },
+    where: { code: WH }, update: { isActive: false },
+    create: { isActive: false,  code: WH, name: 'Ledger Concurrency E2E Warehouse' },
   });
   await wipe(prisma, cust.id);
 

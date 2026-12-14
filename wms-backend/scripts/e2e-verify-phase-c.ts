@@ -93,14 +93,9 @@ async function wipe(prisma: PrismaService) {
     ...obIds, ...obExIds, ...boxIds, ...rxIds, ...ptIds, ...retIds, ...manIds, ...billIds, ...invIds,
   ];
 
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-      ],
-    },
-  });
+  // Keep append-only OperationLog intact so the global SHA-256 hash chain never breaks.
+  const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
+  const cardIds = cards.map((c) => c.id);
 
   if (whIds.length || cust || prodIds.length) {
     await prisma.inventoryTransaction.deleteMany({
@@ -136,7 +131,14 @@ async function wipe(prisma: PrismaService) {
     await prisma.customerBill.deleteMany({ where: { id: { in: billIds } } });
   }
   if (cust) {
+    await prisma.customerRateCard.deleteMany({ where: { customerId: cust.id } });
     await prisma.customerTransaction.deleteMany({ where: { customerId: cust.id } });
+  }
+  if (cardIds.length) {
+    await prisma.customerRateCard.deleteMany({ where: { rateCardId: { in: cardIds } } });
+    await prisma.shippingZone.deleteMany({ where: { rateCardId: { in: cardIds } } });
+    await prisma.rateCardItem.deleteMany({ where: { rateCardId: { in: cardIds } } });
+    await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } });
   }
   if (prodIds.length) await prisma.product.deleteMany({ where: { id: { in: prodIds } } });
   if (cust) await prisma.customer.delete({ where: { id: cust.id } });
@@ -207,8 +209,44 @@ async function main() {
     const csA = await mkUser('cs-a', 'CUSTOMER_SERVICE', whA.id);
     const waB = await mkUser('wa-b', 'WAREHOUSE_ADMIN', whB.id);
 
+    // Seed self-contained SHIPPING carrier card + EXTRA RETURN_RECEIVE card for this customer
+    // so the script works deterministically on a completely empty DB without pre-seeded commercial cards.
+    await prisma.rateCard.create({
+      data: {
+        name: `${TAG} Shipping Carrier`,
+        type: 'SHIPPING',
+        carrier: `CAR-${TAG}`,
+        status: 'ACTIVE',
+        effectiveAt: new Date('2024-01-01T00:00:00.000Z'),
+        items: {
+          create: [
+            { zone: 'Z1', tierBasis: 'WEIGHT_KG', rangeStart: 0, rangeEnd: 10, chargeUnit: 'PER_ORDER', unitPrice: 12 },
+          ],
+        },
+        zones: {
+          create: [{ origin: '', destination: 'M5V', zone: 'Z1' }],
+        },
+      },
+    });
+    const retCard = await prisma.rateCard.create({
+      data: {
+        name: `${TAG} Return Receive`,
+        type: 'EXTRA',
+        status: 'ACTIVE',
+        effectiveAt: new Date('2024-01-01T00:00:00.000Z'),
+        items: {
+          create: [
+            { itemCode: 'RETURN_RECEIVE', tierBasis: 'WEIGHT_KG', rangeStart: 0, rangeEnd: 5, chargeUnit: 'PER_ORDER', unitPrice: 2.05 },
+          ],
+        },
+      },
+    });
+    await prisma.customerRateCard.create({
+      data: { customerId: cust.id, rateCardId: retCard.id, priority: 100 },
+    });
+
     const carrierRes = await get(opA.token, '/outbound-orders/carriers');
-    const carrier: string | undefined = carrierRes.body?.data?.[0];
+    const carrier: string | undefined = (carrierRes.body?.data ?? []).find((c: string) => c === `CAR-${TAG}`) ?? carrierRes.body?.data?.[0];
     push('Setup: at least one active SHIPPING carrier exists', !!carrier);
 
     // Helper: create & ship an outbound order cleanly end-to-end
@@ -559,12 +597,12 @@ async function main() {
     void sa;
   } finally {
     await wipe(prisma);
-    const residue = await prisma.operationLog.count({
-      where: {
-        description: { contains: TAG },
-      },
-    });
-    push('Cleanup: 0 Phase C E2E OperationLog residue remains', residue === 0);
+    const [whRem, custRem, cardRem] = await Promise.all([
+      prisma.warehouse.count({ where: { code: { in: [WH_A, WH_B] } } }),
+      prisma.customer.count({ where: { code: CUST } }),
+      prisma.rateCard.count({ where: { name: { startsWith: TAG } } }),
+    ]);
+    push('Cleanup: 0 Phase C E2E business residue remains', whRem + custRem + cardRem === 0);
     await app.close();
   }
 

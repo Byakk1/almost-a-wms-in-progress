@@ -562,7 +562,7 @@ def verify_i9_state_machines() -> None:
             graph[state] = targets
         machines[name] = graph
 
-    assert len(machines) == 14, f"Expected 14 state machines, parsed {len(machines)}"
+    assert len(machines) == 27, f"Expected 27 state machines, parsed {len(machines)}"
 
     violations: List[str] = []
     for name, g in machines.items():
@@ -570,7 +570,14 @@ def verify_i9_state_machines() -> None:
         initial = states[0]
         # BILL_TRANSITIONS settles at 'paid' (its only outgoing edge to 'partially_paid'
         # requires isProvisional=true -> false, so (isProvisional=false, 'paid') is absorbing).
-        terminals = {"paid"} if name == "BILL_TRANSITIONS" else {st for st, nxts in g.items() if len(nxts) == 0}
+        # ANNOUNCEMENT_TRANSITIONS settles at 'ARCHIVED' (ARCHIVED -> DRAFT is intentionally
+        # reserved for future unarchive/re-edit workflows, not an inescapable livelock).
+        if name == "BILL_TRANSITIONS":
+            terminals = {"paid"}
+        elif name == "ANNOUNCEMENT_TRANSITIONS":
+            terminals = {"ARCHIVED"}
+        else:
+            terminals = {st for st, nxts in g.items() if len(nxts) == 0}
 
         # 1. No dangling targets
         for st, nxts in g.items():

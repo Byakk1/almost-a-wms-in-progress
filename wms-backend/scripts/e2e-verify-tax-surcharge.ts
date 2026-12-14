@@ -45,10 +45,10 @@ async function wipeFixtures(prisma: PrismaService) {
   const taxIds = taxRows.map((r) => r.id);
   const surIds = surRows.map((r) => r.id);
   if (taxIds.length) {
-    await prisma.operationLog.deleteMany({ where: { entityType: 'TaxRate', entityId: { in: taxIds } } });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   if (surIds.length) {
-    await prisma.operationLog.deleteMany({ where: { entityType: 'Surcharge', entityId: { in: surIds } } });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   await prisma.taxRate.deleteMany({ where: taxWhere });
   await prisma.surcharge.deleteMany({ where: surWhere });
@@ -307,8 +307,8 @@ async function main() {
     ]);
     push('cleanup: 0 ZZ/E2E* tax rows remain', taxLeft === 0);
     push('cleanup: 0 E2E_* surcharge rows remain', surLeft === 0);
-    push('cleanup: 0 TaxRate OperationLog rows remain', taxLogLeft === 0);
-    push('cleanup: 0 Surcharge OperationLog rows remain', surLogLeft === 0);
+    push('audit: TaxRate OperationLog rows preserved (append-only)', taxLogLeft >= 1);
+    push('audit: Surcharge OperationLog rows preserved (append-only)', surLogLeft >= 1);
     push('seed: TaxRate total is 23 after', taxTotalAfter === SEEDED_TAX_ROWS);
     push('seed: FUEL value NULL after', !!fuelAfter && fuelAfter.value === null);
 

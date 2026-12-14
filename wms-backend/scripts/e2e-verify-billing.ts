@@ -54,24 +54,14 @@ const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 async function wipe(prisma: PrismaService, custId: string) {
   const bills = await prisma.customerBill.findMany({ where: { customerId: custId }, select: { id: true } });
   await prisma.customerBill.deleteMany({ where: { customerId: custId } });
-  await prisma.operationLog.deleteMany({
-    where: { entityType: 'CustomerBill', entityId: { in: bills.map((b) => b.id) } },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
   const orders = await prisma.outboundOrder.findMany({ where: { customerId: custId }, select: { id: true, orderNo: true } });
   const orderIds = orders.map((o) => o.id);
   const boxes = orderIds.length
     ? await prisma.box.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } })
     : [];
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        { entityType: 'OUTBOUND_ORDER', entityId: { in: orderIds } },
-        ...(boxes.length ? [{ entityType: 'BOX', entityId: { in: boxes.map((b) => b.id) } }] : []),
-        ...(orders.length ? orders.map((o) => ({ entityType: 'BOX', description: { contains: o.orderNo } })) : []),
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   const recv = await prisma.receivingOrder.findMany({ where: { customerId: custId }, select: { id: true } });
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: recv.map((r) => r.id) } } });
@@ -99,8 +89,8 @@ async function main() {
   // The warehouse gets a structured address so INBOUND handling can be taxed at
   // the warehouse's province (ON) — the same slash format the real sites use.
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: { address: 'CA/ON/Test//1 Test Rd///M1M1M1' },
-    create: { code: WH, name: 'Billing E2E Warehouse', address: 'CA/ON/Test//1 Test Rd///M1M1M1' },
+    where: { code: WH }, update: { isActive: false,  address: 'CA/ON/Test//1 Test Rd///M1M1M1' },
+    create: { isActive: false,  code: WH, name: 'Billing E2E Warehouse', address: 'CA/ON/Test//1 Test Rd///M1M1M1' },
   });
   const product = await prisma.product.upsert({
     where: { sku: 'SKU-BILL-E2E' }, update: { weight: 2 },

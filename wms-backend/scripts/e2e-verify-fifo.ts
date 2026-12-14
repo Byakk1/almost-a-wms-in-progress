@@ -44,14 +44,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
   const cardIds = cards.map((c) => c.id);
   // Audit rows have no FK, so nothing else would remove them.
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        { entityId: { in: [...orderIds, ...boxes.map((b) => b.id), ...cardIds] } },
-        ...(orders.length ? orders.map((o) => ({ entityType: 'BOX', description: { contains: o.orderNo } })) : []),
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
@@ -71,8 +64,8 @@ async function main() {
   // ─── Stable fixtures (upserted) ──────────────────────────────────────
   const wh = await prisma.warehouse.upsert({
     where: { code: WH_CODE },
-    update: {},
-    create: { code: WH_CODE, name: 'FIFO E2E Warehouse' },
+    update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'FIFO E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE },

@@ -29,11 +29,9 @@ async function wipe(prisma: PrismaService, custId: string) {
   const boxes = await prisma.box.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } });
   const exceptions = await prisma.outboundException.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
-  await prisma.operationLog.deleteMany({
-    where: { entityId: { in: [...orders, ...boxes, ...exceptions, ...cards].map((r) => r.id) } },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   // Boxes replaced by a re-pack are already gone; their audit rows are found by number.
-  await prisma.operationLog.deleteMany({ where: { entityType: 'BOX', description: { contains: `OB-${TAG}` } } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.outboundException.deleteMany({ where: { outboundOrderId: { in: orderIds } } });
   await prisma.outboundOrder.deleteMany({ where: { id: { in: orderIds } } }); // boxes cascade
   await prisma.rateCard.deleteMany({ where: { id: { in: cards.map((c) => c.id) } } });
@@ -50,7 +48,7 @@ async function main() {
     where: { code: CUST }, update: {}, create: { code: CUST, name: 'Pack Box E2E Customer' },
   });
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: {}, create: { code: WH, name: 'Pack Box E2E Warehouse' },
+    where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Pack Box E2E Warehouse' },
   });
 
   const checks: Array<[string, boolean]> = [];

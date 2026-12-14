@@ -37,9 +37,7 @@ async function wipeFixtures(prisma: PrismaService) {
   });
   const ids = users.map((u) => u.id);
   if (ids.length) {
-    await prisma.operationLog.deleteMany({
-      where: { entityType: 'USER', entityId: { in: ids } },
-    });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   await prisma.user.deleteMany({ where: { email: { endsWith: `@${DOMAIN}` } } });
 }

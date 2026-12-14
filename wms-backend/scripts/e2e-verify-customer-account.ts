@@ -18,9 +18,7 @@ const CUST_CODE = 'CUST-ACCT-E2E';
 
 async function wipe(prisma: PrismaService, custId: string) {
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
-  await prisma.operationLog.deleteMany({
-    where: { entityType: 'CUSTOMER', entityId: custId },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.customer.update({ where: { id: custId }, data: { balance: 0 } });
 }
 

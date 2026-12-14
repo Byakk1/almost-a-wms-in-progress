@@ -44,7 +44,7 @@ async function wipe(prisma: PrismaService, custId: string, whIds: string[]) {
     ...invs.map((i) => i.id),
   ];
 
-  await prisma.operationLog.deleteMany({ where: { entityId: { in: entityIds } } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.inventoryTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.billItem.deleteMany({ where: { billId: { in: bills.map((b) => b.id) } } });
@@ -73,13 +73,13 @@ async function main() {
   });
   const whOn = await prisma.warehouse.upsert({
     where: { code: WH_ON },
-    update: { address: 'CA/ON/Mississauga//100 Test Rd///L5L 5S5' },
-    create: { code: WH_ON, name: 'Step5 ON WH', address: 'CA/ON/Mississauga//100 Test Rd///L5L 5S5' },
+    update: { isActive: false,  address: 'CA/ON/Mississauga//100 Test Rd///L5L 5S5' },
+    create: { isActive: false,  code: WH_ON, name: 'Step5 ON WH', address: 'CA/ON/Mississauga//100 Test Rd///L5L 5S5' },
   });
   const whBc = await prisma.warehouse.upsert({
     where: { code: WH_BC },
-    update: { address: 'CA/BC/Richmond//200 Test Rd///V7A 4X1' },
-    create: { code: WH_BC, name: 'Step5 BC WH', address: 'CA/BC/Richmond//200 Test Rd///V7A 4X1' },
+    update: { isActive: false,  address: 'CA/BC/Richmond//200 Test Rd///V7A 4X1' },
+    create: { isActive: false,  code: WH_BC, name: 'Step5 BC WH', address: 'CA/BC/Richmond//200 Test Rd///V7A 4X1' },
   });
 
   const p1 = await prisma.product.upsert({

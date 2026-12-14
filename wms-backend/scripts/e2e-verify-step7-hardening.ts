@@ -72,16 +72,9 @@ async function wipe(prisma: PrismaService) {
     ? (await prisma.inventory.findMany({ where: { warehouseId: wh.id }, select: { id: true } })).map((i) => i.id)
     : [];
 
-  const allEntityIds = [...userIds, ...custIds, ...prodIds, ...locIds, ...waveIds, ...obIds, ...rxIds, ...ptIds, ...invIds];
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-        { description: { contains: TAG } },
-      ],
-    },
-  });
+  // Keep append-only OperationLog intact so the global SHA-256 hash chain never breaks.
+  const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
+  const cardIds = cards.map((c) => c.id);
 
   if (obIds.length || waveIds.length) {
     await prisma.waveOrder.deleteMany({
@@ -112,6 +105,10 @@ async function wipe(prisma: PrismaService) {
   if (invIds.length) await prisma.inventory.deleteMany({ where: { id: { in: invIds } } });
   if (prodIds.length) await prisma.product.deleteMany({ where: { id: { in: prodIds } } });
   if (locIds.length) await prisma.location.deleteMany({ where: { id: { in: locIds } } });
+  if (cardIds.length) {
+    await prisma.rateCardItem.deleteMany({ where: { rateCardId: { in: cardIds } } });
+    await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } });
+  }
   if (custIds.length) await prisma.customer.deleteMany({ where: { id: { in: custIds } } });
   if (wh) await prisma.warehouse.delete({ where: { id: wh.id } });
   if (userIds.length) await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -341,8 +338,19 @@ async function main() {
     await post(opTok, `/outbound-orders/${ob1Id}/pack`, { sku: SKU_A, qty: 1 });
     await post(opTok, `/outbound-orders/${ob1Id}/complete-packing`, { actualWeightKg: 1.5, lengthCm: 20, widthCm: 15, heightCm: 10 });
 
+    // Seed a self-contained active SHIPPING carrier card so /outbound-orders/carriers
+    // works deterministically even on a brand-new empty DB without commercial rate cards.
+    await prisma.rateCard.create({
+      data: {
+        name: `${TAG} Shipping Carrier`,
+        type: 'SHIPPING',
+        carrier: `CAR-${TAG}`,
+        status: 'ACTIVE',
+        effectiveAt: new Date('2024-01-01T00:00:00.000Z'),
+      },
+    });
     const carriersRes = await get(opTok, '/outbound-orders/carriers');
-    const carrier = (carriersRes.body?.data ?? [])[0] as string;
+    const carrier = ((carriersRes.body?.data ?? []).find((c: string) => c === `CAR-${TAG}`) ?? (carriersRes.body?.data ?? [])[0]) as string;
     const trk = `${TAG}-TRK-001`;
     const shipBurst = await Promise.all(
       [1, 2, 3, 4, 5].map(() => post(opTok, `/outbound-orders/${ob1Id}/ship`, { carrier, trackingNo: trk })),
@@ -400,8 +408,12 @@ async function main() {
     await wipe(prisma);
   }
 
-  const leftoverLogs = await prisma.operationLog.count({ where: { description: { contains: TAG } } });
-  push('Cleanup: 0 Step7 E2E rows remain', leftoverLogs === 0);
+  const [leftoverWh, leftoverCust, leftoverCard] = await Promise.all([
+    prisma.warehouse.count({ where: { code: WH_CODE } }),
+    prisma.customer.count({ where: { code: { in: [CUST_A, CUST_B, CUST_TEMP] } } }),
+    prisma.rateCard.count({ where: { name: { startsWith: TAG } } }),
+  ]);
+  push('Cleanup: 0 Step7 E2E business rows remain', leftoverWh + leftoverCust + leftoverCard === 0);
 
   await app.close();
 

@@ -40,16 +40,12 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   });
   const ids = orders.map((o) => o.id);
   if (ids.length) {
-    await prisma.operationLog.deleteMany({
-      where: { entityType: 'OUTBOUND_ORDER', entityId: { in: ids } },
-    });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
     const exs = await prisma.outboundException.findMany({
       where: { outboundOrderId: { in: ids } }, select: { id: true },
     });
     if (exs.length) {
-      await prisma.operationLog.deleteMany({
-        where: { entityType: 'OUTBOUND_EXCEPTION', entityId: { in: exs.map((e) => e.id) } },
-      });
+      // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
     }
   }
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
@@ -58,7 +54,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
   const cardIds = cards.map((c) => c.id);
-  await prisma.operationLog.deleteMany({ where: { entityId: { in: cardIds } } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } }); // cascades items + zones
 }
 
@@ -72,8 +68,8 @@ async function main() {
   await prisma.$connect();
 
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH_CODE }, update: {},
-    create: { code: WH_CODE, name: 'Pick E2E Warehouse' },
+    where: { code: WH_CODE }, update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'Pick E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE }, update: {},

@@ -38,9 +38,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
   const cardIds = cards.map((c) => c.id);
-  await prisma.operationLog.deleteMany({
-    where: { entityId: { in: [...orderIds, ...exs.map((e) => e.id), ...cardIds] } },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   // WaveOrder → OutboundOrder is RESTRICT; orders cascade items → allocations and exceptions.
   await prisma.waveOrder.deleteMany({ where: { outboundOrderId: { in: orderIds } } });
   await prisma.wave.deleteMany({ where: { warehouseId: whId } });
@@ -72,8 +70,8 @@ async function main() {
   await prisma.$connect();
 
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH_CODE }, update: {},
-    create: { code: WH_CODE, name: 'Pilot Path E2E Warehouse' },
+    where: { code: WH_CODE }, update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'Pilot Path E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE }, update: {},

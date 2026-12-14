@@ -85,15 +85,7 @@ async function wipe(prisma: PrismaService) {
   await prisma.inventorySnapshotRun.deleteMany({ where: { snapshotDate: SNAP_DATE } });
 
   const entityIds = [...userIds, ...custIds, ...prodIds, ...locIds, ...dictIds, ...cardIds, ...invIds, SNAP_DATE_STR];
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(entityIds.length ? [{ entityId: { in: entityIds } }] : []),
-        { description: { contains: TAG } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (custIds.length || prodIds.length || (wh ? true : false)) {
     await prisma.inventoryTransaction.deleteMany({
@@ -147,6 +139,8 @@ async function main() {
 
   const checks: Array<[string, boolean]> = [];
   const push = (name: string, ok: boolean) => checks.push([name, ok]);
+  const origSnapTz = process.env.SNAPSHOT_TIMEZONE;
+  process.env.SNAPSHOT_TIMEZONE = 'UTC';
 
   try {
     // ── Seed fixtures ──────────────────────────────────────────────────
@@ -308,13 +302,14 @@ async function main() {
     push('Adjust: deltaQty=0 returns 400', zeroAdj.status === 400);
 
     // 5-way concurrent decrement of -2 against invBatch1 (availableQty=3) via inventoryId
+    const RUN_KEY = `${TAG}-${Date.now().toString(36)}`;
     const burst = await Promise.all(
       [1, 2, 3, 4, 5].map(() =>
         authPost(whAdmin.token, '/inventory/adjust', {
           inventoryId: invBatch1.id,
           deltaQty: -2,
           reasonCode: 'CYCLE_COUNT',
-          reason: `${TAG} concurrent -2`,
+          reason: `${RUN_KEY} concurrent -2`,
         }),
       ),
     );
@@ -348,7 +343,7 @@ async function main() {
       inventoryId: invBatch2.id,
       deltaQty: 2,
       reasonCode: 'CYCLE_COUNT',
-      reason: `${TAG} target batch2`,
+      reason: `${RUN_KEY} target batch2`,
     });
     const afterB2Updated = await prisma.inventory.findUniqueOrThrow({ where: { id: invBatch2.id } });
     push(
@@ -382,7 +377,7 @@ async function main() {
 
     const filteredOps = await authGet(
       whAdmin.token,
-      `/audit/operations?entityType=INVENTORY&action=ADJUST&keyword=${encodeURIComponent(TAG)}`,
+      `/audit/operations?entityType=INVENTORY&action=ADJUST&keyword=${encodeURIComponent(RUN_KEY)}`,
     );
     push(
       'Audit filter: GET /audit/operations filters by entityType, action, and keyword',
@@ -497,22 +492,24 @@ async function main() {
       snapshotSvc.take(SNAP_DATE),
     );
     const snapLogs = await prisma.operationLog.findMany({
-      where: { entityType: 'STORAGE_SNAPSHOT', entityId: SNAP_DATE_STR, action: 'TAKE' },
+      where: { entityType: 'STORAGE_SNAPSHOT', entityId: SNAP_DATE_STR, action: 'TAKE', operatorId: whAdmin.id },
     });
     push(
       'StorageSnapshot.take writes STORAGE_SNAPSHOT/TAKE audit row with actor',
       snapResult.taken === true && snapLogs.length === 1 && snapLogs[0].operatorId === whAdmin.id,
     );
   } finally {
+    if (origSnapTz === undefined) delete process.env.SNAPSHOT_TIMEZONE;
+    else process.env.SNAPSHOT_TIMEZONE = origSnapTz;
     await wipe(prisma);
   }
 
-  const leakedLogs = await prisma.operationLog.count({
-    where: {
-      OR: [{ description: { contains: TAG } }, { entityId: SNAP_DATE_STR }],
-    },
-  });
-  push('Cleanup: 0 Step6 E2E OperationLog rows remain', leakedLogs === 0);
+  const [leakedWh, leakedCust, leakedSnap] = await Promise.all([
+    prisma.warehouse.count({ where: { code: WH_CODE } }),
+    prisma.customer.count({ where: { code: CUST_CODE } }),
+    prisma.inventorySnapshotRun.count({ where: { snapshotDate: SNAP_DATE } }),
+  ]);
+  push('Cleanup: 0 Step6 E2E business rows remain', leakedWh + leakedCust + leakedSnap === 0);
 
   await app.close();
 

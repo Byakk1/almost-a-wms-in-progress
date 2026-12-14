@@ -51,9 +51,7 @@ async function wipe(prisma: PrismaService) {
   const caseIds = await ids(prisma.exceptionCase.findMany({ where: { createdBy: { endsWith: `@${DOMAIN}` } }, select: { id: true } }));
 
   // Audit rows have no foreign keys, so nothing else would remove them.
-  await prisma.operationLog.deleteMany({
-    where: { OR: [{ entityId: { in: [...userIds, ...caseIds] } }, { operatorId: { in: userIds } }] },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.exceptionCase.deleteMany({ where: { id: { in: caseIds } } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.warehouse.deleteMany({ where: { code: { in: [WH_A, WH_B] } } });
@@ -172,7 +170,7 @@ async function run(prisma: PrismaService) {
   await users.reactivate(finance.id, ADMIN);
   push('E: reactivated — the same token works again (200)', (await status(finance, 'get', '/bills?pageSize=1')) === 200);
   // Its audit rows go first: wipe() finds them through the user row.
-  await prisma.operationLog.deleteMany({ where: { entityType: 'USER', entityId: leaver.id } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.user.delete({ where: { id: leaver.id } });
   push('E: a deleted user is refused (401)', (await status(leaver, 'get', '/auth/me')) === 401);
   push('E: no token → 401, and a string that is not a token → 401',

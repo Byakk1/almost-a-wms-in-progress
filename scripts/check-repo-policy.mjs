@@ -252,32 +252,13 @@ check('additive-ddl-only', () => {
   }
 });
 
-// ── Rule 13: CUSTOMER role locked out of staff-only controllers ────────────────
+// ── Rule 13: CUSTOMER role locked out of ALL non-Portal staff controllers ────────
 check('customer-role-isolation', () => {
-  const staffOnlyControllers = [
-    'wms-backend/src/bills/bills.controller.ts',
-    'wms-backend/src/fee/fee.controller.ts',
-    'wms-backend/src/dashboard/dashboard.controller.ts',
-    'wms-backend/src/users/users.controller.ts',
-    'wms-backend/src/rate-cards/rate-cards.controller.ts',
-    'wms-backend/src/dock-appointments/dock-appointments.controller.ts',
-    'wms-backend/src/messages/messages.controller.ts',
-    'wms-backend/src/intercepts/intercepts.controller.ts',
-    'wms-backend/src/printing/printing.controller.ts',
-    'wms-backend/src/exports/exports.controller.ts',
-    'wms-backend/src/logistics/logistics.controller.ts',
-    'wms-backend/src/warehouse-config/warehouse-config.controller.ts',
-    'wms-backend/src/serials/serials.controller.ts',
-    'wms-backend/src/unclaimed/unclaimed.controller.ts',
-    'wms-backend/src/master-data/master-data.controller.ts',
-    'wms-backend/src/transit-ops/transit-ops.controller.ts',
-    'wms-backend/src/reports/reports.controller.ts',
-    'wms-backend/src/fba/fba.controller.ts',
-    'wms-backend/src/finance-ops/finance-ops.controller.ts',
-    'wms-backend/src/org-system/announcements.controller.ts',
-    'wms-backend/src/org-system/departments.controller.ts',
-  ];
-  for (const rel of staffOnlyControllers) {
+  const controllers = walkFiles('wms-backend/src', ['.controller.ts']).filter(
+    (rel) => rel !== 'wms-backend/src/portal/portal.controller.ts',
+  );
+  assert(controllers.length > 0, 'Expected backend staff controller files');
+  for (const rel of controllers) {
     const code = stripComments(read(rel));
     if (/@Roles\([^)]*'CUSTOMER'[^)]*\)/.test(code)) {
       throw new Error(`${rel}: CUSTOMER role must remain isolated to /portal and not admitted to staff routes`);
@@ -402,6 +383,40 @@ check('no-local-mock-collab-screens', () => {
       throw new Error(`${rel}: collaboration screen must use live backend APIs, not localStorage mock data`);
     }
   }
+});
+
+// ── Rule 21: Single audit & inventory-ledger sink (no direct Prisma writes) ────
+check('single-audit-ledger-sink', () => {
+  const sinks = new Set([
+    'wms-backend/src/common/operation-log.service.ts',
+    'wms-backend/src/common/inventory-transaction.service.ts',
+  ]);
+  const directRe = /\b(operationLog|inventoryTransaction)\s*\.\s*(create|createMany|createManyAndReturn|upsert)\b/;
+  const files = walkFiles('wms-backend/src', ['.ts'], /node_modules|dist|\.spec\.ts$/);
+  for (const rel of files) {
+    if (sinks.has(rel)) continue;
+    const code = stripComments(read(rel));
+    if (directRe.test(code)) {
+      throw new Error(`${rel}: direct operationLog/inventoryTransaction write bypasses audit/ledger sink service`);
+    }
+  }
+});
+
+// ── Rule 22: Backend build entrypoint matches Dockerfile CMD dist/main ─────────
+check('backend-build-entrypoint-parity', () => {
+  const cfg = JSON.parse(read('wms-backend/tsconfig.build.json'));
+  const excl = Array.isArray(cfg.exclude) ? cfg.exclude : [];
+  for (const required of ['scripts', 'prisma', 'prisma.config.ts']) {
+    assert(
+      excl.includes(required),
+      `wms-backend/tsconfig.build.json must exclude "${required}" so nest build emits dist/main.js`,
+    );
+  }
+  const dockerfile = read('wms-backend/Dockerfile');
+  assert(
+    dockerfile.includes('CMD ["node", "dist/main"]'),
+    'wms-backend/Dockerfile must launch dist/main matching tsconfig.build.json',
+  );
 });
 
 if (failures.length > 0) {

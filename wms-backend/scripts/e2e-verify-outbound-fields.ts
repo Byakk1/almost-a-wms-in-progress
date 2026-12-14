@@ -18,8 +18,8 @@ async function main() {
 
   const wh = await prisma.warehouse.upsert({
     where: { code: 'WH-OBF-E2E' },
-    update: { address: '测试仓地址123' },
-    create: { code: 'WH-OBF-E2E', name: 'Outbound-Fields E2E Warehouse', address: '测试仓地址123' },
+    update: { isActive: false,  address: '测试仓地址123' },
+    create: { isActive: false,  code: 'WH-OBF-E2E', name: 'Outbound-Fields E2E Warehouse', address: '测试仓地址123' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: 'CUST-OBF-E2E' },

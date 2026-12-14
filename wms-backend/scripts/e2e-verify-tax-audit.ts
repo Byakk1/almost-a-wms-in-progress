@@ -25,7 +25,7 @@ const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 async function wipe(prisma: PrismaService, custId: string) {
   const bills = await prisma.customerBill.findMany({ where: { customerId: custId }, select: { id: true } });
   await prisma.customerBill.deleteMany({ where: { customerId: custId } });
-  await prisma.operationLog.deleteMany({ where: { entityType: 'CustomerBill', entityId: { in: bills.map((b) => b.id) } } });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
@@ -37,7 +37,7 @@ async function main() {
   const prisma = new PrismaService();
   await prisma.$connect();
   const cust = await prisma.customer.upsert({ where: { code: CUST }, update: {}, create: { code: CUST, name: 'Adversarial Tax E2E', balance: 0 } });
-  const wh = await prisma.warehouse.upsert({ where: { code: WH }, update: {}, create: { code: WH, name: 'Adv E4 WH', address: 'CA/BC/Test//1 Rd///V6B1A1' } });
+  const wh = await prisma.warehouse.upsert({ where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Adv E4 WH', address: 'CA/BC/Test//1 Rd///V6B1A1' } });
   await wipe(prisma, cust.id);
 
   const opLog = new OperationLogService(prisma);
@@ -119,9 +119,10 @@ async function main() {
   // 3 orders of base 14 at 13%: per-event 1.82 ×3 = 5.46 ; whole-month 42×0.13 = 5.46 (same).
   // Choose a base where they differ: use 3 orders in QC at QST 9.975%:
   //   per-event: r2(14×0.09975)=r2(1.3965)=1.40 ×3 = 4.20 ; whole-month: r2(42×0.09975)=r2(4.1895)=4.19
-  await mk('RD1', new Date(Date.UTC(2026, 8, 1)), { recipientProvince: 'QC' });
-  await mk('RD2', new Date(Date.UTC(2026, 8, 2)), { recipientProvince: 'QC' });
-  await mk('RD3', new Date(Date.UTC(2026, 8, 3)), { recipientProvince: 'QC' });
+  // Use noon UTC on days 2–4 so all 3 orders fall inside 2026-09 across every IANA timezone (UTC-12..UTC+14).
+  await mk('RD1', new Date(Date.UTC(2026, 8, 2, 12)), { recipientProvince: 'QC' });
+  await mk('RD2', new Date(Date.UTC(2026, 8, 3, 12)), { recipientProvince: 'QC' });
+  await mk('RD3', new Date(Date.UTC(2026, 8, 4, 12)), { recipientProvince: 'QC' });
   const rd: any = await svc.generateMonthlyBill(cust.id, '2026-09');
   const perEvent = r2(3 * r2(BASE * 0.09975));
   const wholeMonth = r2(3 * BASE * 0.09975);

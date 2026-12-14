@@ -66,13 +66,7 @@ async function wipe(prisma: PrismaService, custId: string, whId: string) {
   const cardIds = await ids(prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } }));
   const userIds = await ids(prisma.user.findMany({ where: { email: { endsWith: `@${DOMAIN}` } }, select: { id: true } }));
 
-  await prisma.operationLog.deleteMany({
-    where: {
-      entityId: {
-        in: [...receiptIds, ...taskIds, ...orderIds, ...exIds, ...waveIds, ...stockIds, ...billIds, ...caseIds, ...transitIds, ...boxIds, ...cardIds, ...userIds, custId],
-      },
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.exceptionCase.deleteMany({ where: { id: { in: caseIds } } });
   await prisma.box.deleteMany({ where: { id: { in: boxIds } } });
   await prisma.transitOrder.deleteMany({ where: { customerId: custId } });
@@ -103,7 +97,7 @@ async function main() {
     where: { code: CUST }, update: {}, create: { code: CUST, name: 'Audit Actor E2E Customer' },
   });
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: {}, create: { code: WH, name: 'Audit Actor E2E Warehouse' },
+    where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Audit Actor E2E Warehouse' },
   });
   const product = await prisma.product.upsert({
     where: { sku: SKU }, update: { customerId: cust.id },

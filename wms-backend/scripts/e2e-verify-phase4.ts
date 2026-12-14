@@ -85,6 +85,7 @@ async function main() {
     return r.json.data.accessToken as string;
   };
 
+  try {
   const adminTok = await login(adminUser.email);
   const finTok = await login(finUser.email);
   const opTok = await login(opUser.email);
@@ -400,9 +401,63 @@ async function main() {
       throw new Error(`Expected all 403, got [${r1.status}, ${r2.status}, ${r3.status}, ${r4.status}, ${r5.status}]`);
     }
   });
+  } finally {
+    // Clean up all Phase 4 fixtures in FK-safe order (keep append-only OperationLog intact).
+    const custIds = [custA.id, custB.id];
+    const userIds = [adminUser.id, finUser.id, opUser.id, portalUserA.id];
+    const orders = await prisma.outboundOrder.findMany({ where: { customerId: { in: custIds } }, select: { id: true } });
+    const orderIds = orders.map((o) => o.id);
+    const rxOrders = await prisma.receivingOrder.findMany({ where: { customerId: { in: custIds } }, select: { id: true } });
+    const rxIds = rxOrders.map((r) => r.id);
+    const bills = await prisma.customerBill.findMany({ where: { customerId: { in: custIds } }, select: { id: true } });
+    const billIds = bills.map((b) => b.id);
+    const cards = await prisma.rateCard.findMany({ where: { name: { contains: tag } }, select: { id: true } });
+    const cardIds = cards.map((c) => c.id);
+
+    await prisma.currencyExchangeRecord.deleteMany({ where: { customerId: { in: custIds } } });
+    await prisma.paymentNotice.deleteMany({ where: { customerId: { in: custIds } } });
+    await prisma.creditLimitApplication.deleteMany({ where: { customerId: { in: custIds } } });
+    await prisma.manualCharge.deleteMany({ where: { customerId: { in: custIds } } });
+    await prisma.freightQuote.deleteMany({ where: { customerId: { in: custIds } } });
+    if (billIds.length) {
+      await prisma.billItem.deleteMany({ where: { billId: { in: billIds } } });
+      await prisma.customerBill.deleteMany({ where: { id: { in: billIds } } });
+    }
+    await prisma.customerTransaction.deleteMany({ where: { customerId: { in: custIds } } });
+    if (orderIds.length) {
+      await prisma.orderLabel.deleteMany({ where: { outboundOrderId: { in: orderIds } } });
+      await prisma.outboundItem.deleteMany({ where: { outboundOrderId: { in: orderIds } } });
+      await prisma.outboundOrder.deleteMany({ where: { id: { in: orderIds } } });
+    }
+    if (rxIds.length) {
+      await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: rxIds } } });
+      await prisma.receivingOrder.deleteMany({ where: { id: { in: rxIds } } });
+    }
+    await prisma.customerRateCard.deleteMany({ where: { customerId: { in: custIds } } });
+    await prisma.pricePackage.deleteMany({ where: { code: `PKG-${tag}` } });
+    await prisma.billTemplate.deleteMany({ where: { code: `BT-${tag}` } });
+    await prisma.surcharge.deleteMany({ where: { carrier: `CAR-${tag}` } });
+    if (cardIds.length) {
+      await prisma.shippingZone.deleteMany({ where: { rateCardId: { in: cardIds } } });
+      await prisma.rateCardItem.deleteMany({ where: { rateCardId: { in: cardIds } } });
+      await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } });
+    }
+    await prisma.zoneSchemeEntry.deleteMany({ where: { scheme: { code: `ZS-${tag}` } } });
+    await prisma.zoneScheme.deleteMany({ where: { code: `ZS-${tag}` } });
+    await prisma.weightBandEntry.deleteMany({ where: { template: { code: `WT-${tag}` } } });
+    await prisma.weightBandTemplate.deleteMany({ where: { code: `WT-${tag}` } });
+    await prisma.announcement.deleteMany({ where: { title: { contains: tag } } });
+    await prisma.product.deleteMany({ where: { id: { in: [skuA.id, skuB.id] } } });
+    await prisma.customer.updateMany({ where: { id: { in: custIds } }, data: { salesOwnerId: null, departmentId: null } });
+    await prisma.refreshToken.deleteMany({ where: { userId: { in: userIds } } });
+    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+    await prisma.customer.deleteMany({ where: { id: { in: custIds } } });
+    await prisma.department.deleteMany({ where: { code: `DEPT-${tag}` } });
+    await prisma.warehouse.deleteMany({ where: { id: wh.id } });
+    await app.close();
+  }
 
   console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
-  await app.close();
   process.exit(failed > 0 ? 1 : 0);
 }
 

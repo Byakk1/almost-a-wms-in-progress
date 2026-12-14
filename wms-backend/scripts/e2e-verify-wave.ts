@@ -41,8 +41,8 @@ async function main() {
   await prisma.$connect();
 
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH_CODE }, update: {},
-    create: { code: WH_CODE, name: 'Wave E2E Warehouse' },
+    where: { code: WH_CODE }, update: { isActive: false },
+    create: { isActive: false,  code: WH_CODE, name: 'Wave E2E Warehouse' },
   });
   const cust = await prisma.customer.upsert({
     where: { code: CUST_CODE }, update: {},

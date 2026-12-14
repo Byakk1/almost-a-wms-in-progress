@@ -36,9 +36,7 @@ async function wipe(prisma: PrismaService) {
   if (ids.length) {
     // items / zones / customer links all cascade on RateCard delete.
     await prisma.rateCard.deleteMany({ where: { id: { in: ids } } });
-    await prisma.operationLog.deleteMany({
-      where: { entityType: 'RateCard', entityId: { in: ids } },
-    });
+    // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   }
   return ids.length;
 }

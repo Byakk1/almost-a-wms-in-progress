@@ -86,16 +86,7 @@ async function wipe(prisma: PrismaService) {
     ...eqIds,
     ...whSubIds,
   ];
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(userIds.length ? [{ operatorId: { in: userIds } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-        { description: { contains: TAG } },
-        { operatorName: { endsWith: `@${DOMAIN}` } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (wh || custIds.length || prodIds.length) {
     await prisma.inventoryTransaction.deleteMany({

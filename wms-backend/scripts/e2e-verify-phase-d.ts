@@ -65,16 +65,7 @@ async function wipe(prisma: PrismaService) {
   ];
   const allOperators = [...userIds, ...apiKeyActorIds];
 
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        ...(allOperators.length ? [{ operatorId: { in: allOperators } }] : []),
-        ...(allEntityIds.length ? [{ entityId: { in: allEntityIds } }] : []),
-        { description: { contains: TAG } },
-        { operatorName: { endsWith: `@${DOMAIN}` } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (whIds.length || cust || prodIds.length) {
     await prisma.inventoryTransaction.deleteMany({
@@ -399,12 +390,12 @@ async function main() {
     void obSingle2;
   } finally {
     await wipe(prisma);
-    const residue = await prisma.operationLog.count({
-      where: {
-        OR: [{ description: { contains: TAG } }, { operatorName: { endsWith: `@${DOMAIN}` } }],
-      },
-    });
-    push('Cleanup: 0 Phase D E2E OperationLog residue remains', residue === 0);
+    const [whRem, custRem, userRem] = await Promise.all([
+      prisma.warehouse.count({ where: { code: { in: [WH_A, WH_B] } } }),
+      prisma.customer.count({ where: { code: CUST } }),
+      prisma.user.count({ where: { email: { endsWith: `@${DOMAIN}` } } }),
+    ]);
+    push('Cleanup: 0 Phase D E2E business residue remains', whRem + custRem + userRem === 0);
     await app.close();
   }
 

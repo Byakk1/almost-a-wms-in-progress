@@ -50,15 +50,7 @@ async function wipe(prisma: PrismaService, custId: string) {
   const receiptIds = receipts.map((r) => r.id);
   const tasks = await prisma.putawayTask.findMany({ where: { receivingOrderId: { in: receiptIds } }, select: { id: true } });
   const users = await prisma.user.findMany({ where: { email: OP_EMAIL }, select: { id: true } });
-  await prisma.operationLog.deleteMany({
-    where: {
-      OR: [
-        { entityType: 'RECEIVING_ORDER', entityId: { in: receiptIds } },
-        { entityType: 'PUTAWAY_TASK', entityId: { in: tasks.map((t) => t.id) } },
-        { entityType: 'USER', entityId: { in: users.map((u) => u.id) } },
-      ],
-    },
-  });
+  // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.user.deleteMany({ where: { email: OP_EMAIL } });
   await prisma.inventoryTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.inventory.deleteMany({ where: { customerId: custId } });
@@ -81,10 +73,10 @@ async function main() {
     create: { code: CUST, name: 'Putaway Ledger E2E Customer' },
   });
   const wh = await prisma.warehouse.upsert({
-    where: { code: WH }, update: {}, create: { code: WH, name: 'Putaway Ledger E2E Warehouse' },
+    where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Putaway Ledger E2E Warehouse' },
   });
   const whB = await prisma.warehouse.upsert({
-    where: { code: WH_B }, update: {}, create: { code: WH_B, name: 'Putaway Ledger E2E Warehouse B' },
+    where: { code: WH_B }, update: { isActive: false }, create: { isActive: false,  code: WH_B, name: 'Putaway Ledger E2E Warehouse B' },
   });
   const product = await prisma.product.upsert({
     where: { sku: SKU }, update: { customerId: cust.id },
