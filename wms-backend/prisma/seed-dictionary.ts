@@ -103,6 +103,27 @@ const items: Item[] = [
   { category: 'CURRENCY', code: 'JPY', label: 'JPY - 日元', labelEn: 'JPY', sortOrder: 5 },
   { category: 'CURRENCY', code: 'CAD', label: 'CAD - 加元', labelEn: 'CAD', sortOrder: 6 },
   { category: 'CURRENCY', code: 'AUD', label: 'AUD - 澳元', labelEn: 'AUD', sortOrder: 7 },
+
+  // ── 异常类型 (EXCEPTION_TYPE) ──
+  { category: 'EXCEPTION_TYPE', code: 'SHORT_PICK', label: '拣货短缺', labelEn: 'Short Pick', sortOrder: 1 },
+  { category: 'EXCEPTION_TYPE', code: 'DAMAGE', label: '货物破损', labelEn: 'Damage', sortOrder: 2 },
+  { category: 'EXCEPTION_TYPE', code: 'QUANTITY_MISMATCH', label: '数量不符', labelEn: 'Quantity Mismatch', sortOrder: 3 },
+  { category: 'EXCEPTION_TYPE', code: 'WRONG_ITEM', label: '错误商品', labelEn: 'Wrong Item', sortOrder: 4 },
+  { category: 'EXCEPTION_TYPE', code: 'MISSING_ITEM', label: '缺少商品', labelEn: 'Missing Item', sortOrder: 5 },
+  { category: 'EXCEPTION_TYPE', code: 'EXPIRED', label: '过期商品', labelEn: 'Expired', sortOrder: 6 },
+  { category: 'EXCEPTION_TYPE', code: 'OTHER', label: '其他', labelEn: 'Other', sortOrder: 7 },
+
+  // ── 库存状态 (INVENTORY_STATUS) ──
+  { category: 'INVENTORY_STATUS', code: 'PENDING_CHECK', label: '待检', labelEn: 'Pending Check', sortOrder: 1 },
+  { category: 'INVENTORY_STATUS', code: 'QUALIFIED', label: '合格', labelEn: 'Qualified', sortOrder: 2 },
+  { category: 'INVENTORY_STATUS', code: 'FROZEN', label: '冻结', labelEn: 'Frozen', sortOrder: 3 },
+  { category: 'INVENTORY_STATUS', code: 'DAMAGED', label: '残品', labelEn: 'Damaged', sortOrder: 4 },
+
+  // ── 异常严重程度 (EXCEPTION_SEVERITY) ──
+  { category: 'EXCEPTION_SEVERITY', code: 'LOW', label: '低', labelEn: 'Low', sortOrder: 1 },
+  { category: 'EXCEPTION_SEVERITY', code: 'MEDIUM', label: '中', labelEn: 'Medium', sortOrder: 2 },
+  { category: 'EXCEPTION_SEVERITY', code: 'HIGH', label: '高', labelEn: 'High', sortOrder: 3 },
+  { category: 'EXCEPTION_SEVERITY', code: 'CRITICAL', label: '紧急', labelEn: 'Critical', sortOrder: 4 },
 ];
 
 async function main() {

@@ -253,23 +253,23 @@ BEGIN
 END $$;
 
 -- Baseline Amazon FC Addresses (7 popular hubs across CA / US / GB / DE / AU)
-INSERT INTO "FbaFcAddress" ("id", "fcCode", "countryCode", "provinceState", "city", "postalCode", "addressLine1", "region")
+INSERT INTO "FbaFcAddress" ("id", "fcCode", "countryCode", "provinceState", "city", "postalCode", "addressLine1", "region", "updatedAt")
 VALUES
-  ('fc_yyz4', 'YYZ4', 'CA', 'ON', 'Brampton', 'L6Y 5Z4', '8050 Heritage Rd', 'NA'),
-  ('fc_yvr2', 'YVR2', 'CA', 'BC', 'Delta', 'V4M 0A6', '450 Derwent Pl', 'NA'),
-  ('fc_ont8', 'ONT8', 'US', 'CA', 'Moreno Valley', '92551', '24300 Nandina Ave', 'NA'),
-  ('fc_lax9', 'LAX9', 'US', 'CA', 'Fontana', '92337', '11263 Oleander Ave', 'NA'),
-  ('fc_lba4', 'LBA4', 'GB', 'SYK', 'Doncaster', 'DN11 0BG', 'Unit 1, IPort Ave', 'EU'),
-  ('fc_dtm2', 'DTM2', 'DE', 'NW', 'Dortmund', '44145', 'Kaltbandstrasse 4', 'EU'),
-  ('fc_bwu2', 'BWU2', 'AU', 'NSW', 'Kemps Creek', '2178', '1049 Mamre Rd', 'APAC')
+  ('fc_yyz4', 'YYZ4', 'CA', 'ON', 'Brampton', 'L6Y 5Z4', '8050 Heritage Rd', 'NA', NOW()),
+  ('fc_yvr2', 'YVR2', 'CA', 'BC', 'Delta', 'V4M 0A6', '450 Derwent Pl', 'NA', NOW()),
+  ('fc_ont8', 'ONT8', 'US', 'CA', 'Moreno Valley', '92551', '24300 Nandina Ave', 'NA', NOW()),
+  ('fc_lax9', 'LAX9', 'US', 'CA', 'Fontana', '92337', '11263 Oleander Ave', 'NA', NOW()),
+  ('fc_lba4', 'LBA4', 'GB', 'SYK', 'Doncaster', 'DN11 0BG', 'Unit 1, IPort Ave', 'EU', NOW()),
+  ('fc_dtm2', 'DTM2', 'DE', 'NW', 'Dortmund', '44145', 'Kaltbandstrasse 4', 'EU', NOW()),
+  ('fc_bwu2', 'BWU2', 'AU', 'NSW', 'Kemps Creek', '2178', '1049 Mamre Rd', 'APAC', NOW())
 ON CONFLICT ("fcCode") DO NOTHING;
 
 -- Baseline FBA VAS Fee Rules
-INSERT INTO "FbaFeeRule" ("id", "code", "name", "feeCategory", "unitType", "unitPrice", "currency")
+INSERT INTO "FbaFeeRule" ("id", "code", "name", "feeCategory", "unitType", "unitPrice", "currency", "updatedAt")
 VALUES
-  ('fbafee_fnsku', 'FBA-LABEL-FNSKU', 'FNSKU 商品换标贴标费', 'LABEL_FNSKU', 'PER_UNIT', 0.45, 'CAD'),
-  ('fbafee_carton', 'FBA-LABEL-CARTON', 'Amazon 外箱箱唛贴标费', 'LABEL_CARTON', 'PER_BOX', 1.20, 'CAD'),
-  ('fbafee_remeasure', 'FBA-REMEASURE', 'FBA 装箱称重与复核重测费', 'REMEASURE', 'PER_BOX', 2.00, 'CAD'),
-  ('fbafee_pallet', 'FBA-PALLETIZE', '打托盘与缠绕膜加固费', 'PALLETIZE', 'PER_PALLET', 28.00, 'CAD'),
-  ('fbafee_teamlift', 'FBA-TEAM-LIFT', '超重箱 Team Lift 警示标贴费', 'OTHER', 'PER_BOX', 1.50, 'CAD')
+  ('fbafee_fnsku', 'FBA-LABEL-FNSKU', 'FNSKU 商品换标贴标费', 'LABEL_FNSKU', 'PER_UNIT', 0.45, 'CAD', NOW()),
+  ('fbafee_carton', 'FBA-LABEL-CARTON', 'Amazon 外箱箱唛贴标费', 'LABEL_CARTON', 'PER_BOX', 1.20, 'CAD', NOW()),
+  ('fbafee_remeasure', 'FBA-REMEASURE', 'FBA 装箱称重与复核重测费', 'REMEASURE', 'PER_BOX', 2.00, 'CAD', NOW()),
+  ('fbafee_pallet', 'FBA-PALLETIZE', '打托盘与缠绕膜加固费', 'PALLETIZE', 'PER_PALLET', 28.00, 'CAD', NOW()),
+  ('fbafee_teamlift', 'FBA-TEAM-LIFT', '超重箱 Team Lift 警示标贴费', 'OTHER', 'PER_BOX', 1.50, 'CAD', NOW())
 ON CONFLICT ("code") DO NOTHING;

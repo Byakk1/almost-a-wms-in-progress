@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 
 /**
  * P2-09: Read-only schema parity check between live DB (DATABASE_URL or DATABASE_URL_TEST)
- * and prisma/schema.prisma using `prisma migrate diff --exit-code`.
+ * and prisma/schema.prisma using Prisma 7 `prisma migrate diff --exit-code`.
  * Usage:
  *   npx ts-node scripts/check-schema-parity.ts           # checks DATABASE_URL_TEST (safe default)
  *   npx ts-node scripts/check-schema-parity.ts --prod    # checks DATABASE_URL
@@ -17,19 +17,25 @@ if (!url) {
 }
 
 try {
+  // Invoke the local Prisma CLI entrypoint directly with Node (no shell: true, no DEP0190,
+  // and consistent across Windows, Linux, and macOS).
+  const prismaCli = require.resolve('prisma/build/index.js');
   const out = execFileSync(
-    process.platform === 'win32' ? 'npx.cmd' : 'npx',
+    process.execPath,
     [
-      'prisma',
+      prismaCli,
       'migrate',
       'diff',
-      '--from-url',
-      url,
-      '--to-schema-datamodel',
+      '--from-config-datasource',
+      '--to-schema',
       'prisma/schema.prisma',
       '--exit-code',
     ],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      encoding: 'utf8',
+      env: { ...process.env, DATABASE_URL: url },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
   );
   console.log(`SCHEMA_PARITY (${envKey}): OK — zero drift`);
   if (out.trim()) console.log(out.trim());

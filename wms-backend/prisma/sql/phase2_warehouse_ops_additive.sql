@@ -383,22 +383,22 @@ BEGIN
 END $$;
 
 -- 18. Seed baseline multi-country master data idempotently
-INSERT INTO "Country" ("id", "code", "iso3", "nameZh", "nameEn", "defaultCurrency", "postalRegex", "region")
+INSERT INTO "Country" ("id", "code", "iso3", "nameZh", "nameEn", "defaultCurrency", "postalRegex", "region", "updatedAt")
 VALUES
-  ('cntry_ca', 'CA', 'CAN', '加拿大', 'Canada', 'CAD', '^[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d$', 'NA'),
-  ('cntry_us', 'US', 'USA', '美国', 'United States', 'USD', '^\d{5}(-\d{4})?$', 'NA'),
-  ('cntry_gb', 'GB', 'GBR', '英国', 'United Kingdom', 'GBP', '^[A-Za-z]{1,2}\d[A-Za-z\d]?\s?\d[A-Za-z]{2}$', 'EU'),
-  ('cntry_de', 'DE', 'DEU', '德国', 'Germany', 'EUR', '^\d{5}$', 'EU'),
-  ('cntry_au', 'AU', 'AUS', '澳大利亚', 'Australia', 'AUD', '^\d{4}$', 'APAC'),
-  ('cntry_cn', 'CN', 'CHN', '中国', 'China', 'CNY', '^\d{6}$', 'APAC')
+  ('cntry_ca', 'CA', 'CAN', '加拿大', 'Canada', 'CAD', '^[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d$', 'NA', NOW()),
+  ('cntry_us', 'US', 'USA', '美国', 'United States', 'USD', '^\d{5}(-\d{4})?$', 'NA', NOW()),
+  ('cntry_gb', 'GB', 'GBR', '英国', 'United Kingdom', 'GBP', '^[A-Za-z]{1,2}\d[A-Za-z\d]?\s?\d[A-Za-z]{2}$', 'EU', NOW()),
+  ('cntry_de', 'DE', 'DEU', '德国', 'Germany', 'EUR', '^\d{5}$', 'EU', NOW()),
+  ('cntry_au', 'AU', 'AUS', '澳大利亚', 'Australia', 'AUD', '^\d{4}$', 'APAC', NOW()),
+  ('cntry_cn', 'CN', 'CHN', '中国', 'China', 'CNY', '^\d{6}$', 'APAC', NOW())
 ON CONFLICT ("code") DO NOTHING;
 
-INSERT INTO "Currency" ("id", "code", "symbol", "nameZh", "nameEn", "exchangeRateToBase", "isBase")
+INSERT INTO "Currency" ("id", "code", "symbol", "nameZh", "nameEn", "exchangeRateToBase", "isBase", "updatedAt")
 VALUES
-  ('curr_cad', 'CAD', 'CA$', '加元', 'Canadian Dollar', 1.000000, true),
-  ('curr_usd', 'USD', '$', '美元', 'US Dollar', 1.360000, false),
-  ('curr_eur', 'EUR', '€', '欧元', 'Euro', 1.480000, false),
-  ('curr_gbp', 'GBP', '£', '英镑', 'British Pound', 1.720000, false),
-  ('curr_aud', 'AUD', 'A$', '澳元', 'Australian Dollar', 0.890000, false),
-  ('curr_cny', 'CNY', '¥', '人民币', 'Chinese Yuan', 0.190000, false)
+  ('curr_cad', 'CAD', 'CA$', '加元', 'Canadian Dollar', 1.000000, true, NOW()),
+  ('curr_usd', 'USD', '$', '美元', 'US Dollar', 1.360000, false, NOW()),
+  ('curr_eur', 'EUR', '€', '欧元', 'Euro', 1.480000, false, NOW()),
+  ('curr_gbp', 'GBP', '£', '英镑', 'British Pound', 1.720000, false, NOW()),
+  ('curr_aud', 'AUD', 'A$', '澳元', 'Australian Dollar', 0.890000, false, NOW()),
+  ('curr_cny', 'CNY', '¥', '人民币', 'Chinese Yuan', 0.190000, false, NOW())
 ON CONFLICT ("code") DO NOTHING;

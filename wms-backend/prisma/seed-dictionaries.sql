@@ -1,24 +1,25 @@
--- Dictionary seed data for WMS
--- Run after prisma db push: psql $DATABASE_URL -f prisma/seed-dictionaries.sql
+-- Dictionary seed data for WMS (aligned 1:1 with authoritative prisma/seed-dictionary.ts).
+-- Prefer running `npx ts-node prisma/seed-dictionary.ts`; this SQL mirror uses the exact same
+-- canonical uppercase codes so running either or both produces zero conflicting entries.
 
 -- Battery Config (电池配置)
 INSERT INTO "Dictionary" (id, category, code, label, "labelEn", "sortOrder", "isActive", "createdAt", "updatedAt")
 VALUES
   (gen_random_uuid()::text, 'BATTERY_CONFIG', 'NONE', '不含电池', 'No Battery', 1, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'BATTERY_CONFIG', 'BUILT_IN', '内置电池', 'Built-in Battery', 2, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'BATTERY_CONFIG', 'PAIRED', '配套电池', 'Paired Battery', 3, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'BATTERY_CONFIG', 'BUILT_IN', '内置电池', 'Built-in', 2, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'BATTERY_CONFIG', 'INCLUDED', '配套电池', 'Included', 3, true, NOW(), NOW()),
   (gen_random_uuid()::text, 'BATTERY_CONFIG', 'PURE', '纯电池', 'Pure Battery', 4, true, NOW(), NOW())
 ON CONFLICT (category, code) DO NOTHING;
 
 -- Battery Type (电池类型)
 INSERT INTO "Dictionary" (id, category, code, label, "labelEn", "sortOrder", "isActive", "createdAt", "updatedAt")
 VALUES
-  (gen_random_uuid()::text, 'BATTERY_TYPE', 'LITHIUM_ION', '锂电池(锂离子电池)', 'Lithium-ion', 1, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'BATTERY_TYPE', 'LITHIUM_METAL', '锂电池(锂金属电池)', 'Lithium Metal', 2, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'BATTERY_TYPE', 'LI_ION', '锂电池(锂离子电池)', 'Lithium-ion', 1, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'BATTERY_TYPE', 'LI_METAL', '锂电池(锂金属电池)', 'Lithium Metal', 2, true, NOW(), NOW()),
   (gen_random_uuid()::text, 'BATTERY_TYPE', 'BUTTON', '纽扣电池', 'Button Cell', 3, true, NOW(), NOW()),
   (gen_random_uuid()::text, 'BATTERY_TYPE', 'LEAD_ACID', '铅酸电池', 'Lead-acid', 4, true, NOW(), NOW()),
   (gen_random_uuid()::text, 'BATTERY_TYPE', 'DRY', '干电池', 'Dry Cell', 5, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'BATTERY_TYPE', 'NIMH', '镍氢电池', 'NiMH', 6, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'BATTERY_TYPE', 'NIMH', '镍氢电池', 'Ni-MH', 6, true, NOW(), NOW()),
   (gen_random_uuid()::text, 'BATTERY_TYPE', 'OTHER', '其他', 'Other', 7, true, NOW(), NOW())
 ON CONFLICT (category, code) DO NOTHING;
 
@@ -46,18 +47,18 @@ ON CONFLICT (category, code) DO NOTHING;
 -- Dimension Unit (尺寸单位)
 INSERT INTO "Dictionary" (id, category, code, label, "labelEn", "sortOrder", "isActive", "createdAt", "updatedAt")
 VALUES
-  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'cm', '厘米', 'Centimeter', 1, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'in', '英寸', 'Inch', 2, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'mm', '毫米', 'Millimeter', 3, true, NOW(), NOW())
+  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'CM', 'CM', 'CM', 1, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'MM', 'MM', 'MM', 2, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'DIMENSION_UNIT', 'IN', 'IN', 'IN', 3, true, NOW(), NOW())
 ON CONFLICT (category, code) DO NOTHING;
 
 -- Weight Unit (重量单位)
 INSERT INTO "Dictionary" (id, category, code, label, "labelEn", "sortOrder", "isActive", "createdAt", "updatedAt")
 VALUES
-  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'kg', '千克', 'Kilogram', 1, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'lb', '磅', 'Pound', 2, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'g', '克', 'Gram', 3, true, NOW(), NOW()),
-  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'oz', '盎司', 'Ounce', 4, true, NOW(), NOW())
+  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'KG', 'KG', 'KG', 1, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'G', 'G', 'G', 2, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'LB', 'LB', 'LB', 3, true, NOW(), NOW()),
+  (gen_random_uuid()::text, 'WEIGHT_UNIT', 'OZ', 'OZ', 'OZ', 4, true, NOW(), NOW())
 ON CONFLICT (category, code) DO NOTHING;
 
 -- Currency (币种)

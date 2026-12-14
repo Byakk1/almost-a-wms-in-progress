@@ -340,18 +340,18 @@ BEGIN
 END $$;
 
 -- 7. Baseline seeds (idempotent)
-INSERT INTO "SystemBranding" ("id", "brandName", "brandSubtitle", "primaryColor", "loginHeadline", "loginSubtitle", "invoiceFooter")
-VALUES ('default', 'Cherry WMS', 'Global 3PL Fulfillment & Warehouse OS', '#2563EB', 'Cherry WMS Enterprise', 'Sign in to access your fulfillment operations', 'Thank you for partnering with Cherry Logistics.')
+INSERT INTO "SystemBranding" ("id", "brandName", "brandSubtitle", "primaryColor", "loginHeadline", "loginSubtitle", "invoiceFooter", "updatedAt")
+VALUES ('default', 'Cherry WMS', 'Global 3PL Fulfillment & Warehouse OS', '#2563EB', 'Cherry WMS Enterprise', 'Sign in to access your fulfillment operations', 'Thank you for partnering with Cherry Logistics.', NOW())
 ON CONFLICT ("id") DO NOTHING;
 
-INSERT INTO "Department" ("id", "code", "name", "sortOrder")
+INSERT INTO "Department" ("id", "code", "name", "sortOrder", "updatedAt")
 VALUES
-  ('dept_ops', 'OPS', 'Warehouse Operations / 仓储运营部', 10),
-  ('dept_sales', 'SALES', 'Sales & Account Management / 销售客户部', 20),
-  ('dept_cs', 'CS', 'Customer Service / 客服支持部', 30),
-  ('dept_fin', 'FIN', 'Finance & Billing / 财务结算部', 40)
+  ('dept_ops', 'OPS', 'Warehouse Operations / 仓储运营部', 10, NOW()),
+  ('dept_sales', 'SALES', 'Sales & Account Management / 销售客户部', 20, NOW()),
+  ('dept_cs', 'CS', 'Customer Service / 客服支持部', 30, NOW()),
+  ('dept_fin', 'FIN', 'Finance & Billing / 财务结算部', 40, NOW())
 ON CONFLICT ("code") DO NOTHING;
 
-INSERT INTO "BillTemplate" ("id", "code", "name", "headerTitle", "paymentTerms", "footerNote", "showLogo", "isDefault")
-VALUES ('bt_default', 'DEFAULT_MONTHLY', 'Standard Monthly Statement / 标准月结账单模板', 'Monthly Logistics & Fulfillment Statement', 'Net 15 Days', 'Please include the Bill No. in your wire or e-Transfer reference.', true, true)
+INSERT INTO "BillTemplate" ("id", "code", "name", "headerTitle", "paymentTerms", "footerNote", "showLogo", "isDefault", "updatedAt")
+VALUES ('bt_default', 'DEFAULT_MONTHLY', 'Standard Monthly Statement / 标准月结账单模板', 'Monthly Logistics & Fulfillment Statement', 'Net 15 Days', 'Please include the Bill No. in your wire or e-Transfer reference.', true, true, NOW())
 ON CONFLICT ("code") DO NOTHING;
