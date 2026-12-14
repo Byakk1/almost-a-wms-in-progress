@@ -251,7 +251,7 @@ async function main() {
   app.setGlobalPrefix('api/v1');
   // Same options as main.ts.
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: false }));
-  await app.init();
+  await app.listen(0, '127.0.0.1');
   const http = request(app.getHttpServer());
 
   const operator = await app.get(UsersService).create(

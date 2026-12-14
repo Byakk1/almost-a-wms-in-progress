@@ -114,7 +114,7 @@ async function main() {
   app.setGlobalPrefix('api/v1');
   // Same options as main.ts.
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: false }));
-  await app.init();
+  await app.listen(0, '127.0.0.1');
   const http = request(app.getHttpServer());
 
   const checks: Array<[string, boolean]> = [];
@@ -145,8 +145,9 @@ async function main() {
   const ok = (res: { status: number }) => res.status === 200 || res.status === 201;
   const by = (rows: Stamped[], u: Who, count = 1) =>
     rows.length === count && rows.every((r) => r.operatorId === u.id && r.operatorName === u.email);
+  const runStart = new Date();
   const audit = (entityType: string, entityId: string, action: string) =>
-    prisma.operationLog.findMany({ where: { entityType, entityId, action } });
+    prisma.operationLog.findMany({ where: { entityType, entityId, action, createdAt: { gte: runStart } } });
   const ledger = (refId: string, type: string) =>
     prisma.inventoryTransaction.findMany({ where: { refId, type } });
 
@@ -378,7 +379,7 @@ async function main() {
     stock.id, transit.id, box.id, billId, provisional.id, cardId, case1Id, case2Id, cust.id,
   ];
   // Section J wrote one audit row on purpose with no operator; it is not a route row.
-  const routeAudit = (await prisma.operationLog.findMany({ where: { entityId: { in: entityIds } } }))
+  const routeAudit = (await prisma.operationLog.findMany({ where: { entityId: { in: entityIds }, createdAt: { gte: runStart } } }))
     .filter((r) => !(r.description ?? '').includes('E2E outside a request'));
   push(`K: none of the ${routeAudit.length} audit rows written through the routes lacks an operator`,
     routeAudit.length >= 40 && routeAudit.every((r) => !!r.operatorId && !!r.operatorName));
