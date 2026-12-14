@@ -1,0 +1,43 @@
+# Dual-mode Caddy v2 configuration for Cherry WMS.
+#
+# Mode 1 (Temporary IP / Staging):
+#   SITE_ADDRESS=:80           -> listens on plain HTTP port 80 without TLS certs.
+# Mode 2 (Production Domain with Automatic HTTPS):
+#   SITE_ADDRESS=wms.example.com -> automatically provisions & renews Let's Encrypt TLS
+#                                   and redirects HTTP 80 -> HTTPS 443.
+#
+# Optional: if you want Let's Encrypt expiry notifications, add a global block at top:
+#   {
+#     email ops@example.com
+#   }
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	request_body {
+		max_size 15MB
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Route API directly to backend (1 proxy hop -> TRUST_PROXY=1 in Nest/Express).
+	handle /api/* {
+		reverse_proxy backend:3001 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 60s
+			}
+		}
+	}
+
+	# Route all remaining traffic to the Nginx static SPA container.
+	handle {
+		reverse_proxy frontend:80
+	}
+}

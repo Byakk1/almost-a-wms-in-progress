@@ -1,0 +1,80 @@
+# Cherry WMS cloud production stack (Alibaba Cloud 轻量应用服务器 / ECS or any Linux Docker host).
+#
+# Architecture (single-hop edge proxy):
+#   Client -> Caddy (80/443, automatic HTTPS when SITE_ADDRESS is a domain, or :80 for IP staging)
+#               ├── /api/* -> backend:3001  (1 reverse-proxy hop -> TRUST_PROXY=1)
+#               └── /*     -> frontend:80   (Vite static SPA served by Nginx)
+#
+# Usage (from repository root):
+#   bash deploy/deploy.sh preflight   # validate .env & secrets without building or starting
+#   bash deploy/deploy.sh build       # stage & build images ONLY (does NOT start containers)
+#   bash deploy/deploy.sh up          # build & start in background when ready to go live
+#   bash deploy/deploy.sh smoke       # verify /api/v1/health, /api/docs=404, and frontend /
+#   bash deploy/deploy.sh down        # stop containers (preserves Caddy TLS certificates)
+
+services:
+  backend:
+    build:
+      context: ../wms-backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ../wms-backend/.env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      # Matches single Caddy hop in front of backend; increase to 2 if fronted by Cloudflare/CDN.
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      BILLING_TIMEZONE: ${BILLING_TIMEZONE:-America/Toronto}
+      SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-America/Toronto}
+      # Kept off by default per current rollout stage; switch to external OS cron or "on" later.
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+    expose:
+      - "3001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ../wms-frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    expose:
+      - "80"
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
