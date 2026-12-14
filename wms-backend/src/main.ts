@@ -12,6 +12,20 @@ async function bootstrap() {
 
   const app = await NestFactory.create(AppModule);
 
+  // Behind Nginx / Caddy / Cloudflare Tunnel (docker-compose.prod.yml), Express must
+  // trust the reverse proxy hop so ThrottlerGuard keys by real client IP instead of
+  // sharing one 100 req/min bucket across all users behind the Nginx container IP.
+  const trustProxyRaw = process.env.TRUST_PROXY?.trim();
+  const trustProxyValue =
+    trustProxyRaw === undefined || trustProxyRaw === ''
+      ? 1
+      : trustProxyRaw === 'false' || trustProxyRaw === '0'
+        ? false
+        : /^\d+$/.test(trustProxyRaw)
+          ? Number(trustProxyRaw)
+          : trustProxyRaw;
+  app.getHttpAdapter().getInstance().set('trust proxy', trustProxyValue);
+
   app.setGlobalPrefix('api/v1');
 
   // Allowed browser origins. The API binds to localhost by default (see below),

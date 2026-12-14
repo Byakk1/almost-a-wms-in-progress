@@ -1,23 +1,79 @@
 import { createHmac, randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
-import { NO_WAREHOUSE_SENTINEL, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
+import {
+  assertWarehouseAccess,
+  NO_WAREHOUSE_SENTINEL,
+  resolveScopedWarehouseForWrite,
+  scopedWarehouseId,
+} from '../common/warehouse-scope';
 import { CreateWebhookDto, DispatchOutboxDto, EnqueueOutboxDto } from './dto/integrations.dto';
 
-function isBlockedHost(rawUrl: string): boolean {
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified
+    a === 10 || // 10.0.0.0/8 RFC1918
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC1918 (Docker bridge)
+    (a === 192 && b === 168) || // 192.168.0.0/16 RFC1918
+    a >= 224 // multicast / reserved
+  );
+}
+
+function isPrivateIp(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  const ver = isIP(host);
+  if (ver === 4) return isPrivateIpv4(host);
+  if (ver === 6) {
+    if (host === '::' || host === '::1') return true;
+    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPrivateIpv4(mapped[1]);
+    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    // fc00::/7 (ULA) and fe80::/10 (link-local) and ff00::/8 (multicast)
+    const firstHex = parseInt(host.split(':')[0] || '0', 16);
+    if ((firstHex & 0xfe00) === 0xfc00) return true;
+    if ((firstHex & 0xffc0) === 0xfe80) return true;
+    if ((firstHex & 0xff00) === 0xff00) return true;
+    return false;
+  }
+  return false;
+}
+
+export function isBlockedHost(rawUrl: string): boolean {
   if (process.env.ALLOW_LOCAL_WEBHOOKS === 'true') return false;
   try {
     const u = new URL(rawUrl);
-    const host = u.hostname.toLowerCase();
-    return (
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host) return true;
+    if (isIP(host) !== 0) return isPrivateIp(host);
+    // Reject single-label internal/Docker hostnames (e.g. localhost, backend, postgres)
+    // and reserved private TLDs.
+    if (
+      !host.includes('.') ||
       host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.endsWith('.internal')
-    );
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.arpa')
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return true;
   }
@@ -82,6 +138,7 @@ export class IntegrationsService {
   async deleteWebhook(id: string, actor?: { sub?: string }) {
     const existing = await this.prisma.webhookSubscription.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Webhook 订阅不存在');
+    assertWarehouseAccess(existing.warehouseId);
     await this.prisma.webhookSubscription.delete({ where: { id } });
     await this.opLog.log({
       entityType: 'WEBHOOK_SUBSCRIPTION',
@@ -170,6 +227,10 @@ export class IntegrationsService {
 
       const errors: string[] = [];
       for (const sub of targets) {
+        if (isBlockedHost(sub.url)) {
+          errors.push(`${sub.name}: blocked internal webhook URL`);
+          continue;
+        }
         const bodyStr = JSON.stringify({
           id: ev.id,
           eventType: ev.eventType,
@@ -230,6 +291,7 @@ export class IntegrationsService {
   async retryDeadLetter(id: string) {
     const ev = await this.prisma.outboxEvent.findUnique({ where: { id } });
     if (!ev) throw new NotFoundException('Outbox 事件不存在');
+    assertWarehouseAccess(ev.warehouseId);
     if (ev.status !== 'DEAD_LETTER' && ev.status !== 'FAILED') {
       throw new BadRequestException('仅失败或死信事件可重新入队');
     }

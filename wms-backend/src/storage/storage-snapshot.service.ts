@@ -30,7 +30,8 @@ function localDayUtc(now: Date, timeZone: string): Date {
  * A day is taken once. Volume is frozen from the product's dimensions as they
  * were that day, so a bill re-run later reads the same figures.
  *
- * Age: day 1 is the UTC day the stock was shelved (`inboundDate`).
+ * Age: day 1 is the local calendar day (in `SNAPSHOT_TIMEZONE`/`BILLING_TIMEZONE`,
+ * defaulting to UTC) the stock was shelved (`inboundDate`).
  */
 @Injectable()
 export class StorageSnapshotService {
@@ -70,7 +71,7 @@ export class StorageSnapshotService {
             totalQty: s.totalQty,
             unitVolumeCbm: unit,
             volumeCbm: unit === null ? null : unit * s.totalQty,
-            ageDays: Math.max(1, dayDiff(snapshotDate, s.inboundDate ?? s.createdAt) + 1),
+            ageDays: Math.max(1, dayDiff(snapshotDate, localDayUtc(s.inboundDate ?? s.createdAt, tz)) + 1),
           };
         });
         if (rows.length) await tx.inventoryDailySnapshot.createMany({ data: rows });

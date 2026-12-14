@@ -596,10 +596,13 @@ export class BillsService {
     confirmations: ConfirmationCode[],
     forBillId?: string,
   ): Promise<Computed> {
-    const { to, utcFrom, utcTo, queryFrom, queryTo } = this.periodBounds(period);
-    // Prices (and tax rates, and surcharge windows) are resolved AS OF the end of
-    // the period, so re-running a past month uses what was in force then.
-    const at = new Date(to.getTime() - 1);
+    const { utcFrom, utcTo, queryFrom, queryTo } = this.periodBounds(period);
+    // Prices, tax rates, and surcharge windows use half-open [effectiveFrom, effectiveTo)
+    // stored at UTC midnight calendar dates (e.g. NS HST 15%->14% effectiveTo=2025-04-01T00:00Z).
+    // Resolve them at the UTC end of the calendar month (YYYY-MM-DDT23:59:59.999Z) so negative-UTC
+    // billing timezones (e.g. America/Toronto) never spill past midnight into next month's rates,
+    // while event membership still uses warehouse/BILLING_TIMEZONE via resolveEventTz().
+    const at = new Date(utcTo.getTime() - 1);
     const atIso = at.toISOString();
 
     const actuals: ActualCost[] = actualsIn.map((a) => ({ code: a.code, amount: a.amount }));

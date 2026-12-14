@@ -26,7 +26,6 @@ describe('InterceptsService', () => {
         }),
         update: jest.fn().mockResolvedValue({}),
       },
-      inventoryTransaction: { create: jest.fn().mockResolvedValue({}) },
       orderIntercept: {
         update: jest.fn().mockResolvedValue({
           id: 'ic-1',
@@ -42,8 +41,9 @@ describe('InterceptsService', () => {
       $transaction: jest.fn((cb: any) => cb(tx)),
     };
     const opLog: any = { log: jest.fn().mockResolvedValue(undefined) };
-    const svc = new InterceptsService(prisma, opLog);
-    return { svc, prisma, tx, opLog };
+    const invTx: any = { record: jest.fn().mockResolvedValue(undefined) };
+    const svc = new InterceptsService(prisma, opLog, invTx);
+    return { svc, prisma, tx, opLog, invTx };
   };
 
   it('rejects duplicate active intercept on the same order with 409 Conflict', async () => {
@@ -76,7 +76,7 @@ describe('InterceptsService', () => {
   });
 
   it('releases frozen inventory allocations and cancels pre-ship order on complete()', async () => {
-    const { svc, prisma, tx } = makeMocks();
+    const { svc, prisma, tx, invTx } = makeMocks();
     prisma.orderIntercept.findUnique.mockResolvedValue({
       id: 'ic-1',
       interceptNo: 'IC-261211-0001',
@@ -97,6 +97,17 @@ describe('InterceptsService', () => {
       where: { id: 'inv-1' },
       data: { frozenQty: { decrement: 3 }, availableQty: { increment: 3 } },
     });
+    expect(invTx.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        warehouseId: 'wh-1',
+        productId: 'prod-1',
+        type: 'UNFREEZE',
+        qtyChange: 3,
+        refType: 'ORDER_INTERCEPT',
+        refId: 'ic-1',
+      }),
+      tx,
+    );
     expect(tx.outboundOrder.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 'ord-1' },

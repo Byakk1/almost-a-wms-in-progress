@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo } from '../common/doc-no';
 import {
   assertTransition,
@@ -42,6 +43,7 @@ export class InterceptsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
+    private readonly invTx: InventoryTransactionService,
   ) {}
 
   async list(query: { status?: string; q?: string; page?: number; pageSize?: number }) {
@@ -316,13 +318,13 @@ export class InterceptsService {
                   availableQty: { increment: releaseQty },
                 },
               });
-              await tx.inventoryTransaction.create({
-                data: {
+              await this.invTx.record(
+                {
                   warehouseId: inv.warehouseId,
                   customerId: inv.customerId,
                   productId: a.outboundItem.productId,
                   locationId: inv.locationId,
-                  batchNo: inv.batchNo,
+                  batchNo: inv.batchNo ?? undefined,
                   type: 'UNFREEZE',
                   qtyBefore: inv.availableQty,
                   qtyChange: releaseQty,
@@ -331,9 +333,10 @@ export class InterceptsService {
                   refId: existing.id,
                   refNo: existing.interceptNo,
                   reason: `拦截释放预占库存（${order.orderNo}）`,
-                  operatorId: actor?.sub ?? null,
+                  operatorId: actor?.sub ?? undefined,
                 },
-              });
+                tx,
+              );
               restocked = true;
             }
           }
