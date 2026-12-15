@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -132,8 +132,21 @@ export class PaymentReceiptsExportHandler implements ExportHandler {
     return where;
   }
 
-  async count(payload: ExportJobPayload, _ctx: ResolvedExportContext): Promise<number> {
+  private assertFormatModeCombination(fileFormat: ExportFileFormat | undefined, mode: ReceiptsMode): void {
+    if (fileFormat === 'CSV' && mode === 'all') {
+      throw new BadRequestException(
+        'CSV 仅支持单表导出，导出水单+换汇双表请选择 XLSX 格式，或单独选择“仅收款水单”/“仅换汇记录”',
+      );
+    }
+  }
+
+  async count(
+    payload: ExportJobPayload,
+    _ctx: ResolvedExportContext,
+    fileFormat?: ExportFileFormat,
+  ): Promise<number> {
     const mode = this.resolveMode(payload);
+    this.assertFormatModeCombination(fileFormat, mode);
     if (mode === 'notices') {
       return this.prisma.paymentNotice.count({ where: this.buildNoticeWhere(payload) });
     }
@@ -252,6 +265,7 @@ export class PaymentReceiptsExportHandler implements ExportHandler {
   ): Promise<StreamWriteResult> {
     const format: 'XLSX' | 'CSV' = fileFormat === 'CSV' ? 'CSV' : 'XLSX';
     const mode = this.resolveMode(payload);
+    this.assertFormatModeCombination(format, mode);
     const ext = extensionForFormat(format);
 
     if (format === 'CSV') {

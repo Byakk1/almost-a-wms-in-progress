@@ -370,7 +370,7 @@ export class ExportsService {
       templateId: ctx.visibility === 'CUSTOMER' ? undefined : dto.templateId?.trim() || undefined,
     };
 
-    const totalMatched = await handler.count(payload, ctx);
+    const totalMatched = await handler.count(payload, ctx, fileFormat);
     if (totalMatched === 0) {
       throw new BadRequestException('当前筛选条件下无可导出数据');
     }

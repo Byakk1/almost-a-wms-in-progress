@@ -58,7 +58,11 @@ export interface ExportHandler {
   readonly supportedFormats: readonly ExportFileFormat[];
   readonly maxRows: number;
 
-  count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number>;
+  count(
+    payload: ExportJobPayload,
+    ctx: ResolvedExportContext,
+    fileFormat?: ExportFileFormat,
+  ): Promise<number>;
   writeToFile(
     payload: ExportJobPayload,
     fileFormat: ExportFileFormat,

@@ -15,7 +15,7 @@ import { formatExportTimestamp, writeTabularExport } from '../spreadsheet.util';
 
 const BATCH_SIZE = 1000;
 
-const COLUMNS: readonly ExportColumnSpec[] = [
+const STAFF_COLUMNS: readonly ExportColumnSpec[] = [
   { field: 'createdAt', header: '记账时间', width: 20 },
   { field: 'customerCode', header: '客户编码', width: 16 },
   { field: 'customerName', header: '客户名称', width: 24 },
@@ -29,6 +29,11 @@ const COLUMNS: readonly ExportColumnSpec[] = [
   { field: 'operatorName', header: '操作人', width: 22 },
   { field: 'description', header: '摘要说明', width: 40 },
 ];
+
+// Customer Portal exports strip internal staff PII (`operatorName`).
+const CUSTOMER_COLUMNS: readonly ExportColumnSpec[] = STAFF_COLUMNS.filter(
+  (col) => col.field !== 'operatorName',
+);
 
 const TYPE_LABEL: Record<string, string> = {
   topup: '充值 / topup',
@@ -116,6 +121,7 @@ export class AccountFlowExportHandler implements ExportHandler {
     onProgress: (processedRows: number) => Promise<void>,
   ): Promise<StreamWriteResult> {
     const format: 'XLSX' | 'CSV' = fileFormat === 'CSV' ? 'CSV' : 'XLSX';
+    const isCustomer = ctx.visibility === 'CUSTOMER';
     const where = this.buildWhere(payload, ctx);
     const operatorCache = new Map<string, string>();
 
@@ -123,7 +129,7 @@ export class AccountFlowExportHandler implements ExportHandler {
       targetFilePath,
       fileFormat: format,
       sheetName: '账户流水',
-      columns: COLUMNS,
+      columns: isCustomer ? CUSTOMER_COLUMNS : STAFF_COLUMNS,
       produceRows: async (emit) => {
         let cursorId: string | undefined;
         let emitted = 0;
@@ -140,28 +146,30 @@ export class AccountFlowExportHandler implements ExportHandler {
           });
           if (batch.length === 0) break;
 
-          const missingOpIds = Array.from(
-            new Set(
-              batch
-                .map((r) => r.operatorId)
-                .filter((id): id is string => Boolean(id) && !operatorCache.has(id as string)),
-            ),
-          );
-          if (missingOpIds.length > 0) {
-            const users = await this.prisma.user.findMany({
-              where: { id: { in: missingOpIds } },
-              select: { id: true, name: true, email: true },
-            });
-            for (const u of users) {
-              operatorCache.set(u.id, u.name || u.email || u.id);
-            }
-            for (const id of missingOpIds) {
-              if (!operatorCache.has(id)) operatorCache.set(id, id);
+          if (!isCustomer) {
+            const missingOpIds = Array.from(
+              new Set(
+                batch
+                  .map((r) => r.operatorId)
+                  .filter((id): id is string => Boolean(id) && !operatorCache.has(id as string)),
+              ),
+            );
+            if (missingOpIds.length > 0) {
+              const users = await this.prisma.user.findMany({
+                where: { id: { in: missingOpIds } },
+                select: { id: true, name: true, email: true },
+              });
+              for (const u of users) {
+                operatorCache.set(u.id, u.name || u.email || u.id);
+              }
+              for (const id of missingOpIds) {
+                if (!operatorCache.has(id)) operatorCache.set(id, id);
+              }
             }
           }
 
           for (const r of batch) {
-            await emit({
+            const row: Record<string, unknown> = {
               createdAt: formatExportTimestamp(r.createdAt, ctx.timezone),
               customerCode: r.customer?.code ?? '',
               customerName: r.customer?.name ?? '',
@@ -178,9 +186,12 @@ export class AccountFlowExportHandler implements ExportHandler {
                   : '',
               refType: r.refType ?? '',
               refId: r.refId ?? '',
-              operatorName: r.operatorId ? (operatorCache.get(r.operatorId) ?? r.operatorId) : '',
               description: r.description ?? '',
-            });
+            };
+            if (!isCustomer) {
+              row.operatorName = r.operatorId ? (operatorCache.get(r.operatorId) ?? r.operatorId) : '';
+            }
+            await emit(row);
             emitted += 1;
             if (emitted % 1000 === 0) await onProgress(emitted);
           }

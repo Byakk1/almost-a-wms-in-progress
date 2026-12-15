@@ -164,8 +164,18 @@ export class BillExportHandler implements ExportHandler {
    * Spec §0.5 ($0 Bill Exception): count CustomerBill records, NOT BillItem rows,
    * so valid $0 bills with warnings or waivers are never blocked with 400.
    */
-  async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
-    return this.prisma.customerBill.count({ where: this.buildWhere(payload, ctx) });
+  async count(
+    payload: ExportJobPayload,
+    ctx: ResolvedExportContext,
+    fileFormat?: ExportFileFormat,
+  ): Promise<number> {
+    const matched = await this.prisma.customerBill.count({ where: this.buildWhere(payload, ctx) });
+    if (fileFormat === 'PDF' && matched > MAX_PDF_BILLS) {
+      throw new BadRequestException(
+        `单次 PDF 导出最多支持 ${MAX_PDF_BILLS} 张账单（当前匹配 ${matched} 张），批量导出请改用 XLSX 格式`,
+      );
+    }
+    return matched;
   }
 
   async writeToFile(

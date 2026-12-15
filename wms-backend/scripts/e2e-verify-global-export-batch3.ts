@@ -492,16 +492,37 @@ async function main() {
       .set('Authorization', `Bearer ${custAToken}`)
       .send({ entityType: 'PAYMENT_RECEIPTS', fileFormat: 'XLSX' });
 
+    let portalFlowHeaders: string[] = [];
+    let portalFlowLeakedStaff = false;
+    if (portalFlowXlsx.downloadRes?.status === 200) {
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(portalFlowXlsx.downloadRes.body as any);
+      const ws = wb.getWorksheet('账户流水');
+      if (ws) {
+        portalFlowHeaders = (ws.getRow(1).values as unknown[]).map((v) => String(v ?? ''));
+        ws.eachRow((row) => {
+          const joined = (row.values as unknown[]).map((v) => String(v ?? '')).join('|');
+          if (joined.includes('B3 Finance') || joined.includes(finRes.user.email)) {
+            portalFlowLeakedStaff = true;
+          }
+        });
+      }
+    }
+
     check(
-      '7. Customer Portal exports own BILL (PDF) & ACCOUNT_FLOW (XLSX) and blocks cross-tenant / PAYMENT_RECEIPTS',
+      '7. Customer Portal exports own BILL (PDF) & ACCOUNT_FLOW (XLSX, operatorName stripped) and blocks cross-tenant / PAYMENT_RECEIPTS',
       portalBillPdf.downloadRes?.status === 200 &&
         portalFlowXlsx.downloadRes?.status === 200 &&
+        !portalFlowHeaders.includes('操作人') &&
+        !portalFlowLeakedStaff &&
         portalCrossBill.status === 400 &&
         portalCrossCust.status === 403 &&
         portalBlockedRcpt.status === 400,
       {
         portalBillPdf: portalBillPdf.downloadRes?.status,
         portalFlowXlsx: portalFlowXlsx.downloadRes?.status,
+        portalFlowHeaders,
+        portalFlowLeakedStaff,
         portalCrossBill: portalCrossBill.status,
         portalCrossCust: portalCrossCust.status,
         portalBlockedRcpt: portalBlockedRcpt.status,
@@ -551,6 +572,36 @@ async function main() {
         noticeRows === 1 &&
         fxRows === 1,
       { status: rcptXlsx.downloadRes?.status, rcptSheets, noticeRows, fxRows },
+    );
+
+    // 10. Regression (Review #2): PAYMENT_RECEIPTS CSV + mode=all returns 400 synchronously; mode=exchanges succeeds
+    const rcptCsvAllRes = await request(server)
+      .post('/api/v1/exports/jobs')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        entityType: 'PAYMENT_RECEIPTS',
+        fileFormat: 'CSV',
+        filters: { customerId: custA.id },
+        options: { mode: 'all' },
+      });
+    const rcptCsvFx = await runAndDownload(
+      '/api/v1/exports/jobs',
+      adminToken,
+      {
+        entityType: 'PAYMENT_RECEIPTS',
+        fileFormat: 'CSV',
+        filters: { customerId: custA.id },
+        options: { mode: 'exchanges' },
+      },
+      '/api/v1/exports',
+    );
+    const fxCsvText = rcptCsvFx.downloadRes?.body ? (rcptCsvFx.downloadRes.body as Buffer).toString('utf8') : '';
+    check(
+      '10. Regression: PAYMENT_RECEIPTS CSV + mode=all returns 400 synchronously; CSV + mode=exchanges downloads FX row',
+      rcptCsvAllRes.status === 400 &&
+        rcptCsvFx.downloadRes?.status === 200 &&
+        fxCsvText.includes(`FX-${TAG}-0001`),
+      { rcptCsvAllStatus: rcptCsvAllRes.status, rcptCsvFxStatus: rcptCsvFx.downloadRes?.status },
     );
 
     console.log(`\nBatch 3 E2E Summary: ${passed} passed, ${failed} failed`);

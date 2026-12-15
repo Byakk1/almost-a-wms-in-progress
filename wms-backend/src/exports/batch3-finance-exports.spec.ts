@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as ExcelJS from 'exceljs';
+import { BadRequestException } from '@nestjs/common';
 import { BillExportHandler } from './handlers/bill.handler';
 import { AccountFlowExportHandler } from './handlers/account-flow.handler';
 import { PaymentReceiptsExportHandler } from './handlers/payment-receipts.handler';
@@ -240,26 +241,23 @@ describe('Batch 3 Financial Export Handlers', () => {
     const prismaMock = {
       customerTransaction: {
         count: jest.fn().mockResolvedValue(1),
-        findMany: jest
-          .fn()
-          .mockResolvedValueOnce([
-            {
-              id: 'tx-1',
-              customerId: 'cust-A',
-              type: 'deduction',
-              amount: -250.75,
-              currency: 'USD',
-              balanceBefore: 500,
-              balanceAfter: 249.25,
-              refType: 'CUSTOMER_BILL',
-              refId: 'bill-1',
-              operatorId: 'op-1',
-              description: '2026-12 月度账单',
-              createdAt: new Date('2026-12-15T12:00:00Z'),
-              customer: { code: 'CA', name: 'Customer A', billingCurrency: 'USD' },
-            },
-          ])
-          .mockResolvedValueOnce([]),
+        findMany: jest.fn().mockResolvedValueOnce([
+          {
+            id: 'tx-1',
+            customerId: 'cust-A',
+            type: 'deduction',
+            amount: -250.75,
+            currency: 'USD',
+            balanceBefore: 500,
+            balanceAfter: 249.25,
+            refType: 'CUSTOMER_BILL',
+            refId: 'bill-1',
+            operatorId: 'op-1',
+            description: '2026-12 月度账单',
+            createdAt: new Date('2026-12-15T12:00:00Z'),
+            customer: { code: 'CA', name: 'Customer A', billingCurrency: 'USD' },
+          },
+        ]),
       },
       user: {
         findMany: jest.fn().mockResolvedValue([{ id: 'op-1', name: 'Finance Ops', email: 'fin@test.invalid' }]),
@@ -281,11 +279,67 @@ describe('Batch 3 Financial Export Handlers', () => {
       where: expect.objectContaining({ customerId: 'cust-A' }),
     });
 
-    const csvPath = path.join(tmpRoot, 'flow.csv');
+    const csvPath = path.join(tmpRoot, 'flow-cust.csv');
     await handler.writeToFile({}, 'CSV', custCtx, csvPath, async () => undefined);
     const csvText = await fs.promises.readFile(csvPath, 'utf8');
-    expect(csvText).toContain(',-250.75,500,249.25,CUSTOMER_BILL,bill-1,Finance Ops,');
+    // Customer export MUST strip internal operatorName column and skip user.findMany
+    expect(prismaMock.user.findMany).not.toHaveBeenCalled();
+    expect(csvText).not.toContain('操作人');
+    expect(csvText).not.toContain('Finance Ops');
+    expect(csvText).toContain(',-250.75,500,249.25,CUSTOMER_BILL,bill-1,2026-12 月度账单');
     expect(csvText).not.toContain("'-250.75");
+
+    // Staff export STILL includes operatorName and resolves staff name
+    prismaMock.customerTransaction.findMany
+      .mockResolvedValueOnce([
+        {
+          id: 'tx-1',
+          customerId: 'cust-A',
+          type: 'deduction',
+          amount: -250.75,
+          currency: 'USD',
+          balanceBefore: 500,
+          balanceAfter: 249.25,
+          refType: 'CUSTOMER_BILL',
+          refId: 'bill-1',
+          operatorId: 'op-1',
+          description: '2026-12 月度账单',
+          createdAt: new Date('2026-12-15T12:00:00Z'),
+          customer: { code: 'CA', name: 'Customer A', billingCurrency: 'USD' },
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    const staffCsvPath = path.join(tmpRoot, 'flow-staff.csv');
+    await handler.writeToFile({}, 'CSV', staffCtx, staffCsvPath, async () => undefined);
+    const staffCsvText = await fs.promises.readFile(staffCsvPath, 'utf8');
+    expect(prismaMock.user.findMany).toHaveBeenCalledTimes(1);
+    expect(staffCsvText).toContain('操作人');
+    expect(staffCsvText).toContain(',-250.75,500,249.25,CUSTOMER_BILL,bill-1,Finance Ops,');
+  });
+
+  it('rejects BILL PDF exports synchronously in count() when matched bills exceed 20, while allowing XLSX', async () => {
+    const prismaMock = {
+      customerBill: { count: jest.fn().mockResolvedValue(21) },
+    };
+    const handler = new BillExportHandler(prismaMock as any);
+
+    await expect(handler.count({}, staffCtx, 'PDF')).rejects.toThrow(BadRequestException);
+    expect(await handler.count({}, staffCtx, 'XLSX')).toBe(21);
+  });
+
+  it('rejects PAYMENT_RECEIPTS CSV + mode=all synchronously in count() to prevent silent FX drop', async () => {
+    const prismaMock = {
+      paymentNotice: { count: jest.fn().mockResolvedValue(0) },
+      currencyExchangeRecord: { count: jest.fn().mockResolvedValue(5) },
+    };
+    const handler = new PaymentReceiptsExportHandler(prismaMock as any);
+
+    await expect(handler.count({ options: { mode: 'all' } }, staffCtx, 'CSV')).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(handler.count({}, staffCtx, 'CSV')).rejects.toThrow(BadRequestException);
+    expect(await handler.count({ options: { mode: 'exchanges' } }, staffCtx, 'CSV')).toBe(5);
+    expect(await handler.count({ options: { mode: 'all' } }, staffCtx, 'XLSX')).toBe(5);
   });
 
   it('writes 2-sheet XLSX (水单核销 + 换汇记录) for PAYMENT_RECEIPTS', async () => {
