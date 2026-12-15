@@ -5,6 +5,7 @@ import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import { V4Card, V4PageHeader } from '../../../components/v4';
 import defaultLogo from '../../../assets/logo.svg';
+import { applyBrandingUpdate } from '../../../hooks/useBranding';
 
 const BrandingSettingsPage: React.FC = () => {
   const { tr } = useI18n();
@@ -34,7 +35,10 @@ const BrandingSettingsPage: React.FC = () => {
     setSaving(true);
     try {
       const res: any = await request.put('/branding', v);
-      if (res?.data) setPreview(res.data);
+      if (res?.data) {
+        setPreview(res.data);
+        applyBrandingUpdate(res.data);
+      }
       message.success(tr('Whitelabel branding updated', '品牌白标与 Logo 配置已保存'));
     } finally {
       setSaving(false);

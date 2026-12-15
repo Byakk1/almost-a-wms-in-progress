@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import type { RouteConfig } from '../../router/routes';
 import logoSVG from '../../assets/logo.svg';
 import { useI18n } from '../../i18n';
+import { useBranding } from '../../hooks/useBranding';
 
 export interface V4IconRailProps {
   readonly domains: readonly RouteConfig[];
@@ -27,6 +28,9 @@ export const V4IconRail: React.FC<V4IconRailProps> = ({
   onSelectDomain,
 }) => {
   const { railLabel, railGroupLabel, routeLabel, tr } = useI18n();
+  const branding = useBranding();
+  const brandName = branding.brandName || 'Cherry WMS';
+  const logoSrc = branding.logoUrl || logoSVG;
   const initials = (userName || 'AD')
     .split(/\s+/)
     .map((p) => p[0])
@@ -57,7 +61,7 @@ export const V4IconRail: React.FC<V4IconRailProps> = ({
           aria-label={sidebarCollapsed ? tr('Expand Sidebar', '展开侧边栏') : tr('Collapse Sidebar', '收起侧边栏')}
           className="flex h-[44px] w-[44px] items-center justify-center rounded-[15px] border-0 bg-v4-elevated transition-transform hover:scale-105 cursor-pointer"
         >
-          <img src={logoSVG} alt="Cherry wms" className="h-8 w-8 object-contain" />
+          <img src={logoSrc} alt={brandName} className="h-8 w-8 object-contain" />
         </button>
         <button
           type="button"

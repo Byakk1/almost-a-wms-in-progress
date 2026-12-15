@@ -26,23 +26,62 @@ const FALLBACK: BrandingConfig = {
 };
 
 let cachedBranding: BrandingConfig | null = null;
+let inflightBranding: Promise<BrandingConfig | null> | null = null;
+const brandingListeners = new Set<(config: BrandingConfig) => void>();
+
+function normalizeBranding(partial: Partial<BrandingConfig>): BrandingConfig {
+  return {
+    ...FALLBACK,
+    ...partial,
+    brandName: partial.brandName?.trim() || FALLBACK.brandName,
+    logoUrl: partial.logoUrl?.trim() || null,
+    faviconUrl: partial.faviconUrl?.trim() || null,
+  };
+}
+
+function syncDocumentTitle(config: BrandingConfig): void {
+  if (typeof document !== 'undefined') {
+    document.title = config.brandName || FALLBACK.brandName;
+  }
+}
+
+export function applyBrandingUpdate(partial: Partial<BrandingConfig>): BrandingConfig {
+  const next = normalizeBranding(partial);
+  cachedBranding = next;
+  syncDocumentTitle(next);
+  for (const listener of brandingListeners) {
+    listener(next);
+  }
+  return next;
+}
+
+function fetchBrandingOnce(): Promise<BrandingConfig | null> {
+  if (inflightBranding) return inflightBranding;
+  inflightBranding = request
+    .get('/branding')
+    .then((res: any) => (res?.data ? applyBrandingUpdate(res.data) : null))
+    .catch(() => null)
+    .finally(() => {
+      inflightBranding = null;
+    });
+  return inflightBranding;
+}
 
 export function useBranding(): BrandingConfig {
   const [branding, setBranding] = useState<BrandingConfig>(cachedBranding ?? FALLBACK);
 
   useEffect(() => {
-    let active = true;
-    request
-      .get('/branding')
-      .then((res: any) => {
-        if (active && res?.data) {
-          cachedBranding = { ...FALLBACK, ...res.data };
-          setBranding(cachedBranding!);
-        }
-      })
-      .catch(() => {});
+    brandingListeners.add(setBranding);
+    syncDocumentTitle(cachedBranding ?? FALLBACK);
+
+    if (cachedBranding) {
+      setBranding(cachedBranding);
+    } else {
+      void fetchBrandingOnce();
+    }
+
     return () => {
-      active = false;
+      brandingListeners.delete(setBranding);
     };
   }, []);
 

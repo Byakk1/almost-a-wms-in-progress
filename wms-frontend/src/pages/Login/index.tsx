@@ -133,10 +133,10 @@ const Login: React.FC = () => {
       <div className="v4-shell-panel relative z-10 w-full max-w-[440px] p-9">
         <div className="mb-8 flex flex-col items-center text-center">
           <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-[20px] bg-v4-elevated">
-            <img src={branding.logoUrl || logoSVG} alt={branding.brandName} className="h-11 w-auto object-contain block" />
+            <img src={branding.logoUrl || logoSVG} alt={branding.brandName || 'Cherry WMS'} className="h-11 w-auto object-contain block" />
           </div>
           <h1 className="m-0 text-[24px] font-bold tracking-tight text-v4-heading">
-            {branding.loginHeadline || branding.brandName || 'Cherry wms'}
+            {branding.loginHeadline || branding.brandName || 'Cherry WMS'}
           </h1>
           <p className="m-0 mt-1.5 text-[12.5px] font-medium text-v4-muted">
             {tr('Enterprise Warehouse Management System', '智能仓储物流作业管理系统')}
@@ -212,7 +212,7 @@ const Login: React.FC = () => {
             />
             {tr('System Online', '服务在线')}
           </span>
-          <span className="v4-mono">Cherry wms</span>
+          <span className="v4-mono">{branding.brandName || 'Cherry WMS'}</span>
         </div>
       </div>
     </div>
