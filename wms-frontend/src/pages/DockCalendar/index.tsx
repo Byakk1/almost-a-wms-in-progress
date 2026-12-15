@@ -346,13 +346,13 @@ const DockCalendar: React.FC = () => {
               {tr('Dock Leads', '月台负责人')}
             </div>
             <div className="relative">
-              <IconSearch className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-v4-muted" />
+              <IconSearch className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-v4-muted" />
               <input
                 type="text"
                 value={leadQuery}
                 onChange={(e) => setLeadQuery(e.target.value)}
                 placeholder={tr('Search dock operators...', '搜索月台调度员…')}
-                className="v4-input w-full pl-9"
+                className="v4-input w-full pl-10"
               />
             </div>
             <div className="max-h-[200px] overflow-y-auto space-y-2.5 pr-0.5">

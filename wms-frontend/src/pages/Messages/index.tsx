@@ -227,7 +227,7 @@ const TeamMessages: React.FC = () => {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={tr('Search threads or order no...', '搜索会话或关联单号…')}
-              className="v4-input w-full pl-9"
+              className="v4-input w-full pl-10"
             />
           </div>
 

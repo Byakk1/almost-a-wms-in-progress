@@ -43,7 +43,7 @@ export const V4FilterBar: React.FC<V4FilterBarProps> = ({
                 if (e.key === 'Enter') onSearchSubmit?.();
               }}
               placeholder={searchPlaceholder || tr('Search keyword, code, SKU...', '搜索单号、关键词、SKU…')}
-              className="v4-input w-full pl-9 pr-4"
+              className="v4-input w-full pl-10 pr-4"
             />
           </div>
         )}

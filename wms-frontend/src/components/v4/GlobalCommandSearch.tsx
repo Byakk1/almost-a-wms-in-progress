@@ -144,7 +144,7 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
               'Search screen, station, or legacy menu name (e.g. Scan Form, 拦截管理, 按SKU打包)...',
               '输入页面名、工位名或老系统菜单别名（如：按SKU打包、二次分拣、批量更改签出重、Scan Form）…',
             )}
-            className="v4-input w-full pl-9"
+            className="v4-input w-full pl-10"
           />
         </div>
 

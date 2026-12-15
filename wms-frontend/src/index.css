@@ -1,3 +1,6 @@
+/* Explicit layer order MUST precede all @import statements (CSS Cascade 5 §6.4.1) */
+@layer theme, base, components, utilities;
+
 @import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap");
 
 /* Tailwind v4 without Preflight so Ant Design Form/Modal/DatePicker primitives do not collide */
@@ -159,8 +162,9 @@ h1, h2, h3, h4, h5, h6 {
   background: var(--text-secondary);
 }
 
-/* V4 Surface Primitives */
-.v4-card {
+@layer components {
+  /* V4 Surface Primitives */
+  .v4-card {
   background: var(--bg-card);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
@@ -332,6 +336,7 @@ h1, h2, h3, h4, h5, h6 {
 }
 .v4-table tbody td:last-child {
   border-radius: 0 var(--radius-row) var(--radius-row) 0;
+}
 }
 
 /* Ant Design V4 Harmonization (Modals, Drawers, Forms, Selects, DatePickers, Descriptions) */
