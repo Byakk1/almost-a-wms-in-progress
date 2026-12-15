@@ -342,6 +342,12 @@ export class CustomersService {
         customerCode: r.customer?.code ?? '',
         type: r.type,
         amount: Number(r.amount),
+        currency: r.currency ?? 'CAD',
+        balanceBefore: r.balanceBefore !== null && r.balanceBefore !== undefined ? Number(r.balanceBefore) : null,
+        balanceAfter: r.balanceAfter !== null && r.balanceAfter !== undefined ? Number(r.balanceAfter) : null,
+        refType: r.refType ?? null,
+        refId: r.refId ?? null,
+        operatorId: r.operatorId ?? null,
         description: r.description ?? '',
         createdAt: this.formatDate(r.createdAt),
       })),
@@ -360,35 +366,42 @@ export class CustomersService {
    *
    * No credit-limit check — see CreateCustomerTransactionDto for why.
    */
-  async createTransaction(dto: CreateCustomerTransactionDto) {
+  async createTransaction(dto: CreateCustomerTransactionDto, operatorId?: string) {
     return this.prisma.$transaction(async (tx) => {
       const customer = await tx.customer.findUnique({ where: { id: dto.customerId } });
       if (!customer) throw new NotFoundException('客户不存在');
 
-      const created = await tx.customerTransaction.create({
-        data: {
-          customerId: dto.customerId,
-          type: dto.type,
-          amount: dto.amount,
-          description: dto.description,
-        },
-      });
-
+      // Mutate balance atomically FIRST so balanceBefore/balanceAfter are race-free.
       const updated = await tx.customer.update({
         where: { id: dto.customerId },
         data: { balance: { increment: dto.amount } },
       });
       const after = Number(updated.balance);
       const before = Number(updated.balance.minus(dto.amount));
+      const currency = (customer.billingCurrency || 'CAD').toUpperCase();
 
-      // balanceBefore/After are not columns on CustomerTransaction, so the audit row
-      // is what preserves the before/after pair for reconciliation.
+      const created = await tx.customerTransaction.create({
+        data: {
+          customerId: dto.customerId,
+          type: dto.type,
+          amount: dto.amount,
+          currency,
+          balanceBefore: before,
+          balanceAfter: after,
+          refType: 'MANUAL',
+          refId: null,
+          operatorId: operatorId ?? null,
+          description: dto.description,
+        },
+      });
+
       await this.opLog.log(
         {
           entityType: 'CUSTOMER', entityId: dto.customerId, action: 'ACCOUNT_TRANSACTION',
+          operatorId,
           beforeData: { balance: before },
-          afterData: { balance: after, type: dto.type, amount: dto.amount },
-          description: `客户 ${customer.name} 账户${dto.type === 'topup' ? '充值' : dto.type === 'deduction' ? '扣款' : '调整'} ${dto.amount}，余额 ${before} → ${after}`,
+          afterData: { balance: after, type: dto.type, amount: dto.amount, currency },
+          description: `客户 ${customer.name} 账户${dto.type === 'topup' ? '充值' : dto.type === 'deduction' ? '扣款' : '调整'} ${dto.amount} ${currency}，余额 ${before} → ${after}`,
         },
         tx,
       );
@@ -399,9 +412,13 @@ export class CustomersService {
         customerName: customer.name,
         type: created.type,
         amount: Number(created.amount),
+        currency,
+        refType: created.refType,
+        refId: created.refId,
+        operatorId: created.operatorId,
         description: created.description ?? '',
         balanceBefore: before,
-        balanceAfter: Number(updated.balance),
+        balanceAfter: after,
         createdAt: this.formatDate(created.createdAt),
       };
     });

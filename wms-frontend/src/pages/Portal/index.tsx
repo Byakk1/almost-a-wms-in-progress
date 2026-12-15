@@ -42,6 +42,7 @@ const CustomerPortal: React.FC = () => {
   const [warehouses, setWarehouses] = useState<any[]>([]);
   const [selectedInventoryIds, setSelectedInventoryIds] = useState<string[]>([]);
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
+  const [selectedBillIds, setSelectedBillIds] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Unclaimed parcel exact-tracking lookup
@@ -93,6 +94,7 @@ const CustomerPortal: React.FC = () => {
       setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
       setSelectedInventoryIds([]);
       setSelectedOrderIds([]);
+      setSelectedBillIds([]);
     } catch (e: any) {
       setErrorMsg(
         e?.response?.data?.message ||
@@ -406,16 +408,56 @@ const CustomerPortal: React.FC = () => {
         )}
 
         {tab === 'bills' && (
-          <Table<any>
-            rowKey="id"
-            dataSource={bills}
-            columns={[
-              { title: tr('Bill No.', '账单号'), dataIndex: 'billNo' },
-              { title: tr('Period', '账期'), dataIndex: 'period' },
-              { title: tr('Amount', '金额'), dataIndex: 'amount', render: (v) => Number(v).toFixed(2) },
-              { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <Tag color={v === 'paid' ? 'green' : 'gold'}>{v}</Tag> },
-            ]}
-          />
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <V4ExportButton
+                entityType="BILL"
+                apiPrefix="/portal/exports"
+                supportedFormats={['XLSX', 'PDF']}
+                defaultFormat="XLSX"
+                selectedIds={selectedBillIds}
+                onSubmitted={() => setSelectedBillIds([])}
+                label={tr('Export Bills', '导出对账单')}
+              />
+            </div>
+            <Table<any>
+              rowKey="id"
+              dataSource={bills}
+              rowSelection={{
+                selectedRowKeys: selectedBillIds,
+                onChange: (keys) => setSelectedBillIds(keys.map(String)),
+              }}
+              columns={[
+                { title: tr('Bill No.', '账单号'), dataIndex: 'billNo' },
+                { title: tr('Period', '账期'), dataIndex: 'period' },
+                {
+                  title: tr('Amount', '金额'),
+                  render: (_, r) => `${Number(r.amount).toFixed(2)} ${r.currency || 'CAD'}`,
+                },
+                {
+                  title: tr('Status', '状态'),
+                  dataIndex: 'status',
+                  render: (v) => <Tag color={v === 'paid' ? 'green' : 'gold'}>{v}</Tag>,
+                },
+                {
+                  title: tr('Export', '导出'),
+                  width: 140,
+                  render: (_, r) => (
+                    <V4ExportButton
+                      entityType="BILL"
+                      apiPrefix="/portal/exports"
+                      filters={{ billId: r.id }}
+                      supportedFormats={['PDF', 'XLSX']}
+                      defaultFormat="PDF"
+                      size="small"
+                      type="link"
+                      label={tr('Download', '导出')}
+                    />
+                  ),
+                },
+              ]}
+            />
+          </div>
         )}
 
         {tab === 'returns' && (
@@ -513,21 +555,36 @@ const CustomerPortal: React.FC = () => {
         )}
 
         {tab === 'ledger' && (
-          <Table<any>
-            rowKey="id"
-            dataSource={transactions}
-            columns={[
-              { title: tr('Type', '交易类型'), dataIndex: 'type', width: 130, render: (v) => <Tag>{v}</Tag> },
-              {
-                title: tr('Amount', '变动金额'),
-                dataIndex: 'amount',
-                width: 130,
-                render: (v) => <strong className={Number(v) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>{Number(v).toFixed(2)}</strong>,
-              },
-              { title: tr('Description', '说明'), dataIndex: 'description' },
-              { title: tr('Time', '时间'), dataIndex: 'createdAt', width: 175, render: (v) => String(v).slice(0, 19).replace('T', ' ') },
-            ]}
-          />
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <V4ExportButton
+                entityType="ACCOUNT_FLOW"
+                apiPrefix="/portal/exports"
+                supportedFormats={['XLSX', 'CSV']}
+                defaultFormat="XLSX"
+                label={tr('Export Account Flow', '导出账户流水')}
+              />
+            </div>
+            <Table<any>
+              rowKey="id"
+              dataSource={transactions}
+              columns={[
+                { title: tr('Type', '交易类型'), dataIndex: 'type', width: 130, render: (v) => <Tag>{v}</Tag> },
+                {
+                  title: tr('Amount', '变动金额'),
+                  dataIndex: 'amount',
+                  width: 150,
+                  render: (v, r) => (
+                    <strong className={Number(v) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                      {Number(v).toFixed(2)} {r.currency || ''}
+                    </strong>
+                  ),
+                },
+                { title: tr('Description', '说明'), dataIndex: 'description' },
+                { title: tr('Time', '时间'), dataIndex: 'createdAt', width: 175, render: (v) => String(v).slice(0, 19).replace('T', ' ') },
+              ]}
+            />
+          </div>
         )}
       </V4Card>
 

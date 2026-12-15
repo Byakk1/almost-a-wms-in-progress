@@ -12,14 +12,19 @@ import {
 } from 'class-validator';
 import type { ExportEntityType, ExportFileFormat } from '../export.types';
 
-export const BATCH1_ENTITY_TYPES = [
+export const SUPPORTED_EXPORT_ENTITY_TYPES = [
   'OUTBOUND_ORDER',
   'INVENTORY_STOCK',
   'INVENTORY_FLOW',
   'STOCK_COUNT',
   'OUTBOUND_EXCEPTION',
   'REPORT',
+  'BILL',
+  'ACCOUNT_FLOW',
+  'PAYMENT_RECEIPTS',
 ] as const;
+
+export const BATCH1_ENTITY_TYPES = SUPPORTED_EXPORT_ENTITY_TYPES;
 
 export class ExportColumnMappingDto {
   @IsString()
@@ -68,11 +73,11 @@ export class UpdateExportTemplateDto {
 }
 
 export class CreateExportJobDto {
-  @IsIn(BATCH1_ENTITY_TYPES)
+  @IsIn(SUPPORTED_EXPORT_ENTITY_TYPES)
   entityType!: ExportEntityType;
 
   @IsOptional()
-  @IsIn(['XLSX', 'CSV'])
+  @IsIn(['XLSX', 'CSV', 'PDF'])
   fileFormat?: ExportFileFormat;
 
   @IsOptional()

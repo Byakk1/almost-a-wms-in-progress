@@ -1,8 +1,10 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { BillsService } from './bills.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { ok } from '../common/api-response';
 import { FinalizeBillDto, GenerateBillDto, ListBillsQueryDto } from './dto/bill.dto';
+
+type StaffReq = { user?: { sub?: string } };
 
 /**
  * Role split (PRD §10 decision 7): generating and reading a bill is a service
@@ -19,9 +21,9 @@ export class BillsController {
 
   @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
   @Post('generate')
-  async generateBill(@Body() body: GenerateBillDto) {
+  async generateBill(@Body() body: GenerateBillDto, @Req() req?: StaffReq) {
     const result = await this.billsService.generateMonthlyBill(
-      body.customerId, body.period, body.actuals ?? [], body.confirmations ?? [],
+      body.customerId, body.period, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub,
     );
     return ok(result);
   }
@@ -47,13 +49,13 @@ export class BillsController {
 
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post(':id/finalize')
-  async finalize(@Param('id') id: string, @Body() body: FinalizeBillDto) {
-    return ok(await this.billsService.finalize(id, body.actuals ?? [], body.confirmations ?? []));
+  async finalize(@Param('id') id: string, @Body() body: FinalizeBillDto, @Req() req?: StaffReq) {
+    return ok(await this.billsService.finalize(id, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post(':id/mark-paid')
-  async markPaid(@Param('id') id: string) {
-    return ok(await this.billsService.markPaid(id));
+  async markPaid(@Param('id') id: string, @Req() req?: StaffReq) {
+    return ok(await this.billsService.markPaid(id, req?.user?.sub));
   }
 }

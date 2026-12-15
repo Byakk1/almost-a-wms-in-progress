@@ -577,6 +577,7 @@ model CustomerBill {
   customerId String
   customer   Customer  @relation(fields: [customerId], references: [id])
   period     String
+  currency   String    @default("CAD")
   amount     Decimal
   paidAmount Decimal   @default(0)
   status     String    @default("unpaid")
@@ -597,6 +598,7 @@ model CustomerBill {
   updatedAt  DateTime  @updatedAt
 
   items          BillItem[]
+  chargeDetails  BillChargeDetail[]
   paymentNotices PaymentNotice[]
   manualCharges  ManualCharge[]
 
@@ -618,6 +620,30 @@ model BillItem {
   kind          String?
   // E4: true for lines whose amount is not yet final (pending fuel, review flags).
   isProvisional Boolean @default(false)
+}
+
+model BillChargeDetail {
+  id          String       @id @default(cuid())
+  billId      String
+  bill        CustomerBill @relation(fields: [billId], references: [id], onDelete: Cascade)
+  sourceType  String // OUTBOUND_ORDER | RECEIVING_ORDER | RETURN_ORDER | PACKAGING_CONSUMPTION | FBA_CHARGE | MANUAL_CHARGE | STORAGE_SNAPSHOT
+  sourceId    String
+  sourceNo    String?
+  feeType     String
+  kind        String       @default("BASE") // BASE | SURCHARGE | TAX | UNPRICED
+  description String?
+  eventDate   DateTime?
+  quantity    Decimal?     @db.Decimal(14, 4)
+  unit        String?
+  unitPrice   Decimal?     @db.Decimal(14, 4)
+  amount      Decimal      @db.Decimal(14, 2)
+  currency    String       @default("CAD")
+  meta        Json?
+  createdAt   DateTime     @default(now())
+
+  @@index([billId, feeType])
+  @@index([billId, sourceType])
+  @@index([sourceType, sourceId])
 }
 
 // ─── E4: tax rates (public law — safe in the repo) ───────────────────────────

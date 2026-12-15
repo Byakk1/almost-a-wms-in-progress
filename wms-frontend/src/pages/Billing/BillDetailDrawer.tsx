@@ -32,7 +32,7 @@ import {
 import type { BillDetail, BillItem, BillItemKind, BillStatus, ConfirmationCode } from './api';
 import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
-import { V4StatusPill, type V4Tone } from '../../components/v4';
+import { V4ExportButton, V4StatusPill, type V4Tone } from '../../components/v4';
 
 interface Props {
   /** Bill to show; null closes the drawer. */
@@ -249,6 +249,13 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
       extra={
         bill && (
           <Space>
+            <V4ExportButton
+              entityType="BILL"
+              filters={{ billId: bill.id }}
+              supportedFormats={['PDF', 'XLSX']}
+              defaultFormat="PDF"
+              label={tr('Export Statement', '导出对账单')}
+            />
             {canFinalize && bill.isProvisional && (
               <Button onClick={openFinalize}>{tr('Finalize / Adjust', '补录 / 确认')}</Button>
             )}

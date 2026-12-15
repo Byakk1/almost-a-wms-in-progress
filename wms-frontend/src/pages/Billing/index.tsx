@@ -24,6 +24,7 @@ import {
   IconOutbound,
   V4Card,
   V4DataTable,
+  V4ExportButton,
   V4FilterBar,
   V4KpiCard,
   V4PageHeader,
@@ -56,6 +57,7 @@ const BillingDashboard: React.FC = () => {
 
   // Table pagination & data
   const [loading, setLoading] = useState(false);
+  const [selectedBillIds, setSelectedBillIds] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [loaded, setLoaded] = useState<{ period: string | undefined; rows: Bill[]; total: number }>({
@@ -139,6 +141,7 @@ const BillingDashboard: React.FC = () => {
         });
         const rows = res?.data ?? [];
         setLoaded({ period, rows, total: res?.pagination?.total ?? rows.length });
+        setSelectedBillIds([]);
       } catch {
         setLoaded((prev) => ({ ...prev, rows: [] }));
       } finally {
@@ -301,6 +304,20 @@ const BillingDashboard: React.FC = () => {
         )}
         extra={
           <Space>
+            <V4ExportButton
+              entityType="BILL"
+              supportedFormats={['XLSX', 'PDF']}
+              defaultFormat="XLSX"
+              selectedIds={selectedBillIds}
+              onSubmitted={() => setSelectedBillIds([])}
+              filters={{
+                customerId: customerId || undefined,
+                period: periodVal ? dayjs(periodVal).format('YYYY-MM') : undefined,
+                status: statusFilter || undefined,
+                isProvisional: provisionalFilter === '' ? undefined : provisionalFilter === 'true',
+              }}
+              label={tr('Export Bills', '导出账单')}
+            />
             <Button onClick={() => setUnbilledOpen(true)}>
               {tr('Unbilled Preview', '实时未出账预览')}
             </Button>
@@ -413,8 +430,12 @@ const BillingDashboard: React.FC = () => {
         <V4DataTable<Bill>
           columns={columns}
           dataSource={loaded.rows}
-          rowKey={(r, i) => `${r.id}-${i}`}
+          rowKey="id"
           loading={loading}
+          rowSelection={{
+            selectedKeys: selectedBillIds,
+            onChange: setSelectedBillIds,
+          }}
           onRowClick={(r) => setDrawerId(r.id)}
           rowActions={getRowActions}
           pagination={{

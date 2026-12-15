@@ -128,6 +128,8 @@ export const PORTAL_EXPORT_ENTITY_TYPES = [
   'OUTBOUND_ORDER',
   'INVENTORY_STOCK',
   'INVENTORY_FLOW',
+  'BILL',
+  'ACCOUNT_FLOW',
 ] as const;
 
 export class PortalCreateExportJobDto {
@@ -135,8 +137,8 @@ export class PortalCreateExportJobDto {
   entityType: (typeof PORTAL_EXPORT_ENTITY_TYPES)[number];
 
   @IsOptional()
-  @IsIn(['XLSX', 'CSV'])
-  fileFormat?: 'XLSX' | 'CSV';
+  @IsIn(['XLSX', 'CSV', 'PDF'])
+  fileFormat?: 'XLSX' | 'CSV' | 'PDF';
 
   @IsOptional()
   @IsObject()

@@ -22,6 +22,8 @@ export interface V4ExportModeOption {
   label: string;
 }
 
+export type ExportFileFormatFE = 'XLSX' | 'CSV' | 'PDF';
+
 export interface V4ExportButtonProps {
   entityType: ExportEntityTypeFE;
   filters?: Record<string, unknown>;
@@ -30,8 +32,8 @@ export interface V4ExportButtonProps {
   modeOptions?: V4ExportModeOption[];
   modeOptionKey?: string;
   defaultMode?: string;
-  supportedFormats?: Array<'XLSX' | 'CSV'>;
-  defaultFormat?: 'XLSX' | 'CSV';
+  supportedFormats?: ExportFileFormatFE[];
+  defaultFormat?: ExportFileFormatFE;
   apiPrefix?: string;
   label?: string;
   size?: 'small' | 'middle' | 'large';
@@ -63,7 +65,7 @@ export const V4ExportButton: React.FC<V4ExportButtonProps> = ({
 
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<'ALL' | 'SELECTED'>('ALL');
-  const [fileFormat, setFileFormat] = useState<'XLSX' | 'CSV'>(
+  const [fileFormat, setFileFormat] = useState<ExportFileFormatFE>(
     supportedFormats.includes(defaultFormat) ? defaultFormat : supportedFormats[0] ?? 'XLSX',
   );
   const [selectedMode, setSelectedMode] = useState<string>(
@@ -158,7 +160,8 @@ export const V4ExportButton: React.FC<V4ExportButtonProps> = ({
           onChange={(e) => setFileFormat(e.target.value)}
           options={supportedFormats.map((fmt) => ({
             value: fmt,
-            label: fmt === 'XLSX' ? 'Excel (.xlsx)' : 'CSV (.csv)',
+            label:
+              fmt === 'XLSX' ? 'Excel (.xlsx)' : fmt === 'PDF' ? 'PDF (.pdf)' : 'CSV (.csv)',
           }))}
         />
       </div>

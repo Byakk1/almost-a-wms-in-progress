@@ -92,8 +92,32 @@ type Line = {
   isProvisional: boolean;
 };
 
+type ChargeDetailDraft = {
+  sourceType:
+    | 'OUTBOUND_ORDER'
+    | 'RECEIVING_ORDER'
+    | 'RETURN_ORDER'
+    | 'PACKAGING_CONSUMPTION'
+    | 'FBA_CHARGE'
+    | 'MANUAL_CHARGE'
+    | 'STORAGE_SNAPSHOT';
+  sourceId: string;
+  sourceNo: string | null;
+  feeType: string;
+  kind: LineKind;
+  description: string | null;
+  eventDate: Date | null;
+  quantity: number | null;
+  unit: string | null;
+  unitPrice: number | null;
+  amount: number;
+  currency: string;
+  meta?: Prisma.InputJsonValue;
+};
+
 type Computed = {
   lines: Line[];
+  chargeDetails: ChargeDetailDraft[];
   total: number;
   warnings: string[];
   isProvisional: boolean;
@@ -194,6 +218,7 @@ export class BillsService {
     period: string,
     actuals: ActualDto[] = [],
     confirmations: ConfirmationCode[] = [],
+    operatorId?: string,
   ) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
       throw new BadRequestException(`账期格式应为 YYYY-MM，收到 ${period}`);
@@ -210,8 +235,10 @@ export class BillsService {
     };
     await refuseIfBilled();
 
-    const c = await this.compute(customerId, period, actuals, confirmations);
+    const currency = (customer.billingCurrency || 'CAD').toUpperCase();
+    const c = await this.compute(customerId, period, actuals, confirmations, undefined, currency);
     const { from, to } = this.window(period);
+    const details = c.chargeDetails ?? [];
 
     // The whole transaction is retried on a billNo collision: retrying inside it
     // would run against an already-aborted transaction.
@@ -222,12 +249,13 @@ export class BillsService {
 
           const bill = await tx.customerBill.create({
             data: {
-              billNo, customerId, period, amount: c.total, status: 'unpaid',
+              billNo, customerId, period, currency, amount: c.total, status: 'unpaid',
               dueDate: new Date(to.getTime() + 15 * 24 * 60 * 60 * 1000),
               isProvisional: c.isProvisional,
               warnings: c.warnings,
               taxRegistrationNo: process.env.BILLING_TAX_REG_NO ?? null,
               items: { create: c.lines },
+              ...(details.length > 0 ? { chargeDetails: { create: details } } : {}),
             },
             include: { items: true },
           });
@@ -246,24 +274,32 @@ export class BillsService {
           // The balance is the point of a bill. Posting it here — in the same
           // transaction — is what makes the customer's account reflect what they
           // owe (or credit back when a net negative credit memo bill is issued).
+          // Mutate balance atomically FIRST so balanceBefore/balanceAfter are race-free.
+          const { before, after } = await this.moveBalance(tx, customerId, c.total !== 0 ? -c.total : 0);
           if (c.total !== 0) {
             await tx.customerTransaction.create({
               data: {
                 customerId,
                 type: c.total > 0 ? 'deduction' : 'adjustment',
                 amount: -c.total,
+                currency,
+                balanceBefore: before,
+                balanceAfter: after,
+                refType: 'CUSTOMER_BILL',
+                refId: bill.id,
+                operatorId: operatorId ?? null,
                 description: `${period} 月度账单 ${billNo}`,
               },
             });
           }
-          const { before, after } = await this.moveBalance(tx, customerId, c.total !== 0 ? -c.total : 0);
 
           await this.opLog.log({
             entityType: 'CustomerBill', entityId: bill.id, action: 'GENERATE',
+            operatorId,
             beforeData: { balance: before },
-            afterData: { balance: after, amount: c.total, billNo, isProvisional: c.isProvisional },
+            afterData: { balance: after, amount: c.total, currency, billNo, isProvisional: c.isProvisional },
             description:
-              `生成 ${period} 账单 ${billNo}，共 ${c.lines.length} 项，合计 ${c.total}` +
+              `生成 ${period} 账单 ${billNo}，共 ${c.lines.length} 项，合计 ${c.total} ${currency}` +
               `${c.isProvisional ? '（待确认）' : ''}` +
               `${c.warnings.length ? `，${c.warnings.length} 项提示` : ''}`,
           }, tx);
@@ -344,13 +380,20 @@ export class BillsService {
     };
   }
 
-  async finalize(id: string, actuals: ActualDto[] = [], confirmations: ConfirmationCode[] = []) {
+  async finalize(
+    id: string,
+    actuals: ActualDto[] = [],
+    confirmations: ConfirmationCode[] = [],
+    operatorId?: string,
+  ) {
     const bill = await this.getOrThrow(id);
     const notProvisional = () =>
       new BadRequestException(`账单 ${bill.billNo} 不是待确认状态，无需 finalize`);
     if (!bill.isProvisional) throw notProvisional();
 
-    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations, bill.id);
+    const currency = ((bill as { currency?: string }).currency || 'CAD').toUpperCase();
+    const c = await this.compute(bill.customerId, bill.period, actuals, confirmations, bill.id, currency);
+    const details = c.chargeDetails ?? [];
 
     if (c.isProvisional) {
       const parts: string[] = [];
@@ -394,6 +437,9 @@ export class BillsService {
         : null;
 
       await tx.billItem.deleteMany({ where: { billId: id } });
+      if ((tx as any).billChargeDetail?.deleteMany) {
+        await (tx as any).billChargeDetail.deleteMany({ where: { billId: id } });
+      }
       const updated = await tx.customerBill.update({
         where: { id },
         data: {
@@ -403,22 +449,32 @@ export class BillsService {
           finalizedAt: new Date(),
           warnings: partialNote ? [...c.warnings, confirmedNote, partialNote] : [...c.warnings, confirmedNote],
           items: { create: c.lines },
+          ...(details.length > 0 ? { chargeDetails: { create: details } } : {}),
         },
         include: { items: true, customer: { select: { code: true, name: true } } },
       });
 
+      const { before, after } = await this.moveBalance(tx, bill.customerId, -delta);
       if (delta !== 0) {
         await tx.customerTransaction.create({
           data: {
-            customerId: bill.customerId, type: 'deduction', amount: -delta,
+            customerId: bill.customerId,
+            type: 'deduction',
+            amount: -delta,
+            currency,
+            balanceBefore: before,
+            balanceAfter: after,
+            refType: 'CUSTOMER_BILL',
+            refId: bill.id,
+            operatorId: operatorId ?? null,
             description: `${bill.period} 账单 ${bill.billNo} finalize 调整`,
           },
         });
       }
-      const { before, after } = await this.moveBalance(tx, bill.customerId, -delta);
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'FINALIZE',
+        operatorId,
         beforeData: { status: locked.status, amount: oldAmount, isProvisional: true, balance: before },
         afterData: { status: nextStatus, amount: c.total, isProvisional: false, balance: after, delta },
         description:
@@ -446,7 +502,7 @@ export class BillsService {
    * amount; if finalize() later increases the bill, status moves to
    * `partially_paid` and a second markPaid() collects ONLY the unpaid delta.
    */
-  async markPaid(id: string) {
+  async markPaid(id: string, operatorId?: string) {
     const bill = await this.getOrThrow(id);
     assertTransition(bill.status, 'paid', BILL_TRANSITIONS, '账单');
 
@@ -475,6 +531,7 @@ export class BillsService {
       const alreadyPaid = round2(Number(updated.paidAmount ?? 0));
       const billAmount = round2(Number(updated.amount));
       const amount = round2(Math.max(0, billAmount - alreadyPaid));
+      const currency = ((updated as { currency?: string }).currency || 'CAD').toUpperCase();
 
       const settled = await tx.customerBill.update({
         where: { id },
@@ -482,12 +539,19 @@ export class BillsService {
         include: { items: true, customer: { select: { code: true, name: true } } },
       });
 
+      const { before, after } = await this.moveBalance(tx, bill.customerId, amount);
       if (amount !== 0) {
         await tx.customerTransaction.create({
           data: {
             customerId: bill.customerId,
             type: 'payment',
             amount,
+            currency,
+            balanceBefore: before,
+            balanceAfter: after,
+            refType: 'CUSTOMER_BILL',
+            refId: bill.id,
+            operatorId: operatorId ?? null,
             description:
               alreadyPaid > 0
                 ? `${bill.period} 账单 ${bill.billNo} 尾款收款`
@@ -495,10 +559,10 @@ export class BillsService {
           },
         });
       }
-      const { before, after } = await this.moveBalance(tx, bill.customerId, amount);
 
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'MARK_PAID',
+        operatorId,
         beforeData: { status: bill.status, paidAmount: alreadyPaid, balance: before },
         afterData: { status: 'paid', paidAmount: billAmount, balance: after, amount, billAmount, isProvisional: settled.isProvisional },
         description:
@@ -595,7 +659,10 @@ export class BillsService {
     actualsIn: ActualDto[],
     confirmations: ConfirmationCode[],
     forBillId?: string,
+    currency: string = 'CAD',
   ): Promise<Computed> {
+    const billCurrency = (currency || 'CAD').toUpperCase();
+    const chargeDetails: ChargeDetailDraft[] = [];
     const { utcFrom, utcTo, queryFrom, queryTo } = this.periodBounds(period);
     // Prices, tax rates, and surcharge windows use half-open [effectiveFrom, effectiveTo)
     // stored at UTC midnight calendar dates (e.g. NS HST 15%->14% effectiveTo=2025-04-01T00:00Z).
@@ -788,10 +855,56 @@ export class BillsService {
       dest: { countryCode: string | null; jurisdiction: string | null };
       carrier: string | null;
       appliesTo: Array<'SHIPPING' | 'HANDLING' | 'STORAGE'>;
+      source: {
+        sourceType: ChargeDetailDraft['sourceType'];
+        sourceId: string;
+        sourceNo: string | null;
+        eventDate: Date | null;
+        quantity?: number | null;
+        unit?: string | null;
+        unitPrice?: number | null;
+        description?: string | null;
+        meta?: Record<string, unknown> | null;
+      };
     }) => {
-      const { freight, handling, dest, originCountry } = args;
-      if (freight !== null) addBase('SHIPPING', freight, args.freightCard);
-      if (handling) addBase(handling.feeType, handling.amount, handling.card);
+      const { freight, handling, dest, originCountry, source } = args;
+      const baseMeta = source.meta ?? {};
+      if (freight !== null) {
+        addBase('SHIPPING', freight, args.freightCard);
+        chargeDetails.push({
+          sourceType: source.sourceType,
+          sourceId: source.sourceId,
+          sourceNo: source.sourceNo,
+          feeType: 'SHIPPING',
+          kind: 'BASE',
+          description: `${LABEL.SHIPPING}${args.carrier ? ` (${args.carrier})` : ''}`,
+          eventDate: source.eventDate,
+          quantity: 1,
+          unit: 'order',
+          unitPrice: round4(freight),
+          amount: round2(freight),
+          currency: billCurrency,
+          meta: { ...baseMeta, card: args.freightCard ?? null } as Prisma.InputJsonValue,
+        });
+      }
+      if (handling) {
+        addBase(handling.feeType, handling.amount, handling.card);
+        chargeDetails.push({
+          sourceType: source.sourceType,
+          sourceId: source.sourceId,
+          sourceNo: source.sourceNo,
+          feeType: handling.feeType,
+          kind: 'BASE',
+          description: source.description ?? (LABEL[handling.feeType] ?? handling.feeType),
+          eventDate: source.eventDate,
+          quantity: source.quantity ?? 1,
+          unit: source.unit ?? 'order',
+          unitPrice: source.unitPrice ?? round4(handling.amount),
+          amount: round2(handling.amount),
+          currency: billCurrency,
+          meta: { ...baseMeta, card: handling.card ?? null } as Prisma.InputJsonValue,
+        });
+      }
 
       let taxes: TaxRateDef[] = [];
       if (dest.countryCode && dest.jurisdiction) {
@@ -834,11 +947,49 @@ export class BillsService {
           if (l.pending) { b.pending += 1; pendingCodes.add(l.code); }
           else b.total += l.amount ?? 0;
           sur.set(l.code, b);
+          const surAmt = l.pending ? 0 : round2(l.amount ?? 0);
+          chargeDetails.push({
+            sourceType: source.sourceType,
+            sourceId: source.sourceId,
+            sourceNo: source.sourceNo,
+            feeType: l.code,
+            kind: 'SURCHARGE',
+            description: l.pending ? `${l.name}（待录入承运商实报实销）` : l.name,
+            eventDate: source.eventDate,
+            quantity: 1,
+            unit: 'event',
+            unitPrice: round4(surAmt),
+            amount: surAmt,
+            currency: billCurrency,
+            meta: { ...baseMeta, pending: Boolean(l.pending), calcType: l.calcType ?? null } as Prisma.InputJsonValue,
+          });
         } else if (l.kind === 'TAX') {
           const t = taxes.find((x) => `${x.taxType}_${x.jurisdiction}` === l.code)!;
           const b = tax.get(l.code) ?? { taxType: t.taxType, jurisdiction: t.jurisdiction, rate: t.ratePercent, qty: 0, basis: 0, total: 0 };
           b.qty += 1; b.basis += bd.taxableSubtotal; b.total += l.amount ?? 0;
           tax.set(l.code, b);
+          const taxAmt = round2(l.amount ?? 0);
+          chargeDetails.push({
+            sourceType: source.sourceType,
+            sourceId: source.sourceId,
+            sourceNo: source.sourceNo,
+            feeType: l.code,
+            kind: 'TAX',
+            description: `销售税 ${t.taxType} ${t.ratePercent}%（${t.jurisdiction}）`,
+            eventDate: source.eventDate,
+            quantity: round4(bd.taxableSubtotal),
+            unit: billCurrency,
+            unitPrice: round4(t.ratePercent / 100),
+            amount: taxAmt,
+            currency: billCurrency,
+            meta: {
+              ...baseMeta,
+              taxType: t.taxType,
+              jurisdiction: t.jurisdiction,
+              ratePercent: t.ratePercent,
+              taxableSubtotal: round2(bd.taxableSubtotal),
+            } as Prisma.InputJsonValue,
+          });
         }
       }
     };
@@ -932,6 +1083,24 @@ export class BillsService {
         dest: normalizeDestination(o.recipientCountry, o.recipientProvince),
         carrier: o.carrier ?? null,
         appliesTo: ['SHIPPING', 'HANDLING'],
+        source: {
+          sourceType: 'OUTBOUND_ORDER',
+          sourceId: o.id,
+          sourceNo: o.orderNo,
+          eventDate: o.shippedAt ?? null,
+          quantity: round4(weight),
+          unit: 'kg',
+          unitPrice: handling ? round4(handling.amount) : null,
+          meta: {
+            trackingNo: o.trackingNo ?? null,
+            carrier: o.carrier ?? null,
+            weightKg: round4(weight),
+            recipientZip: o.recipientZip ?? null,
+            recipientProvince: o.recipientProvince ?? null,
+            recipientCountry: o.recipientCountry ?? null,
+            warehouseCode: o.warehouse?.code ?? null,
+          },
+        },
       });
     }
 
@@ -963,6 +1132,16 @@ export class BillsService {
         dest: rxDest,
         carrier: null,
         appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'RECEIVING_ORDER',
+          sourceId: r.id,
+          sourceNo: r.receivingNo,
+          eventDate: r.completedAt ?? r.updatedAt,
+          quantity: round4(weight),
+          unit: 'kg',
+          unitPrice: round4(q.amount),
+          meta: { weightKg: round4(weight), storageType: r.storageType ?? null },
+        },
       });
     }
 
@@ -1004,6 +1183,16 @@ export class BillsService {
         dest: retDest,
         carrier: null,
         appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'RETURN_ORDER',
+          sourceId: ret.id,
+          sourceNo: ret.returnNo,
+          eventDate: ret.completedAt ?? null,
+          quantity: round4(weight),
+          unit: 'kg',
+          unitPrice: round4(q.amount),
+          meta: { weightKg: round4(weight), originalOrderNo: ret.originalOrderNo ?? null },
+        },
       });
     }
 
@@ -1022,6 +1211,17 @@ export class BillsService {
         dest: pkgDest,
         carrier: null,
         appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'PACKAGING_CONSUMPTION',
+          sourceId: pkg.id,
+          sourceNo: pkg.orderNo ?? pkg.material?.code ?? null,
+          eventDate: pkg.consumedAt ?? null,
+          quantity: Number(pkg.qty ?? 1),
+          unit: 'pcs',
+          unitPrice: round4(Number(pkg.unitPriceSnapshot ?? amount)),
+          description: pkg.material?.name ? `包材耗材：${pkg.material.name}` : LABEL.PACKAGING_MATERIAL,
+          meta: { materialCode: pkg.material?.code ?? null, materialName: pkg.material?.name ?? null, orderNo: pkg.orderNo ?? null },
+        },
       });
     }
 
@@ -1040,6 +1240,17 @@ export class BillsService {
         dest: fcDest,
         carrier: null,
         appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'FBA_CHARGE',
+          sourceId: fc.id,
+          sourceNo: fc.refNo ?? null,
+          eventDate: fc.chargedAt ?? null,
+          quantity: Number(fc.qty ?? 1),
+          unit: 'pcs',
+          unitPrice: round4(Number(fc.unitPriceSnapshot ?? amount)),
+          description: fc.feeName || LABEL.FBA_VAS_FEE,
+          meta: { feeRuleCode: fc.feeRuleCode ?? null, feeName: fc.feeName ?? null },
+        },
       });
     }
 
@@ -1061,9 +1272,35 @@ export class BillsService {
           dest: mcDest,
           carrier: null,
           appliesTo: ['HANDLING'],
+          source: {
+            sourceType: 'MANUAL_CHARGE',
+            sourceId: mc.id,
+            sourceNo: mc.chargeNo ?? null,
+            eventDate: mc.chargeDate ?? null,
+            quantity: 1,
+            unit: 'charge',
+            unitPrice: round4(amount),
+            description: mc.description || LABEL.MANUAL_RECEIVABLE,
+            meta: { chargeType: mc.chargeType ?? null, taxable: true },
+          },
         });
       } else {
         addBase('MANUAL_RECEIVABLE', amount, '手工应收台账（免税）');
+        chargeDetails.push({
+          sourceType: 'MANUAL_CHARGE',
+          sourceId: mc.id,
+          sourceNo: mc.chargeNo ?? null,
+          feeType: 'MANUAL_RECEIVABLE',
+          kind: 'BASE',
+          description: mc.description || '手工应收台账（免税）',
+          eventDate: mc.chargeDate ?? null,
+          quantity: 1,
+          unit: 'charge',
+          unitPrice: round4(amount),
+          amount: round2(amount),
+          currency: billCurrency,
+          meta: { chargeType: mc.chargeType ?? null, taxable: false } as Prisma.InputJsonValue,
+        });
       }
     }
 
@@ -1078,6 +1315,17 @@ export class BillsService {
         dest: stDest,
         carrier: null,
         appliesTo: ['STORAGE'],
+        source: {
+          sourceType: 'STORAGE_SNAPSHOT',
+          sourceId: `${g.warehouseId}:${period}:${g.feeType}`,
+          sourceNo: `${g.warehouseCode ?? g.warehouseId}/${period}`,
+          eventDate: utcTo,
+          quantity: round4(g.cbmDays),
+          unit: 'CBM·day',
+          unitPrice: g.cbmDays > 0 ? round4(g.amount / g.cbmDays) : 0,
+          description: `${LABEL[g.feeType] ?? g.feeType}（${g.warehouseCode ?? g.warehouseId}，${round4(g.cbmDays)} CBM·天）`,
+          meta: { warehouseId: g.warehouseId, warehouseCode: g.warehouseCode ?? null, cbmDays: round4(g.cbmDays), period },
+        },
       });
     }
     const storageGapsOpen = storage.gapDays.length > 0 && !confirmed.has('STORAGE_GAPS_ACCEPTED');
@@ -1177,12 +1425,33 @@ export class BillsService {
       blockers.push(msg);
     }
 
+    // Reconcile per-bucket rounding residuals onto the last detail row of each
+    // non-UNPRICED bucket so SUM(BillChargeDetail.amount) === CustomerBill.amount
+    // holds identically to the cent.
+    for (const line of lines) {
+      if (line.kind === 'UNPRICED') continue;
+      const bucketDetails = chargeDetails.filter(
+        (d) => d.kind === line.kind && d.feeType === line.feeType,
+      );
+      if (bucketDetails.length === 0) continue;
+      const detailSum = round2(bucketDetails.reduce((s, d) => s + d.amount, 0));
+      const diff = round2(line.totalAmount - detailSum);
+      if (diff !== 0) {
+        const last = bucketDetails[bucketDetails.length - 1];
+        last.amount = round2(last.amount + diff);
+        const prevMeta = (last.meta && typeof last.meta === 'object' && !Array.isArray(last.meta)
+          ? last.meta
+          : {}) as Record<string, unknown>;
+        last.meta = { ...prevMeta, roundingAdjustment: diff } as Prisma.InputJsonValue;
+      }
+    }
+
     const total = round2(lines.reduce((s, l) => s + l.totalAmount, 0));
     const isProvisional =
       pendingCodes.size > 0 || pendingConfirmations.length > 0 || blockers.length > 0;
 
     return {
-      lines, total, warnings, isProvisional,
+      lines, chargeDetails, total, warnings, isProvisional,
       pendingCodes: [...pendingCodes], pendingConfirmations, blockers,
       sourceEvents: {
         outboundOrders: orders.length,
@@ -1209,7 +1478,15 @@ export class BillsService {
     customerId: string, from: Date, to: Date, atIso: string, bump: (reason: string) => void,
   ) {
     const out = {
-      groups: [] as Array<{ feeType: string; amount: number; card?: string; warehouseAddress: string | null }>,
+      groups: [] as Array<{
+        warehouseId: string;
+        warehouseCode: string | null;
+        feeType: string;
+        amount: number;
+        cbmDays: number;
+        card?: string;
+        warehouseAddress: string | null;
+      }>,
       cbmDays: new Map<string, number>(),
       gapDays: [] as string[],
       pendingDays: [] as string[],
@@ -1307,13 +1584,19 @@ export class BillsService {
 
     const warehouses = await this.prisma.warehouse.findMany({
       where: { id: { in: [...groups.values()].map((g) => g.warehouseId) } },
-      select: { id: true, address: true },
+      select: { id: true, code: true, address: true },
     });
-    const address = new Map(warehouses.map((w) => [w.id, w.address]));
+    const whMap = new Map(warehouses.map((w) => [w.id, w]));
     for (const g of groups.values()) {
+      const wh = whMap.get(g.warehouseId);
       out.groups.push({
-        feeType: g.feeType, amount: round2(g.amount), card: g.card,
-        warehouseAddress: address.get(g.warehouseId) ?? null,
+        warehouseId: g.warehouseId,
+        warehouseCode: wh?.code ?? null,
+        feeType: g.feeType,
+        amount: round2(g.amount),
+        cbmDays: g.cbmDays,
+        card: g.card,
+        warehouseAddress: wh?.address ?? null,
       });
       out.cbmDays.set(g.feeType, (out.cbmDays.get(g.feeType) ?? 0) + g.cbmDays);
     }

@@ -7,6 +7,7 @@ import { useI18n } from '../../../i18n';
 import {
   V4Card,
   V4DataTable,
+  V4ExportButton,
   V4FilterBar,
   V4KpiCard,
   V4PageHeader,
@@ -259,15 +260,26 @@ const AccountFlow: React.FC = () => {
               onRefresh={() => void fetchFlows()}
               loading={loading}
               extra={
-                <button
-                  type="button"
-                  disabled={!canWrite}
-                  onClick={() => setOpen(true)}
-                  className="v4-btn-primary"
-                >
-                  <IconPlus />
-                  <span>{tr('Record Entry', '记一笔')}</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <V4ExportButton
+                    entityType="ACCOUNT_FLOW"
+                    supportedFormats={['XLSX', 'CSV']}
+                    filters={{
+                      customerId: customerId || undefined,
+                      type: typeFilter || undefined,
+                    }}
+                    label={tr('Export Ledger', '导出流水')}
+                  />
+                  <button
+                    type="button"
+                    disabled={!canWrite}
+                    onClick={() => setOpen(true)}
+                    className="v4-btn-primary"
+                  >
+                    <IconPlus />
+                    <span>{tr('Record Entry', '记一笔')}</span>
+                  </button>
+                </div>
               }
             />
           }

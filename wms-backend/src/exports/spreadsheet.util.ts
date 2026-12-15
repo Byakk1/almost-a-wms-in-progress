@@ -26,6 +26,13 @@ export const TEXT_IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
   'exceptionNo',
   'countNo',
   'refNo',
+  'refId',
+  'sourceNo',
+  'noticeNo',
+  'exchangeNo',
+  'referenceNo',
+  'taxRegistrationNo',
+  'swiftCode',
   'batchNo',
   'barcode',
 ]);

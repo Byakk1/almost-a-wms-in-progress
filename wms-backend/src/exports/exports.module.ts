@@ -10,6 +10,9 @@ import { InventoryFlowExportHandler } from './handlers/inventory-flow.handler';
 import { StockCountExportHandler } from './handlers/stock-count.handler';
 import { OutboundExceptionExportHandler } from './handlers/outbound-exception.handler';
 import { ReportExportHandler } from './handlers/report.handler';
+import { BillExportHandler } from './handlers/bill.handler';
+import { AccountFlowExportHandler } from './handlers/account-flow.handler';
+import { PaymentReceiptsExportHandler } from './handlers/payment-receipts.handler';
 
 @Module({
   imports: [forwardRef(() => ReportsModule)],
@@ -24,6 +27,9 @@ import { ReportExportHandler } from './handlers/report.handler';
     StockCountExportHandler,
     OutboundExceptionExportHandler,
     ReportExportHandler,
+    BillExportHandler,
+    AccountFlowExportHandler,
+    PaymentReceiptsExportHandler,
   ],
   exports: [ExportsService, ExportWorkerService, LocalDiskExportStorage],
 })
@@ -36,6 +42,9 @@ export class ExportsModule implements OnModuleInit {
     private readonly stockCountHandler: StockCountExportHandler,
     private readonly outboundExceptionHandler: OutboundExceptionExportHandler,
     private readonly reportHandler: ReportExportHandler,
+    private readonly billHandler: BillExportHandler,
+    private readonly accountFlowHandler: AccountFlowExportHandler,
+    private readonly paymentReceiptsHandler: PaymentReceiptsExportHandler,
   ) {}
 
   onModuleInit(): void {
@@ -45,5 +54,8 @@ export class ExportsModule implements OnModuleInit {
     this.worker.registerHandler(this.stockCountHandler);
     this.worker.registerHandler(this.outboundExceptionHandler);
     this.worker.registerHandler(this.reportHandler);
+    this.worker.registerHandler(this.billHandler);
+    this.worker.registerHandler(this.accountFlowHandler);
+    this.worker.registerHandler(this.paymentReceiptsHandler);
   }
 }

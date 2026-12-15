@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { CustomersService } from './customers.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -28,7 +28,7 @@ export class CustomerTransactionsController {
 
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post()
-  async create(@Body() body: CreateCustomerTransactionDto) {
-    return ok(await this.customersService.createTransaction(body));
+  async create(@Body() body: CreateCustomerTransactionDto, @Req() req?: { user?: { sub?: string } }) {
+    return ok(await this.customersService.createTransaction(body, req?.user?.sub));
   }
 }

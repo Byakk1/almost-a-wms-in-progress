@@ -3,7 +3,7 @@ import { Button, Checkbox, Form, Input, InputNumber, Modal, Select, Space, Table
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
-import { V4Card, V4PageHeader, V4Segmented } from '../../../components/v4';
+import { V4Card, V4ExportButton, V4PageHeader, V4Segmented } from '../../../components/v4';
 
 const FinanceReceiptsPage: React.FC = () => {
   const { tr } = useI18n();
@@ -99,6 +99,19 @@ const FinanceReceiptsPage: React.FC = () => {
         )}
         extra={
           <Space>
+            <V4ExportButton
+              entityType="PAYMENT_RECEIPTS"
+              supportedFormats={['XLSX', 'CSV']}
+              defaultFormat="XLSX"
+              modeOptionKey="mode"
+              defaultMode="all"
+              modeOptions={[
+                { value: 'all', label: tr('All (Notices + FX)', '全部（水单 + 换汇双表）') },
+                { value: 'notices', label: tr('Payment Notices Only', '仅收款水单') },
+                { value: 'exchanges', label: tr('FX Exchanges Only', '仅换汇记录') },
+              ]}
+              label={tr('Export Receipts', '导出水单/换汇')}
+            />
             <Button type="primary" onClick={() => setCreateOpen(true)}>
               {tr('+ Record Remittance', '+ 登记收款通知')}
             </Button>
