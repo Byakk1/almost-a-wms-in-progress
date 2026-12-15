@@ -5,6 +5,7 @@ import { useI18n } from '../../../i18n';
 import {
   V4Card,
   V4DataTable,
+  V4ExportButton,
   V4FilterBar,
   V4PageHeader,
   V4StatusPill,
@@ -255,6 +256,16 @@ const InventoryFlow: React.FC = () => {
           'Trace transaction-by-transaction stock movements (inbound, outbound, freeze, adjust, transfer) by warehouse & product',
           '按仓库 + 商品查询库存事务（冻结 / 出库 / 调整等）的逐笔流水'
         )}
+        extra={
+          <V4ExportButton
+            entityType="INVENTORY_FLOW"
+            filters={{
+              warehouseId: warehouseId || undefined,
+              productId: productId || undefined,
+            }}
+            label={tr('Export Ledger', '导出库存流水')}
+          />
+        }
       />
 
       <V4Card

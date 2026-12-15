@@ -1,9 +1,13 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import type * as fs from 'node:fs';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
@@ -13,106 +17,67 @@ import {
   scopedWarehouseId,
 } from '../common/warehouse-scope';
 import {
+  CreateExportJobDto,
   CreateExportTemplateDto,
   CreateOrderExportJobDto,
   UpdateExportTemplateDto,
 } from './dto/export.dto';
+import { LocalDiskExportStorage } from './export-storage.service';
+import { ExportWorkerService } from './export-worker.service';
+import {
+  extensionForFormat,
+  MIME_TYPE_BY_FORMAT,
+  resolveExportTimezone,
+  type ExportFileFormat,
+  type ExportJobPayload,
+  type ExportVisibility,
+  type ResolvedExportContext,
+} from './export.types';
+import {
+  ALLOWED_ORDER_EXPORT_FIELDS,
+  ORDER_EXPORT_FIELDS,
+  type ExportColumnDef,
+} from './handlers/outbound-order.handler';
+import { escapeCsvCell } from './spreadsheet.util';
 import type { Actor } from '../users/users.service';
 
-export interface ExportColumnDef {
-  field: string;
-  header: string;
-  level?: 'ORDER' | 'LINE';
-}
+export { escapeCsvCell, ORDER_EXPORT_FIELDS, type ExportColumnDef };
 
-export const ORDER_EXPORT_FIELDS: readonly ExportColumnDef[] = [
-  // ─── Order & Reference Identifiers ───────────────────
-  { field: 'orderNo', header: 'W.H. Order No. (仓库出库单号)', level: 'ORDER' },
-  { field: 'platformRef', header: 'Order No. (平台订单号)', level: 'ORDER' },
-  { field: 'customerRef', header: 'Client Ref No. (客户参考号)', level: 'ORDER' },
-  { field: 'inboundOrderNo', header: 'Inbound Order No. (关联入库单号)', level: 'ORDER' },
-  { field: 'status', header: '状态', level: 'ORDER' },
-  // ─── Customer & Shipper ──────────────────────────────
-  { field: 'customerCode', header: '客户编码', level: 'ORDER' },
-  { field: 'customerName', header: '客户名称', level: 'ORDER' },
-  { field: 'shipperId', header: 'ShipperID (发货人ID)', level: 'ORDER' },
-  { field: 'shipperNameZh', header: 'ShipperName(CN) (发货人中文名)', level: 'ORDER' },
-  { field: 'shipperNameEn', header: 'ShipperName(EN) (发货人英文名)', level: 'ORDER' },
-  // ─── Warehouse, Source & Fulfillment ─────────────────
-  { field: 'warehouseCode', header: 'Warehouse Code (仓库编码)', level: 'ORDER' },
-  { field: 'warehouseAddress', header: 'Warehouse Address (仓库地址)', level: 'ORDER' },
-  { field: 'platformCode', header: 'Platform (销售平台)', level: 'ORDER' },
-  { field: 'platformBatchNo', header: '平台发货批次', level: 'ORDER' },
-  { field: 'orderSource', header: 'Order Source (订单来源)', level: 'ORDER' },
-  { field: 'pickingType', header: 'Picking Type (拣货类型)', level: 'ORDER' },
-  // ─── Logistics, Tracking & Multi-Package ─────────────
-  { field: 'serviceName', header: 'Service Name (物流服务名)', level: 'ORDER' },
-  { field: 'carrier', header: '承运商', level: 'ORDER' },
-  { field: 'trackingNo', header: 'Tracking No. (主跟踪号)', level: 'ORDER' },
-  { field: 'trackingNo1', header: 'Tracking No.1 (副跟踪号)', level: 'ORDER' },
-  { field: 'multiPackage', header: 'Multiple Package Shipment (是否多包裹)', level: 'ORDER' },
-  // ─── Consignee ───────────────────────────────────────
-  { field: 'recipientName', header: '收件人', level: 'ORDER' },
-  { field: 'recipientCountry', header: 'Consignee Country (收件国家)', level: 'ORDER' },
-  { field: 'recipientProvince', header: 'Consignee Province/State (收件省/州)', level: 'ORDER' },
-  { field: 'recipientCity', header: 'Consignee City (收件城市)', level: 'ORDER' },
-  { field: 'recipientZip', header: 'Consignee Zip Code (收件邮编)', level: 'ORDER' },
-  { field: 'recipientAddress1', header: '收件地址', level: 'ORDER' },
-  // ─── Order-Level Summable Metrics (Fee / Weight / Volume / Qty) ─
-  { field: 'fee', header: 'Fee (预估/订单费用)', level: 'ORDER' },
-  { field: 'productTotalQty', header: 'Product Total Quantity (商品总件数)', level: 'ORDER' },
-  { field: 'totalWeightKg', header: 'Product Total Weight(KG) (商品预估总重)', level: 'ORDER' },
-  { field: 'totalVolumeCbm', header: 'Product Total Volume(CBM) (商品预估总体积)', level: 'ORDER' },
-  { field: 'packageActualWeight', header: 'Package Actual Weight (包裹实重KG)', level: 'ORDER' },
-  { field: 'packageBillingWeight', header: 'Package Actual Billing Weight (包裹计费重KG)', level: 'ORDER' },
-  { field: 'packageActualVolume', header: 'Package Actual Volume (包裹实体积CBM)', level: 'ORDER' },
-  // ─── Order Summary & Timestamps ──────────────────────
-  { field: 'skuSummary', header: 'SKU明细汇总', level: 'ORDER' },
-  { field: 'createdAt', header: 'Created Time (创建时间)', level: 'ORDER' },
-  { field: 'submittedAt', header: 'Submission Time (提交时间)', level: 'ORDER' },
-  { field: 'shippedAt', header: 'Outbound Time (出库签出时间)', level: 'ORDER' },
-  // ─── Line-Item Fields (11 fields, expanded in LINE_DETAIL mode) ─
-  { field: 'skuNumber', header: 'SKU Number (商品SKU编码)', level: 'LINE' },
-  { field: 'externalSkuId', header: 'SKU ID (外部SKU ID)', level: 'LINE' },
-  { field: 'nameZh', header: 'Name(CN) (中文品名)', level: 'LINE' },
-  { field: 'nameEn', header: 'Name(En) (英文品名)', level: 'LINE' },
-  { field: 'requiredQty', header: 'Quantity (订单需求数量)', level: 'LINE' },
-  { field: 'shippedQty', header: 'Outbound Quantity (实际出库数量)', level: 'LINE' },
-  { field: 'declaredValue', header: 'Declare Value (申报价值)', level: 'LINE' },
-  { field: 'currency', header: 'Currency (申报币种)', level: 'LINE' },
-  { field: 'hasShippingBag', header: 'Shipping Bag Packed (自带物流袋)', level: 'LINE' },
-  { field: 'productWeight', header: 'Product Weight (单品重量)', level: 'LINE' },
-  { field: 'weightUnit', header: 'Weight Unit (重量单位)', level: 'LINE' },
-] as const;
+export const EXPORT_RATE_LIMIT_WINDOW_MS = 60_000;
+export const EXPORT_RATE_LIMIT_MAX_REQUESTS = 5;
+export const EXPORT_MAX_CONCURRENT_JOBS = 3;
 
-const ALLOWED_FIELDS = new Set(ORDER_EXPORT_FIELDS.map((c) => c.field));
-const LINE_LEVEL_FIELDS = new Set(
-  ORDER_EXPORT_FIELDS.filter((c) => c.level === 'LINE').map((c) => c.field),
-);
-/**
- * Order-level summable columns blanked out on the 2nd+ item row in LINE_DETAIL
- * mode so Excel SUM() never double-counts order freight, weight, volume, or totals.
- */
-const ORDER_SUMMABLE_FIELDS = new Set([
-  'fee',
-  'productTotalQty',
-  'totalWeightKg',
-  'totalVolumeCbm',
-  'packageActualWeight',
-  'packageBillingWeight',
-  'packageActualVolume',
-]);
+const ELEVATED_STAFF_DOWNLOAD_ROLES = new Set(['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE']);
 
-export function escapeCsvCell(raw: unknown): string {
-  let str = raw === null || raw === undefined ? '' : String(raw);
-  // Neutralize Excel formula injection
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+const JOB_LIST_SELECT = {
+  id: true,
+  jobNo: true,
+  jobCategory: true,
+  visibility: true,
+  warehouseId: true,
+  customerId: true,
+  entityType: true,
+  fileFormat: true,
+  templateId: true,
+  fileName: true,
+  status: true,
+  totalMatched: true,
+  rowCount: true,
+  fileSizeBytes: true,
+  errorMessage: true,
+  createdBy: true,
+  createdAt: true,
+  startedAt: true,
+  completedAt: true,
+  expiresAt: true,
+} as const;
+
+export interface JobDownloadStreamResult {
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes?: number | null;
+  stream?: fs.ReadStream;
+  legacyCsvContent?: string;
 }
 
 @Injectable()
@@ -120,6 +85,8 @@ export class ExportsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
+    private readonly worker: ExportWorkerService,
+    private readonly storage: LocalDiskExportStorage,
   ) {}
 
   listAvailableFields() {
@@ -141,7 +108,7 @@ export class ExportsService {
       throw new BadRequestException('导出模板至少需要包含一个字段列');
     }
     for (const c of columns) {
-      if (!ALLOWED_FIELDS.has(c.field)) {
+      if (!ALLOWED_ORDER_EXPORT_FIELDS.has(c.field)) {
         throw new BadRequestException(`不支持的导出字段：${c.field}`);
       }
     }
@@ -207,189 +174,196 @@ export class ExportsService {
     return { id, deleted: true };
   }
 
-  async listJobs() {
+  private async resolveLiveCustomerId(actorId: string): Promise<string> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: actorId },
+      select: { customerId: true },
+    });
+    if (!user?.customerId) {
+      throw new ForbiddenException('当前客户账号尚未绑定货主档案，无权执行导出');
+    }
+    return user.customerId;
+  }
+
+  /**
+   * Per-user DB rate limit (5 req / 60s -> 429) and active concurrency guard (max 3 -> 400).
+   * Avoids IP-based @Throttle which falsely blocks warehouses sharing one NAT IP.
+   */
+  private async enforceUserLimits(actorId: string): Promise<void> {
+    if (!actorId) return;
+    const windowStart = new Date(Date.now() - EXPORT_RATE_LIMIT_WINDOW_MS);
+    const [recentCount, activeCount] = await Promise.all([
+      this.prisma.exportJob.count({
+        where: { createdBy: actorId, createdAt: { gte: windowStart } },
+      }),
+      this.prisma.exportJob.count({
+        where: { createdBy: actorId, status: { in: ['PENDING', 'PROCESSING'] } },
+      }),
+    ]);
+
+    if (recentCount >= EXPORT_RATE_LIMIT_MAX_REQUESTS) {
+      throw new HttpException('导出请求过于频繁，请 1 分钟后再试', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (activeCount >= EXPORT_MAX_CONCURRENT_JOBS) {
+      throw new BadRequestException('同时进行中的导出任务不能超过 3 个，请稍候');
+    }
+  }
+
+  private async resolveContextForActor(actor?: Actor): Promise<ResolvedExportContext> {
+    const actorId = actor?.sub ?? '';
+    const actorRole = actor?.role ?? 'SUPER_ADMIN';
+
+    if (actorRole === 'CUSTOMER') {
+      const customerId = await this.resolveLiveCustomerId(actorId);
+      return {
+        actorId,
+        actorRole,
+        visibility: 'CUSTOMER',
+        customerId,
+        warehouseId: null,
+        timezone: resolveExportTimezone(null),
+      };
+    }
+
+    const scope = scopedWarehouseId();
+    if (scope === NO_WAREHOUSE_SENTINEL) {
+      throw new ForbiddenException('当前账号未分配所属仓库，无法执行导出');
+    }
+    const warehouseId = scope ?? null;
+    const warehouse = warehouseId
+      ? await this.prisma.warehouse.findUnique({
+          where: { id: warehouseId },
+          select: { timezone: true },
+        })
+      : null;
+
+    return {
+      actorId,
+      actorRole,
+      visibility: 'STAFF',
+      customerId: null,
+      warehouseId,
+      timezone: resolveExportTimezone(warehouse?.timezone),
+    };
+  }
+
+  private async assertJobAccess(
+    job: {
+      visibility: string;
+      warehouseId: string | null;
+      customerId: string | null;
+      createdBy: string | null;
+    },
+    actor?: Actor,
+  ): Promise<void> {
+    const actorRole = actor?.role ?? '';
+    const actorId = actor?.sub ?? '';
+
+    if (actorRole === 'CUSTOMER') {
+      const resolvedCustomerId = await this.resolveLiveCustomerId(actorId);
+      if (
+        job.visibility !== 'CUSTOMER' ||
+        job.customerId !== resolvedCustomerId ||
+        job.createdBy !== actorId
+      ) {
+        throw new ForbiddenException('无权访问该导出任务');
+      }
+      return;
+    }
+
+    if (job.visibility !== 'STAFF') {
+      throw new ForbiddenException('无权访问非员工可见的导出任务');
+    }
+    // Unconditionally enforce warehouse scope (even when job.warehouseId === null).
+    assertWarehouseAccess(job.warehouseId);
+
+    if (
+      actor &&
+      job.createdBy !== actorId &&
+      !ELEVATED_STAFF_DOWNLOAD_ROLES.has(actorRole)
+    ) {
+      throw new ForbiddenException('无权访问他人创建的导出任务');
+    }
+  }
+
+  async listJobs(actor?: Actor) {
+    if (actor?.role === 'CUSTOMER') {
+      const customerId = await this.resolveLiveCustomerId(actor.sub);
+      return this.prisma.exportJob.findMany({
+        where: {
+          visibility: 'CUSTOMER',
+          customerId,
+          createdBy: actor.sub,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+        select: JOB_LIST_SELECT,
+      });
+    }
+
     const scope = scopedWarehouseId();
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
+
+    const where: Record<string, unknown> = {
+      visibility: 'STAFF',
+      ...(scope ? { warehouseId: scope } : {}),
+    };
+    if (actor?.role && !ELEVATED_STAFF_DOWNLOAD_ROLES.has(actor.role)) {
+      where.createdBy = actor.sub;
+    }
+
     return this.prisma.exportJob.findMany({
-      where: scope ? { warehouseId: scope } : {},
+      where: where as any,
       orderBy: { createdAt: 'desc' },
       take: 50,
-      select: {
-        id: true,
-        jobNo: true,
-        warehouseId: true,
-        entityType: true,
-        templateId: true,
-        fileName: true,
-        status: true,
-        rowCount: true,
-        errorMessage: true,
-        createdBy: true,
-        createdAt: true,
-        completedAt: true,
-      },
+      select: JOB_LIST_SELECT,
     });
   }
 
-  async createOrderExportJob(dto: CreateOrderExportJobDto, actor?: Actor) {
-    const scope = scopedWarehouseId();
-    if (scope === NO_WAREHOUSE_SENTINEL) {
-      throw new BadRequestException('当前账号未分配所属仓库，无法导出订单');
+  async createJob(dto: CreateExportJobDto, actor?: Actor) {
+    const handler = this.worker.getHandler(dto.entityType);
+    if (!handler) {
+      throw new BadRequestException(`不支持的导出实体类型：${dto.entityType}`);
     }
 
-    let customColumns: ExportColumnDef[] | null = null;
+    const ctx = await this.resolveContextForActor(actor);
+    if (!handler.allowedRoles.includes(ctx.actorRole)) {
+      throw new ForbiddenException('当前角色无权导出该类型数据');
+    }
+
+    const fileFormat = ((dto.fileFormat ?? 'XLSX').toUpperCase()) as ExportFileFormat;
+    if (!handler.supportedFormats.includes(fileFormat)) {
+      throw new BadRequestException(`该导出类型不支持格式 ${fileFormat}`);
+    }
+
     if (dto.templateId?.trim()) {
       const tpl = await this.prisma.orderExportTemplate.findUnique({
         where: { id: dto.templateId.trim() },
+        select: { id: true },
       });
       if (!tpl) throw new NotFoundException('指定的导出模板不存在');
-      customColumns = JSON.parse(tpl.columnsJson) as ExportColumnDef[];
     }
 
-    const templateHasLineFields =
-      customColumns?.some((c) => LINE_LEVEL_FIELDS.has(c.field)) ?? false;
-    const exportMode: 'ORDER_SUMMARY' | 'LINE_DETAIL' =
-      dto.exportMode ?? (templateHasLineFields ? 'LINE_DETAIL' : 'ORDER_SUMMARY');
+    await this.enforceUserLimits(ctx.actorId);
 
-    const columns: ExportColumnDef[] =
-      customColumns ??
-      (exportMode === 'LINE_DETAIL'
-        ? ORDER_EXPORT_FIELDS.filter((c) => c.field !== 'skuSummary')
-        : ORDER_EXPORT_FIELDS.filter((c) => c.level !== 'LINE'));
+    const payload: ExportJobPayload = {
+      filters: dto.filters ? { ...dto.filters } : undefined,
+      selectedIds: dto.selectedIds?.length ? [...dto.selectedIds] : undefined,
+      options: dto.options ? { ...dto.options } : undefined,
+      templateId: dto.templateId?.trim() || undefined,
+    };
 
-    const where: Record<string, unknown> = {};
-    if (scope) where.warehouseId = scope;
-    if (dto.status?.trim()) where.status = dto.status.trim();
-    if (dto.carrier?.trim()) where.carrier = dto.carrier.trim();
-    if (dto.platformBatchNo?.trim()) where.platformBatchNo = dto.platformBatchNo.trim();
-    const q = dto.q?.trim();
-    if (q) {
-      where.OR = [
-        { orderNo: { contains: q, mode: 'insensitive' } },
-        { trackingNo: { contains: q, mode: 'insensitive' } },
-        { customerRef: { contains: q, mode: 'insensitive' } },
-        { platformRef: { contains: q, mode: 'insensitive' } },
-      ];
+    const totalMatched = await handler.count(payload, ctx);
+    if (totalMatched === 0) {
+      throw new BadRequestException('当前筛选条件下无可导出数据');
+    }
+    if (totalMatched > handler.maxRows) {
+      throw new BadRequestException(
+        `当前筛选条件下共匹配 ${totalMatched} 条记录，超过单次导出上限（${handler.maxRows} 条），请缩小筛选范围后重试`,
+      );
     }
 
-    const orders = await this.prisma.outboundOrder.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: 5000,
-      include: {
-        customer: { select: { code: true, name: true } },
-        warehouse: { select: { code: true, address: true } },
-        items: {
-          include: {
-            product: {
-              select: {
-                sku: true,
-                externalSkuId: true,
-                nameZh: true,
-                nameEn: true,
-                declaredValue: true,
-                currency: true,
-                hasShippingBag: true,
-                weight: true,
-                weightUnit: true,
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const headerLine = columns.map((c) => escapeCsvCell(c.header)).join(',');
-    const dataLines: string[] = [];
-
-    for (const o of orders) {
-      const items = o.items ?? [];
-      const productTotalQty = items.reduce((sum, it) => sum + (it.requiredQty ?? 0), 0);
-      const baseOrderRow: Record<string, unknown> = {
-        orderNo: o.orderNo,
-        platformRef: o.platformRef ?? '',
-        customerRef: o.customerRef ?? '',
-        inboundOrderNo: o.inboundOrderNo ?? '',
-        status: o.status,
-        customerCode: o.customer?.code ?? '',
-        customerName: o.customer?.name ?? '',
-        shipperId: o.shipperId ?? '',
-        shipperNameZh: o.shipperNameZh ?? '',
-        shipperNameEn: o.shipperNameEn ?? '',
-        warehouseCode: o.warehouse?.code ?? '',
-        warehouseAddress: o.warehouse?.address ?? '',
-        platformCode: o.platformCode ?? '',
-        platformBatchNo: o.platformBatchNo ?? '',
-        orderSource: o.orderSource ?? '',
-        pickingType: o.pickingType ?? '',
-        serviceName: o.serviceName ?? '',
-        carrier: o.carrier ?? '',
-        trackingNo: o.trackingNo ?? '',
-        trackingNo1: o.trackingNo1 ?? '',
-        multiPackage: o.multiPackage ? 'Y' : 'N',
-        recipientName: o.recipientName ?? '',
-        recipientCountry: o.recipientCountry ?? '',
-        recipientProvince: o.recipientProvince ?? '',
-        recipientCity: o.recipientCity ?? '',
-        recipientZip: o.recipientZip ?? '',
-        recipientAddress1: o.recipientAddress1 ?? '',
-        fee: o.fee ?? '',
-        productTotalQty,
-        totalWeightKg: o.totalWeightKg ?? '',
-        totalVolumeCbm: o.totalVolumeCbm ?? '',
-        packageActualWeight: o.packageActualWeight ?? '',
-        packageBillingWeight: o.packageBillingWeight ?? '',
-        packageActualVolume: o.packageActualVolume ?? '',
-        skuSummary: items.map((it) => `${it.product?.sku ?? ''}x${it.requiredQty}`).join('; '),
-        createdAt: o.createdAt ? o.createdAt.toISOString() : '',
-        submittedAt: o.submittedAt ? o.submittedAt.toISOString() : '',
-        shippedAt: o.shippedAt ? o.shippedAt.toISOString() : '',
-      };
-
-      if (exportMode === 'LINE_DETAIL' && items.length > 0) {
-        items.forEach((it, idx) => {
-          const lineRow: Record<string, unknown> = {
-            ...baseOrderRow,
-            skuNumber: it.product?.sku ?? '',
-            externalSkuId: it.product?.externalSkuId ?? '',
-            nameZh: it.product?.nameZh ?? '',
-            nameEn: it.product?.nameEn ?? '',
-            requiredQty: it.requiredQty,
-            shippedQty: it.shippedQty ?? 0,
-            declaredValue: it.declaredValue ?? it.product?.declaredValue ?? '',
-            currency: it.currency ?? it.product?.currency ?? '',
-            hasShippingBag: it.product?.hasShippingBag ? 'Y' : 'N',
-            productWeight: it.product?.weight ?? '',
-            weightUnit: it.product?.weightUnit ?? '',
-          };
-          if (idx > 0) {
-            for (const key of ORDER_SUMMABLE_FIELDS) {
-              lineRow[key] = '';
-            }
-          }
-          dataLines.push(columns.map((c) => escapeCsvCell(lineRow[c.field])).join(','));
-        });
-      } else {
-        const first = items[0];
-        const summaryRow: Record<string, unknown> = {
-          ...baseOrderRow,
-          skuNumber: first?.product?.sku ?? '',
-          externalSkuId: first?.product?.externalSkuId ?? '',
-          nameZh: first?.product?.nameZh ?? '',
-          nameEn: first?.product?.nameEn ?? '',
-          requiredQty: first ? first.requiredQty : '',
-          shippedQty: first ? (first.shippedQty ?? 0) : '',
-          declaredValue: first ? (first.declaredValue ?? first.product?.declaredValue ?? '') : '',
-          currency: first ? (first.currency ?? first.product?.currency ?? '') : '',
-          hasShippingBag: first ? (first.product?.hasShippingBag ? 'Y' : 'N') : '',
-          productWeight: first?.product?.weight ?? '',
-          weightUnit: first?.product?.weightUnit ?? '',
-        };
-        dataLines.push(columns.map((c) => escapeCsvCell(summaryRow[c.field])).join(','));
-      }
-    }
-    const csvContent = `\uFEFF${[headerLine, ...dataLines].join('\r\n')}`;
-
+    const ext = extensionForFormat(fileFormat);
     const created = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('export_job_no'))`;
       const prefix = dailyPrefix('EXP');
@@ -399,31 +373,29 @@ export class ExportsService {
         select: { jobNo: true },
       });
       const jobNo = nextDocNo(prefix, last?.jobNo ?? null);
-      const modeSuffix = exportMode === 'LINE_DETAIL' ? 'lines' : 'orders';
-      const fileName = `${jobNo}-outbound-${modeSuffix}.csv`;
+      const fileName = `${jobNo}-${dto.entityType.toLowerCase()}.${ext}`;
+
       const job = await tx.exportJob.create({
         data: {
           jobNo,
-          warehouseId: scope ?? null,
-          entityType: 'OUTBOUND_ORDER',
-          templateId: dto.templateId?.trim() || null,
+          jobCategory: 'EXPORT',
+          visibility: ctx.visibility as ExportVisibility,
+          actorRole: ctx.actorRole,
+          warehouseId: ctx.warehouseId,
+          customerId: ctx.customerId,
+          entityType: dto.entityType,
+          fileFormat,
+          templateId: payload.templateId ?? null,
+          payloadJson: JSON.stringify(payload),
           fileName,
-          status: 'COMPLETED',
-          rowCount: dataLines.length,
-          csvContent,
-          createdBy: actor?.sub ?? null,
-          completedAt: new Date(),
+          status: 'PENDING',
+          totalMatched,
+          rowCount: 0,
+          createdBy: ctx.actorId || null,
         },
-        select: {
-          id: true,
-          jobNo: true,
-          fileName: true,
-          status: true,
-          rowCount: true,
-          createdAt: true,
-          completedAt: true,
-        },
+        select: JOB_LIST_SELECT,
       });
+
       await this.opLog.log(
         {
           entityType: 'EXPORT_JOB',
@@ -431,29 +403,155 @@ export class ExportsService {
           action: 'CREATE',
           afterData: {
             jobNo: job.jobNo,
-            exportMode,
-            orderCount: orders.length,
-            rowCount: job.rowCount,
-            fileName: job.fileName,
+            entityType: job.entityType,
+            fileFormat: job.fileFormat,
+            visibility: job.visibility,
+            totalMatched: job.totalMatched,
           },
-          description: `生成订单异步导出任务 ${job.jobNo}（${exportMode === 'LINE_DETAIL' ? '明细行模式' : '订单汇总模式'}，${job.rowCount} 行）`,
-          operatorId: actor?.sub,
+          description: `提交异步导出任务 ${job.jobNo}（${job.entityType} · ${job.fileFormat}，预计 ${job.totalMatched} 条）`,
+          operatorId: ctx.actorId || undefined,
         },
         tx,
       );
+
       return job;
     });
 
     return created;
   }
 
-  async getJobDownload(id: string) {
+  /** Backward-compatible wrapper for `POST /api/v1/exports/orders`. */
+  async createOrderExportJob(dto: CreateOrderExportJobDto, actor?: Actor) {
+    return this.createJob(
+      {
+        entityType: 'OUTBOUND_ORDER',
+        fileFormat: dto.fileFormat ?? 'CSV',
+        templateId: dto.templateId,
+        selectedIds: dto.selectedIds,
+        filters: {
+          status: dto.status,
+          carrier: dto.carrier,
+          platformBatchNo: dto.platformBatchNo,
+          customerId: dto.customerId,
+          customerName: dto.customerName,
+          creator: dto.creator ?? dto.createdBy,
+          dateField: dto.dateField,
+          startDate: dto.startDate,
+          endDate: dto.endDate,
+          q: dto.q,
+        },
+        options: {
+          exportMode: dto.exportMode,
+        },
+      },
+      actor,
+    );
+  }
+
+  async getJobDownload(id: string, actor?: Actor): Promise<JobDownloadStreamResult> {
     const job = await this.prisma.exportJob.findUnique({ where: { id } });
     if (!job) throw new NotFoundException('导出任务不存在');
-    assertWarehouseAccess(job.warehouseId);
-    if (job.status !== 'COMPLETED' || job.csvContent === null) {
-      throw new BadRequestException('导出任务尚未完成或无内容可下载');
+
+    await this.assertJobAccess(job, actor);
+
+    if (job.status !== 'COMPLETED') {
+      throw new BadRequestException('导出任务尚未完成，请稍候再试');
     }
-    return { fileName: job.fileName, csvContent: job.csvContent };
+
+    const format = ((job.fileFormat || 'CSV').toUpperCase()) as ExportFileFormat;
+    const mimeType = MIME_TYPE_BY_FORMAT[format] ?? 'application/octet-stream';
+
+    if (job.storageKey) {
+      const okFile = await this.storage.exists(job.storageKey);
+      if (!okFile) {
+        throw new BadRequestException('导出文件已过期或已被清理，请点击重试重新生成');
+      }
+      const stream = await this.storage.getReadStream(job.storageKey);
+      await this.opLog.log({
+        entityType: 'EXPORT_JOB',
+        entityId: job.id,
+        action: 'DOWNLOAD',
+        afterData: { jobNo: job.jobNo, fileName: job.fileName, fileFormat: job.fileFormat },
+        description: `下载导出文件 ${job.jobNo}（${job.fileName}）`,
+        operatorId: actor?.sub,
+      });
+      return {
+        fileName: job.fileName,
+        mimeType,
+        fileSizeBytes: job.fileSizeBytes,
+        stream,
+      };
+    }
+
+    if (job.csvContent !== null) {
+      await this.opLog.log({
+        entityType: 'EXPORT_JOB',
+        entityId: job.id,
+        action: 'DOWNLOAD',
+        afterData: { jobNo: job.jobNo, fileName: job.fileName, legacy: true },
+        description: `下载历史导出文件 ${job.jobNo}（${job.fileName}）`,
+        operatorId: actor?.sub,
+      });
+      return {
+        fileName: job.fileName,
+        mimeType: 'text/csv; charset=utf-8',
+        legacyCsvContent: job.csvContent,
+      };
+    }
+
+    throw new BadRequestException('导出文件已过期或无内容可下载，请点击重试重新生成');
+  }
+
+  async retryJob(id: string, actor?: Actor) {
+    const job = await this.prisma.exportJob.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException('导出任务不存在');
+
+    await this.assertJobAccess(job, actor);
+
+    if (job.status === 'PENDING' || job.status === 'PROCESSING') {
+      throw new BadRequestException('导出任务正在队列或执行中，无需重复重试');
+    }
+    if (!this.worker.getHandler(job.entityType) || !job.payloadJson) {
+      throw new BadRequestException('该历史任务不支持重试，请重新发起导出');
+    }
+
+    await this.enforceUserLimits(actor?.sub ?? '');
+
+    if (job.storageKey) {
+      await this.storage.delete(job.storageKey);
+    }
+
+    const claimed = await this.prisma.exportJob.updateMany({
+      where: { id, status: { in: ['FAILED', 'COMPLETED'] } },
+      data: {
+        status: 'PENDING',
+        startedAt: null,
+        completedAt: null,
+        expiresAt: null,
+        errorMessage: null,
+        rowCount: 0,
+        storageKey: null,
+        fileSizeBytes: null,
+      },
+    });
+    if (claimed.count === 0) {
+      throw new ConflictException('任务状态已变更，请刷新后重试');
+    }
+
+    const updated = await this.prisma.exportJob.findUniqueOrThrow({
+      where: { id },
+      select: JOB_LIST_SELECT,
+    });
+
+    await this.opLog.log({
+      entityType: 'EXPORT_JOB',
+      entityId: job.id,
+      action: 'RETRY',
+      afterData: { jobNo: job.jobNo, entityType: job.entityType },
+      description: `重新提交导出任务 ${job.jobNo}`,
+      operatorId: actor?.sub,
+    });
+
+    return updated;
   }
 }

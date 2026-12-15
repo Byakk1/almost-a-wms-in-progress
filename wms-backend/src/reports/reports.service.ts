@@ -1,9 +1,7 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, forwardRef, Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { OperationLogService } from '../common/operation-log.service';
-import { dailyPrefix, nextDocNo } from '../common/doc-no';
 import { NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
-import { escapeCsvCell } from '../exports/exports.service';
+import { ExportsService } from '../exports/exports.service';
 import { ExportReportDto } from './dto/reports.dto';
 import type { Actor } from '../users/users.service';
 
@@ -20,8 +18,20 @@ const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 export class ReportsService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly opLog: OperationLogService,
+    @Inject(forwardRef(() => ExportsService))
+    private readonly exportsService: ExportsService,
   ) {}
+
+  /**
+   * Resolve warehouse scope safely for both HTTP calls (`explicitWarehouseScope === undefined` -> ALS)
+   * and background worker calls (`explicitWarehouseScope === string | null` -> never touch ALS).
+   */
+  private resolveScope(explicitWarehouseScope?: string | null): string | undefined {
+    if (explicitWarehouseScope !== undefined) {
+      return explicitWarehouseScope ?? undefined;
+    }
+    return scopedWarehouseId();
+  }
 
   private resolveDateRange(filter: ReportFilter) {
     const end = filter.endDate ? new Date(`${filter.endDate.slice(0, 10)}T23:59:59.999Z`) : new Date();
@@ -36,8 +46,8 @@ export class ReportsService {
   }
 
   // 1. 仓库日报表
-  async dailySummary(filter: ReportFilter) {
-    const scope = scopedWarehouseId();
+  async dailySummary(filter: ReportFilter, explicitWarehouseScope?: string | null) {
+    const scope = this.resolveScope(explicitWarehouseScope);
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     const { start, end } = this.resolveDateRange(filter);
 
@@ -128,8 +138,8 @@ export class ReportsService {
   }
 
   // 2. 日发货量统计
-  async dailyShipments(filter: ReportFilter) {
-    const scope = scopedWarehouseId();
+  async dailyShipments(filter: ReportFilter, explicitWarehouseScope?: string | null) {
+    const scope = this.resolveScope(explicitWarehouseScope);
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     const { start, end } = this.resolveDateRange(filter);
 
@@ -189,8 +199,8 @@ export class ReportsService {
   }
 
   // 3. 日发货费用统计
-  async dailyShippingFees(filter: ReportFilter) {
-    const scope = scopedWarehouseId();
+  async dailyShippingFees(filter: ReportFilter, explicitWarehouseScope?: string | null) {
+    const scope = this.resolveScope(explicitWarehouseScope);
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     const { start, end } = this.resolveDateRange(filter);
 
@@ -273,8 +283,8 @@ export class ReportsService {
   }
 
   // 4. 入库明细报表
-  async inboundDetails(filter: ReportFilter) {
-    const scope = scopedWarehouseId();
+  async inboundDetails(filter: ReportFilter, explicitWarehouseScope?: string | null) {
+    const scope = this.resolveScope(explicitWarehouseScope);
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     const { start, end } = this.resolveDateRange(filter);
 
@@ -326,8 +336,8 @@ export class ReportsService {
   }
 
   // 5. SKU 动销率报表
-  async skuTurnover(filter: ReportFilter) {
-    const scope = scopedWarehouseId();
+  async skuTurnover(filter: ReportFilter, explicitWarehouseScope?: string | null) {
+    const scope = this.resolveScope(explicitWarehouseScope);
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
     const { start, end, daySpan } = this.resolveDateRange(filter);
 
@@ -449,143 +459,22 @@ export class ReportsService {
       .sort((a, b) => b.shippedUnits - a.shippedUnits || b.onHandQty - a.onHandQty);
   }
 
-  // Export any of the 5 reports directly into ExportJob (G2 Async Export Drawer)
+  // Export any of the 5 reports via the unified streaming Global Export Engine (REPORT handler).
   async exportReport(dto: ExportReportDto, actor?: Actor) {
-    const scope = scopedWarehouseId();
-    if (scope === NO_WAREHOUSE_SENTINEL) {
-      throw new BadRequestException('当前账号未分配所属仓库，无法导出报表');
-    }
-    const filter: ReportFilter = {
-      startDate: dto.startDate,
-      endDate: dto.endDate,
-      customerId: dto.customerId,
-    };
-
-    let rows: Array<Record<string, unknown>> = [];
-    let headers: Array<{ key: string; label: string }> = [];
-
-    switch (dto.reportType) {
-      case 'DAILY_SUMMARY':
-        rows = await this.dailySummary(filter);
-        headers = [
-          { key: 'date', label: '日期' },
-          { key: 'inboundOrders', label: '入库单数' },
-          { key: 'receivedUnits', label: '实收件数' },
-          { key: 'outboundCreated', label: '新建出库单' },
-          { key: 'outboundShipped', label: '签出单数' },
-          { key: 'shippedUnits', label: '签出件数' },
-          { key: 'returnOrders', label: '退件单数' },
-          { key: 'returnUnits', label: '退件件数' },
-        ];
-        break;
-      case 'DAILY_SHIPMENTS':
-        rows = await this.dailyShipments(filter);
-        headers = [
-          { key: 'date', label: '发货日期' },
-          { key: 'carrier', label: '承运商' },
-          { key: 'orderCount', label: '发货票数' },
-          { key: 'totalUnits', label: '发货件数' },
-          { key: 'totalActualWeightKg', label: '总实重(kg)' },
-          { key: 'totalBillingWeightKg', label: '总计费重(kg)' },
-        ];
-        break;
-      case 'DAILY_SHIPPING_FEES':
-        rows = await this.dailyShippingFees(filter);
-        headers = [
-          { key: 'date', label: '日期' },
-          { key: 'customerCode', label: '客户编码' },
-          { key: 'customerName', label: '客户名称' },
-          { key: 'shippedOrders', label: '签出票数' },
-          { key: 'shippingFeeTotal', label: '运费/履约费合计' },
-          { key: 'packagingFeeTotal', label: '包材费合计' },
-          { key: 'grandTotal', label: '总费用' },
-        ];
-        break;
-      case 'INBOUND_DETAILS':
-        rows = await this.inboundDetails(filter);
-        headers = [
-          { key: 'receivingNo', label: '收货单号' },
-          { key: 'warehouseCode', label: '仓库编码' },
-          { key: 'customerCode', label: '客户编码' },
-          { key: 'customerName', label: '客户名称' },
-          { key: 'storageType', label: '存储类型' },
-          { key: 'status', label: '状态' },
-          { key: 'trackingNo', label: '运单号' },
-          { key: 'sku', label: 'SKU' },
-          { key: 'externalSkuId', label: 'SKU ID' },
-          { key: 'productName', label: '品名' },
-          { key: 'expectedQty', label: '预报数量' },
-          { key: 'receivedQty', label: '实收数量' },
-          { key: 'varianceQty', label: '差异' },
-          { key: 'createdAt', label: '创建时间' },
-          { key: 'completedAt', label: '收货完成时间' },
-        ];
-        break;
-      case 'SKU_TURNOVER':
-        rows = await this.skuTurnover(filter);
-        headers = [
-          { key: 'sku', label: 'SKU' },
-          { key: 'externalSkuId', label: 'SKU ID' },
-          { key: 'productName', label: '品名' },
-          { key: 'customerCode', label: '客户编码' },
-          { key: 'onHandQty', label: '当前库存' },
-          { key: 'availableQty', label: '可用库存' },
-          { key: 'shippedUnits', label: '周期销量' },
-          { key: 'turnoverRatePct', label: '动销率(%)' },
-          { key: 'daysOfSupply', label: '可售天数(DOS)' },
-          { key: 'movementClass', label: '动销分层' },
-        ];
-        break;
-    }
-
-    const headerLine = headers.map((h) => escapeCsvCell(h.label)).join(',');
-    const dataLines = rows.map((r) => headers.map((h) => escapeCsvCell(r[h.key])).join(','));
-    const csvContent = `\uFEFF${[headerLine, ...dataLines].join('\r\n')}`;
-
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('export_job_no'))`;
-      const prefix = dailyPrefix('EXP');
-      const last = await tx.exportJob.findFirst({
-        where: { jobNo: { startsWith: prefix } },
-        orderBy: { jobNo: 'desc' },
-        select: { jobNo: true },
-      });
-      const jobNo = nextDocNo(prefix, last?.jobNo ?? null);
-      const fileName = `${jobNo}-${dto.reportType.toLowerCase()}.csv`;
-      const job = await tx.exportJob.create({
-        data: {
-          jobNo,
-          warehouseId: scope ?? null,
-          entityType: `REPORT_${dto.reportType}`,
-          fileName,
-          status: 'COMPLETED',
-          rowCount: rows.length,
-          csvContent,
-          createdBy: actor?.sub ?? null,
-          completedAt: new Date(),
+    return this.exportsService.createJob(
+      {
+        entityType: 'REPORT',
+        fileFormat: dto.fileFormat ?? 'CSV',
+        filters: {
+          startDate: dto.startDate,
+          endDate: dto.endDate,
+          customerId: dto.customerId,
         },
-        select: {
-          id: true,
-          jobNo: true,
-          fileName: true,
-          status: true,
-          rowCount: true,
-          createdAt: true,
-          completedAt: true,
+        options: {
+          reportType: dto.reportType,
         },
-      });
-      await this.opLog.log(
-        {
-          entityType: 'EXPORT_JOB',
-          entityId: job.id,
-          action: 'CREATE',
-          afterData: { jobNo: job.jobNo, reportType: dto.reportType, rowCount: job.rowCount },
-          description: `导出仓库报表 ${dto.reportType} (${job.rowCount} 行)`,
-          operatorId: actor?.sub,
-        },
-        tx,
-      );
-      return job;
-    });
+      },
+      actor,
+    );
   }
 }

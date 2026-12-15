@@ -14,6 +14,7 @@ import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { ExportsService } from './exports.service';
 import {
+  CreateExportJobDto,
   CreateExportTemplateDto,
   CreateOrderExportJobDto,
   UpdateExportTemplateDto,
@@ -38,7 +39,7 @@ export class ExportsController {
     return ok(this.svc.listAvailableFields());
   }
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('templates')
   async listTemplates() {
     return ok(await this.svc.listTemplates());
@@ -63,12 +64,24 @@ export class ExportsController {
   }
 
   @Roles(...STAFF_ROLES)
-  @Get('jobs')
-  async listJobs() {
-    return ok(await this.svc.listJobs());
+  @Post('jobs')
+  async createJob(@Body() body: CreateExportJobDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.createJob(body, req.user));
   }
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Roles(...STAFF_ROLES)
+  @Get('jobs')
+  async listJobs(@Req() req: { user: Actor }) {
+    return ok(await this.svc.listJobs(req.user));
+  }
+
+  @Roles(...STAFF_ROLES)
+  @Post('jobs/:id/retry')
+  async retryJob(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.retryJob(id, req.user));
+  }
+
+  @Roles(...STAFF_ROLES)
   @Post('orders')
   async exportOrders(@Body() body: CreateOrderExportJobDto, @Req() req: { user: Actor }) {
     return ok(await this.svc.createOrderExportJob(body ?? {}, req.user));
@@ -76,10 +89,26 @@ export class ExportsController {
 
   @Roles(...STAFF_ROLES)
   @Get('jobs/:id/download')
-  async downloadJob(@Param('id') id: string, @Res() res: Response) {
-    const { fileName, csvContent } = await this.svc.getJobDownload(id);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
-    res.send(csvContent);
+  async downloadJob(@Param('id') id: string, @Req() req: { user: Actor }, @Res() res: Response) {
+    const result = await this.svc.getJobDownload(id, req.user);
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(result.fileName)}"`);
+    if (result.fileSizeBytes !== null && result.fileSizeBytes !== undefined) {
+      res.setHeader('Content-Length', String(result.fileSizeBytes));
+    }
+
+    if (result.stream) {
+      result.stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        } else {
+          res.destroy();
+        }
+      });
+      result.stream.pipe(res);
+      return;
+    }
+
+    res.send(result.legacyCsvContent ?? '');
   }
 }

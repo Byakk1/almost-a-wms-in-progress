@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Checkbox, Dropdown, Form, Input, Modal, Radio, Select, Space, Table, Tag } from 'antd';
+import { Button, Checkbox, DatePicker, Dropdown, Form, Input, Modal, Radio, Select, Space, Table, Tag } from 'antd';
+import type { Dayjs } from 'dayjs';
 import {
   CloudUploadOutlined,
   DownloadOutlined,
@@ -34,11 +35,19 @@ interface PlatformBatchRow {
 export interface Phase1OrderToolsProps {
   onReloadOrders: () => void;
   visibleOrders: Array<{ id: string; orderNo: string; trackingNo?: string | null; carrier?: string | null }>;
+  activeFilters?: {
+    orderNo?: string;
+    customerName?: string;
+    status?: string;
+  };
+  selectedOrderIds?: string[];
 }
 
 export const Phase1OrderTools: React.FC<Phase1OrderToolsProps> = ({
   onReloadOrders,
   visibleOrders,
+  activeFilters,
+  selectedOrderIds = [],
 }) => {
   const { tr } = useI18n();
 
@@ -46,8 +55,15 @@ export const Phase1OrderTools: React.FC<Phase1OrderToolsProps> = ({
   const [exportOpen, setExportOpen] = useState(false);
   const [fields, setFields] = useState<ExportFieldOpt[]>([]);
   const [templates, setTemplates] = useState<ExportTemplateRow[]>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [selectedTplId, setSelectedTplId] = useState<string>('');
   const [exportMode, setExportMode] = useState<'ORDER_SUMMARY' | 'LINE_DETAIL'>('ORDER_SUMMARY');
+  const [exportFormat, setExportFormat] = useState<'XLSX' | 'CSV'>('XLSX');
+  const [exportScope, setExportScope] = useState<'ALL' | 'SELECTED'>('ALL');
+  const [exportCustomerId, setExportCustomerId] = useState<string>('');
+  const [exportCreator, setExportCreator] = useState<string>('');
+  const [exportDateField, setExportDateField] = useState<'createdAt' | 'submittedAt' | 'shippedAt'>('createdAt');
+  const [exportDateRange, setExportDateRange] = useState<[Dayjs | null, Dayjs | null] | null>(null);
   const [tplName, setTplName] = useState('');
   const [tplFields, setTplFields] = useState<string[]>([
     'orderNo',
@@ -78,12 +94,14 @@ export const Phase1OrderTools: React.FC<Phase1OrderToolsProps> = ({
 
   const loadExportMeta = useCallback(async () => {
     try {
-      const [fRes, tRes] = await Promise.all([
+      const [fRes, tRes, cRes] = await Promise.all([
         request.get('/exports/fields'),
         request.get('/exports/templates'),
+        request.get('/customers', { params: { pageSize: 200 } }).catch(() => ({ data: [] })),
       ]);
       setFields(Array.isArray((fRes as any)?.data) ? (fRes as any).data : []);
       setTemplates(Array.isArray((tRes as any)?.data) ? (tRes as any).data : []);
+      setCustomers(Array.isArray((cRes as any)?.data) ? (cRes as any).data : []);
     } catch {
       // handled by interceptor
     }
@@ -135,15 +153,32 @@ export const Phase1OrderTools: React.FC<Phase1OrderToolsProps> = ({
   const handleRunExport = async () => {
     setWorking(true);
     try {
-      const res: any = await request.post('/exports/orders', {
+      const useSelected = exportScope === 'SELECTED' && selectedOrderIds.length > 0;
+      const res: any = await request.post('/exports/jobs', {
+        entityType: 'OUTBOUND_ORDER',
+        fileFormat: exportFormat,
         templateId: selectedTplId || undefined,
-        exportMode,
+        selectedIds: useSelected ? selectedOrderIds : undefined,
+        filters: useSelected
+          ? undefined
+          : {
+              q: activeFilters?.orderNo?.trim() || undefined,
+              customerName: !exportCustomerId ? (activeFilters?.customerName?.trim() || undefined) : undefined,
+              customerId: exportCustomerId || undefined,
+              status: activeFilters?.status?.trim() || undefined,
+              creator: exportCreator.trim() || undefined,
+              dateField: exportDateField,
+              startDate: exportDateRange?.[0] ? exportDateRange[0].format('YYYY-MM-DD') : undefined,
+              endDate: exportDateRange?.[1] ? exportDateRange[1].format('YYYY-MM-DD') : undefined,
+            },
+        options: { exportMode },
       });
       const job = res?.data;
+      const estimated = job?.totalMatched ?? job?.rowCount ?? 0;
       message.success(
         tr(
-          `Export job ${job?.jobNo} ready (${job?.rowCount ?? 0} rows). Download in Top-Bar Exports.`,
-          `异步导出任务 ${job?.jobNo} 已生成（${job?.rowCount ?? 0} 条），请在顶部「导出中心」下载`,
+          `Export task ${job?.jobNo ?? ''} submitted (~${estimated} rows). Check Top-Bar Exports to track progress and download.`,
+          `导出任务 ${job?.jobNo ?? ''} 已提交（预计 ${estimated} 行），请在顶部「导出中心」查看进度并下载`,
         ),
       );
       window.dispatchEvent(new CustomEvent('cherry-wms:exports-updated'));
@@ -346,13 +381,96 @@ export const Phase1OrderTools: React.FC<Phase1OrderToolsProps> = ({
       <Modal
         open={exportOpen}
         title={tr('Export Orders & Template Mapping', '导出订单与模板映射')}
-        width={640}
+        width={680}
         onCancel={() => setExportOpen(false)}
         onOk={handleRunExport}
         confirmLoading={working}
-        okText={tr('Generate Async CSV', '生成异步导出 CSV')}
+        okText={tr(`Submit Async ${exportFormat}`, `提交异步导出 ${exportFormat}`)}
       >
         <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div className="text-[12.5px] font-semibold mb-1.5">
+                {tr('File Format', '导出文件格式')}
+              </div>
+              <Radio.Group
+                optionType="button"
+                buttonStyle="solid"
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value)}
+                options={[
+                  { value: 'XLSX', label: 'Excel (.xlsx)' },
+                  { value: 'CSV', label: 'CSV (.csv)' },
+                ]}
+              />
+            </div>
+
+            {selectedOrderIds.length > 0 && (
+              <div>
+                <div className="text-[12.5px] font-semibold mb-1.5">
+                  {tr('Export Scope', '导出范围')}
+                </div>
+                <Radio.Group
+                  optionType="button"
+                  buttonStyle="solid"
+                  value={exportScope}
+                  onChange={(e) => setExportScope(e.target.value)}
+                  options={[
+                    { value: 'ALL', label: tr('All Filtered', '全部筛选结果') },
+                    {
+                      value: 'SELECTED',
+                      label: tr(`Selected (${selectedOrderIds.length})`, `已选 (${selectedOrderIds.length})`),
+                    },
+                  ]}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl p-3 border border-v4-border space-y-2.5">
+            <div className="text-[12.5px] font-semibold">
+              {tr('Filter Scope (Optional)', '导出筛选条件（可选，自动继承当前列表搜索与状态）')}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                placeholder={tr('Filter by Customer', '按客户筛选')}
+                value={exportCustomerId || undefined}
+                onChange={(v) => setExportCustomerId(v || '')}
+                options={customers.map((c) => ({
+                  value: c.id,
+                  label: `${c.code} · ${c.name}`,
+                }))}
+              />
+              <Input
+                allowClear
+                value={exportCreator}
+                onChange={(e) => setExportCreator(e.target.value)}
+                placeholder={tr('Filter by Creator', '按创建人筛选')}
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <Select
+                value={exportDateField}
+                onChange={(v) => setExportDateField(v)}
+                options={[
+                  { value: 'createdAt', label: tr('Created Time', '创建时间') },
+                  { value: 'submittedAt', label: tr('Submitted Time', '提交时间') },
+                  { value: 'shippedAt', label: tr('Shipped Time', '出库时间') },
+                ]}
+              />
+              <div className="sm:col-span-2">
+                <DatePicker.RangePicker
+                  className="w-full"
+                  value={exportDateRange}
+                  onChange={(vals) => setExportDateRange(vals)}
+                />
+              </div>
+            </div>
+          </div>
+
           <div>
             <div className="text-[12.5px] font-semibold mb-1.5">
               {tr('Export Granularity', '导出粒度模式')}

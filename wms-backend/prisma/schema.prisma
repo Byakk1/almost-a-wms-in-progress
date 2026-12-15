@@ -1491,23 +1491,37 @@ model OrderExportTemplate {
 }
 
 model ExportJob {
-  id           String     @id @default(cuid())
-  jobNo        String     @unique // EXP-YYMMDD-NNNN
-  warehouseId  String?
-  warehouse    Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  entityType   String     @default("OUTBOUND_ORDER")
-  templateId   String?
-  fileName     String
-  status       String     @default("PENDING") // PENDING | COMPLETED | FAILED
-  rowCount     Int        @default(0)
-  csvContent   String?
-  errorMessage String?
-  createdBy    String?
-  createdAt    DateTime   @default(now())
-  completedAt  DateTime?
+  id            String     @id @default(cuid())
+  jobNo         String     @unique // EXP-YYMMDD-NNNN
+  jobCategory   String     @default("EXPORT") // EXPORT | IMPORT_ERROR
+  visibility    String     @default("STAFF") // STAFF | CUSTOMER
+  actorRole     String?
+  warehouseId   String?
+  warehouse     Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  customerId    String?
+  entityType    String     @default("OUTBOUND_ORDER")
+  fileFormat    String     @default("CSV") // XLSX | CSV | PDF | ZIP
+  templateId    String?
+  payloadJson   String?
+  fileName      String
+  status        String     @default("PENDING") // PENDING | PROCESSING | COMPLETED | FAILED
+  totalMatched  Int        @default(0)
+  rowCount      Int        @default(0)
+  storageKey    String?
+  fileSizeBytes Int?
+  csvContent    String?
+  errorMessage  String?
+  createdBy     String?
+  createdAt     DateTime   @default(now())
+  startedAt     DateTime?
+  completedAt   DateTime?
+  expiresAt     DateTime?
 
   @@index([warehouseId, createdAt])
   @@index([createdBy, createdAt])
+  @@index([visibility, customerId, createdAt])
+  @@index([status, startedAt])
+  @@index([status, expiresAt])
 }
 
 model CarrierProvider {

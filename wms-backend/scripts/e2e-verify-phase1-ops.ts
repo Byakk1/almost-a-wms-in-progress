@@ -8,6 +8,7 @@ import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { UsersService } from '../src/users/users.service';
+import { ExportWorkerService } from '../src/exports/export-worker.service';
 
 // Phase 1 Comprehensive E2E Verification on isolated DATABASE_URL_TEST:
 //   1. Logistics Providers & Products CRUD (incl. duplicate 409)
@@ -258,6 +259,7 @@ async function main() {
       .set('Authorization', `Bearer ${opToken}`)
       .send({ exportMode: 'LINE_DETAIL', q: ordMultiNo });
     const lineJobId = lineExpCreate.body?.data?.id as string;
+    await app.get(ExportWorkerService).processJobById(lineJobId);
     const lineExpDl = await request(server)
       .get(`/api/v1/exports/jobs/${lineJobId}/download`)
       .set('Authorization', `Bearer ${opToken}`);
@@ -405,6 +407,7 @@ async function main() {
       .set('Authorization', `Bearer ${opToken}`)
       .send({ templateId: tplId, platformBatchNo: `PB-${TAG}-01` });
     const jobId = expCreate.body?.data?.id as string;
+    await app.get(ExportWorkerService).processJobById(jobId);
     const expDl = await request(server)
       .get(`/api/v1/exports/jobs/${jobId}/download`)
       .set('Authorization', `Bearer ${opToken}`);

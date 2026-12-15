@@ -22,6 +22,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=3001
+ENV EXPORT_STORAGE_DIR=/app/data/exports
+
+RUN mkdir -p /app/data/exports && chown -R node:node /app/data
 
 COPY --from=builder --chown=node:node /app/package.json ./package.json
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules

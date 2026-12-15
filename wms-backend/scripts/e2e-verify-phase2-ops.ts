@@ -8,6 +8,7 @@ import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { UsersService } from '../src/users/users.service';
+import { ExportWorkerService } from '../src/exports/export-worker.service';
 
 // Phase 2 Comprehensive E2E Verification on isolated DATABASE_URL_TEST:
 //   1. Warehouse deep config: Zones, Location Types, Pick Carts, Packaging Material + Restock
@@ -519,6 +520,7 @@ async function main() {
         .send({ reportType: 'SKU_TURNOVER', customerId: cust.id }),
     ]);
     const expJobId = rExp.body?.data?.id as string;
+    await app.get(ExportWorkerService).processJobById(expJobId);
     const expDl = await request(server)
       .get(`/api/v1/exports/jobs/${expJobId}/download`)
       .set('Authorization', `Bearer ${opToken}`);

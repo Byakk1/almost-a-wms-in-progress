@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert } from 'antd';
-import { ExportOutlined, WarningOutlined } from '@ant-design/icons';
+import { WarningOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
-import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import ResolveExceptionModal, { type ResolveTarget } from '../components/ResolveExceptionModal';
 import {
   V4PageHeader,
   V4Card,
+  V4ExportButton,
   V4FilterBar,
   V4DataTable,
   V4StatusPill,
@@ -103,39 +103,6 @@ const OutboundException: React.FC = () => {
     setTypeFilter('');
     setStatusFilter('');
     setPage(1);
-  };
-
-  const handleExport = () => {
-    if (filtered.length === 0) {
-      message.warning(tr('No records to export', '暂无可导出数据'));
-      return;
-    }
-    const header = ['Exception No', 'Order No', 'Stage', 'Type', 'Carrier', 'Tracking No', 'Reason', 'Status', 'Created At'];
-    const csvRows = filtered.map((r) =>
-      [
-        r.exceptionNo,
-        r.orderNo ?? '',
-        r.stage ?? 'PRE_SHIP',
-        r.type ?? '',
-        r.carrier ?? '',
-        r.trackingNo ?? '',
-        (r.reason ?? '').replace(/"/g, '""'),
-        r.status,
-        r.createdAt,
-      ]
-        .map((cell) => `"${cell}"`)
-        .join(','),
-    );
-    const blob = new Blob([`\uFEFF${header.join(',')}\n${csvRows.join('\n')}`], {
-      type: 'text/csv;charset=utf-8;',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `outbound-exceptions-${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-    message.success(tr('Exception report exported', '异常报告已导出'));
   };
 
   const columns: V4Column<ExceptionItem>[] = [
@@ -265,10 +232,15 @@ const OutboundException: React.FC = () => {
           />
         }
         extra={
-          <button type="button" onClick={handleExport} className="v4-btn-ghost">
-            <ExportOutlined />
-            <span>{tr('Export Report', '导出报告')}</span>
-          </button>
+          <V4ExportButton
+            entityType="OUTBOUND_EXCEPTION"
+            filters={{
+              q: keyword.trim() || undefined,
+              type: typeFilter || undefined,
+              status: statusFilter || undefined,
+            }}
+            label={tr('Export Report', '导出异常报告')}
+          />
         }
       />
 

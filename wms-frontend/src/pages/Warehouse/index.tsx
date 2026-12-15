@@ -9,7 +9,6 @@ import {
   Tooltip,
 } from 'antd';
 import {
-  DownloadOutlined,
   EditOutlined,
   SafetyOutlined,
   WarningOutlined,
@@ -21,6 +20,7 @@ import { useI18n } from '../../i18n';
 import {
   V4Card,
   V4DataTable,
+  V4ExportButton,
   V4FilterBar,
   V4KpiCard,
   V4PageHeader,
@@ -213,59 +213,6 @@ const InventoryQuery: React.FC = () => {
     } else {
       loadInventory(page, pageSize, appliedFilters);
     }
-  };
-
-  const handleExportCsv = () => {
-    const isLow = viewMode === 'lowStock';
-    const headers = isLow
-      ? ['Warehouse', 'SKU', 'Product', 'Customer', 'Available', 'SafetyStock', 'Deficit']
-      : ['SKU', 'Product', 'Warehouse', 'Location', 'BatchNo', 'Available', 'Frozen', 'Total', 'SafetyStock', 'Unit', 'LastUpdated'];
-
-    const lines = isLow
-      ? lowStockRows.map((r) => [
-          r.warehouseCode,
-          r.sku,
-          r.productName,
-          r.customerName,
-          r.availableQty,
-          r.safetyStock,
-          r.deficit,
-        ])
-      : rows.map((r) => [
-          r.sku,
-          r.productName,
-          r.warehouseCode,
-          r.locationCode,
-          r.batchNo || '',
-          r.availableQty,
-          r.frozenQty,
-          r.totalQty,
-          r.safetyStock,
-          r.unit,
-          r.lastUpdated || '',
-        ]);
-
-    if (lines.length === 0) {
-      message.warning(tr('No records to export', '当前没有可导出的数据'));
-      return;
-    }
-
-    const csv = [headers, ...lines]
-      .map((cols) =>
-        cols
-          .map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`)
-          .join(',')
-      )
-      .join('\n');
-
-    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = isLow ? 'low-stock-report.csv' : 'inventory-stock.csv';
-    a.click();
-    URL.revokeObjectURL(url);
-    message.success(tr('Exported CSV successfully', 'CSV 导出成功'));
   };
 
   const copyText = (val: string) => {
@@ -704,14 +651,22 @@ const InventoryQuery: React.FC = () => {
                 },
               ]}
             />
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              className="v4-btn-ghost"
-            >
-              <DownloadOutlined />
-              <span>{tr('Export CSV', '导出 CSV')}</span>
-            </button>
+            <V4ExportButton
+              entityType="INVENTORY_STOCK"
+              filters={{
+                sku: appliedFilters.sku || undefined,
+                locationCode: appliedFilters.locationCode || undefined,
+                customerName: appliedFilters.customerName || undefined,
+                lowStockOnly: viewMode === 'lowStock' ? true : undefined,
+              }}
+              modeOptionKey="mode"
+              defaultMode="DETAIL"
+              modeOptions={[
+                { value: 'DETAIL', label: tr('Lot & Bin Detail', '库位批次明细') },
+                { value: 'SKU_SUMMARY', label: tr('SKU Summary', '按 SKU 汇总') },
+              ]}
+              label={tr('Export', '异步导出')}
+            />
           </>
         }
       />

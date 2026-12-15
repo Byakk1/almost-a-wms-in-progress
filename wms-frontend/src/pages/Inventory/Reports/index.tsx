@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, DatePicker, Select, Space, Table, Tabs, Tag } from 'antd';
-import { DownloadOutlined } from '@ant-design/icons';
+import { DatePicker, Select, Space, Table, Tabs, Tag } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import request from '../../../utils/request';
-import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
-import { V4Card, V4PageHeader } from '../../../components/v4';
+import { V4Card, V4ExportButton, V4PageHeader } from '../../../components/v4';
 
 const { RangePicker } = DatePicker;
 
@@ -32,7 +30,6 @@ const ReportsPage: React.FC = () => {
   const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     request
@@ -62,29 +59,6 @@ const ReportsPage: React.FC = () => {
   useEffect(() => {
     loadReport();
   }, [loadReport]);
-
-  const handleExport = async () => {
-    setExporting(true);
-    try {
-      const res: any = await request.post('/reports/export', {
-        reportType: activeTab,
-        startDate: dateRange[0].format('YYYY-MM-DD'),
-        endDate: dateRange[1].format('YYYY-MM-DD'),
-        customerId: customerId || undefined,
-      });
-      message.success(
-        tr(
-          `Export ${res?.data?.jobNo} ready (${res?.data?.rowCount ?? 0} rows). Download from Top-Bar Exports.`,
-          `报表异步导出任务 ${res?.data?.jobNo} 已生成（${res?.data?.rowCount ?? 0} 行），请在顶部「导出中心」下载`,
-        ),
-      );
-      window.dispatchEvent(new CustomEvent('cherry-wms:exports-updated'));
-    } catch {
-      // handled by interceptor
-    } finally {
-      setExporting(false);
-    }
-  };
 
   const columnsByTab: Record<ReportKey, any[]> = {
     DAILY_SUMMARY: [
@@ -166,9 +140,17 @@ const ReportsPage: React.FC = () => {
               onChange={(v) => setCustomerId(v || '')}
               options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
             />
-            <Button type="primary" icon={<DownloadOutlined />} loading={exporting} onClick={handleExport}>
-              {tr('Export CSV', '异步导出 CSV')}
-            </Button>
+            <V4ExportButton
+              entityType="REPORT"
+              type="primary"
+              filters={{
+                startDate: dateRange[0].format('YYYY-MM-DD'),
+                endDate: dateRange[1].format('YYYY-MM-DD'),
+                customerId: customerId || undefined,
+              }}
+              options={{ reportType: activeTab }}
+              label={tr('Export Report', '异步导出报表')}
+            />
           </Space>
         }
       />

@@ -30,6 +30,9 @@ services:
       SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-America/Toronto}
       # Kept off by default per current rollout stage; switch to external OS cron or "on" later.
       SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+      EXPORT_STORAGE_DIR: /app/data/exports
+    volumes:
+      - export_data:/app/data/exports
     expose:
       - "3001"
     healthcheck:
@@ -78,3 +81,4 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  export_data:

@@ -28,6 +28,7 @@ import { useI18n } from '../../../i18n';
 import {
   V4Card,
   V4DataTable,
+  V4ExportButton,
   V4FilterBar,
   V4KpiCard,
   V4PageHeader,
@@ -732,16 +733,27 @@ const InventoryCheckPage: React.FC = () => {
           '支持全盘 / 循环盘点 / 抽盘、盲盘隔离、期间流水对账、阈值审批与 IRA 统计'
         )}
         extra={
-          canCreate && (
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className="v4-btn-primary"
-            >
-              <IconPlus />
-              <span>{tr('New Stock Count', '新建盘点单')}</span>
-            </button>
-          )
+          <Space>
+            <V4ExportButton
+              entityType="STOCK_COUNT"
+              filters={{
+                warehouseId: warehouseFilter || undefined,
+                type: typeFilter || undefined,
+                status: statusFilter || undefined,
+              }}
+              label={tr('Export Counts', '导出盘点明细')}
+            />
+            {canCreate && (
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="v4-btn-primary"
+              >
+                <IconPlus />
+                <span>{tr('New Stock Count', '新建盘点单')}</span>
+              </button>
+            )}
+          </Space>
         }
       />
 

@@ -4,11 +4,22 @@ import {
   IsBoolean,
   IsIn,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
   MaxLength,
   ValidateNested,
 } from 'class-validator';
+import type { ExportEntityType, ExportFileFormat } from '../export.types';
+
+export const BATCH1_ENTITY_TYPES = [
+  'OUTBOUND_ORDER',
+  'INVENTORY_STOCK',
+  'INVENTORY_FLOW',
+  'STOCK_COUNT',
+  'OUTBOUND_EXCEPTION',
+  'REPORT',
+] as const;
 
 export class ExportColumnMappingDto {
   @IsString()
@@ -56,10 +67,45 @@ export class UpdateExportTemplateDto {
   isDefault?: boolean;
 }
 
+export class CreateExportJobDto {
+  @IsIn(BATCH1_ENTITY_TYPES)
+  entityType!: ExportEntityType;
+
+  @IsOptional()
+  @IsIn(['XLSX', 'CSV'])
+  fileFormat?: ExportFileFormat;
+
+  @IsOptional()
+  @IsObject()
+  filters?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  selectedIds?: string[];
+
+  @IsOptional()
+  @IsObject()
+  options?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsString()
+  templateId?: string;
+}
+
 export class CreateOrderExportJobDto {
   @IsOptional()
   @IsString()
   templateId?: string;
+
+  @IsOptional()
+  @IsIn(['XLSX', 'CSV'])
+  fileFormat?: 'XLSX' | 'CSV';
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  selectedIds?: string[];
 
   @IsOptional()
   @IsString()
@@ -72,6 +118,34 @@ export class CreateOrderExportJobDto {
   @IsOptional()
   @IsString()
   platformBatchNo?: string;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string;
+
+  @IsOptional()
+  @IsString()
+  customerName?: string;
+
+  @IsOptional()
+  @IsString()
+  creator?: string;
+
+  @IsOptional()
+  @IsString()
+  createdBy?: string;
+
+  @IsOptional()
+  @IsIn(['createdAt', 'submittedAt', 'shippedAt'])
+  dateField?: 'createdAt' | 'submittedAt' | 'shippedAt';
+
+  @IsOptional()
+  @IsString()
+  startDate?: string;
+
+  @IsOptional()
+  @IsString()
+  endDate?: string;
 
   @IsOptional()
   @IsString()

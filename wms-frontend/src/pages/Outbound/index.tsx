@@ -924,6 +924,11 @@ const OutboundList: React.FC = () => {
             />
             <Phase1OrderTools
               onReloadOrders={() => fetchOutbound()}
+              activeFilters={{
+                orderNo,
+                customerName,
+                status: statusFilter,
+              }}
               visibleOrders={rows.map((r) => ({
                 id: r.id,
                 orderNo: r.orderNo,

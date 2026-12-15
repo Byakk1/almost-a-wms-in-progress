@@ -18,4 +18,8 @@ export class ExportReportDto {
   @IsOptional() @IsString() startDate?: string;
   @IsOptional() @IsString() endDate?: string;
   @IsOptional() @IsString() customerId?: string;
+
+  @IsOptional()
+  @IsIn(['CSV', 'XLSX'])
+  fileFormat?: 'CSV' | 'XLSX';
 }

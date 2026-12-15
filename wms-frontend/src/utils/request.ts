@@ -189,6 +189,7 @@ request.interceptors.response.use(
         case 400:
         case 409:
         case 422:
+        case 429:
           message.error(serverMessage(error) ?? `Request Failed: ${error.message}`);
           break;
         default:

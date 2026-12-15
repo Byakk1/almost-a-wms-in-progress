@@ -18,6 +18,9 @@ services:
       PORT: 3001
       # Prefer external OS cron / Task Scheduler for daily snapshots; override to "on" if running in-process.
       SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+      EXPORT_STORAGE_DIR: /app/data/exports
+    volumes:
+      - export_data:/app/data/exports
     expose:
       - "3001"
     healthcheck:
@@ -44,3 +47,6 @@ services:
     ports:
       # Loopback-only binding: terminate HTTPS at an edge reverse proxy in front of 127.0.0.1:8080.
       - "127.0.0.1:${WMS_HTTP_PORT:-8080}:80"
+
+volumes:
+  export_data:
