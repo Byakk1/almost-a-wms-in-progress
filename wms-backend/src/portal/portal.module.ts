@@ -8,6 +8,7 @@ import { ReceivingOrdersModule } from '../receiving-orders/receiving-orders.modu
 import { PrintingModule } from '../printing/printing.module';
 import { FinanceOpsModule } from '../finance-ops/finance-ops.module';
 import { OrgSystemModule } from '../org-system/org-system.module';
+import { ExportsModule } from '../exports/exports.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { OrgSystemModule } from '../org-system/org-system.module';
     PrintingModule,
     FinanceOpsModule,
     OrgSystemModule,
+    ExportsModule,
   ],
   controllers: [PortalController],
   providers: [PortalService, CustomerPortalGuard],

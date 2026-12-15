@@ -5,6 +5,7 @@ import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
 import {
   V4Card,
+  V4ExportButton,
   V4KpiCard,
   V4PageHeader,
   V4Segmented,
@@ -39,6 +40,8 @@ const CustomerPortal: React.FC = () => {
   const [transactions, setTransactions] = useState<any[]>([]);
   const [products, setProducts] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
+  const [selectedInventoryIds, setSelectedInventoryIds] = useState<string[]>([]);
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Unclaimed parcel exact-tracking lookup
@@ -307,50 +310,95 @@ const CustomerPortal: React.FC = () => {
         </div>
 
         {tab === 'inventory' && (
-          <Table<any>
-            rowKey="id"
-            dataSource={inventory}
-            columns={[
-              { title: tr('Warehouse', '仓库'), dataIndex: 'warehouseCode', width: 110 },
-              { title: 'SKU', dataIndex: 'sku', width: 150 },
-              { title: tr('Product', '商品名称'), dataIndex: 'productName' },
-              { title: tr('Batch', '批次'), dataIndex: 'batchNo', render: (v) => v || '—' },
-              { title: tr('Available', '可用'), dataIndex: 'availableQty', width: 95 },
-              { title: tr('Frozen', '冻结'), dataIndex: 'frozenQty', width: 90 },
-              { title: tr('Total', '总数'), dataIndex: 'totalQty', width: 90 },
-            ]}
-          />
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <V4ExportButton
+                entityType="INVENTORY_STOCK"
+                apiPrefix="/portal/exports"
+                selectedIds={selectedInventoryIds}
+                modeOptionKey="mode"
+                defaultMode="DETAIL"
+                modeOptions={[
+                  { value: 'DETAIL', label: tr('Batch Detail', '批次库存明细') },
+                  { value: 'SKU_SUMMARY', label: tr('SKU Summary', '按 SKU 汇总') },
+                ]}
+                label={tr('Export Inventory', '导出库存')}
+              />
+              <V4ExportButton
+                entityType="INVENTORY_FLOW"
+                apiPrefix="/portal/exports"
+                label={tr('Export Stock Flow', '导出库存流水')}
+              />
+            </div>
+            <Table<any>
+              rowKey="id"
+              dataSource={inventory}
+              rowSelection={{
+                selectedRowKeys: selectedInventoryIds,
+                onChange: (keys) => setSelectedInventoryIds(keys.map(String)),
+              }}
+              columns={[
+                { title: tr('Warehouse', '仓库'), dataIndex: 'warehouseCode', width: 110 },
+                { title: 'SKU', dataIndex: 'sku', width: 150 },
+                { title: tr('Product', '商品名称'), dataIndex: 'productName' },
+                { title: tr('Batch', '批次'), dataIndex: 'batchNo', render: (v) => v || '—' },
+                { title: tr('Available', '可用'), dataIndex: 'availableQty', width: 95 },
+                { title: tr('Frozen', '冻结'), dataIndex: 'frozenQty', width: 90 },
+                { title: tr('Total', '总数'), dataIndex: 'totalQty', width: 90 },
+              ]}
+            />
+          </div>
         )}
 
         {tab === 'orders' && (
-          <Table<any>
-            rowKey="id"
-            dataSource={orders}
-            columns={[
-              { title: tr('Order No.', '出库单号'), dataIndex: 'orderNo', width: 165 },
-              { title: tr('Ref No.', '客户参考号'), dataIndex: 'customerRef', render: (v) => v || '—' },
-              { title: tr('Recipient', '收件人'), dataIndex: 'recipientName' },
-              { title: tr('Carrier', '承运商'), dataIndex: 'carrier', render: (v) => v || '—' },
-              { title: tr('Tracking No.', '跟踪号'), dataIndex: 'trackingNo', render: (v) => v || '—' },
-              { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <V4StatusPill label={v} tone={v === 'SHIPPED' ? 'green' : 'primary'} /> },
-              {
-                title: tr('Label', '面单'),
-                width: 130,
-                render: (_, r) => (
-                  <Button
-                    size="small"
-                    type="link"
-                    onClick={() => {
-                      setLabelOrder(r);
-                      labelForm.setFieldsValue({ format: 'PDF', carrier: r.carrier, trackingNo: r.trackingNo });
-                    }}
-                  >
-                    {tr('Upload Label', '上传面单')}
-                  </Button>
-                ),
-              },
-            ]}
-          />
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <V4ExportButton
+                entityType="OUTBOUND_ORDER"
+                apiPrefix="/portal/exports"
+                selectedIds={selectedOrderIds}
+                modeOptionKey="exportMode"
+                defaultMode="ORDER_SUMMARY"
+                modeOptions={[
+                  { value: 'ORDER_SUMMARY', label: tr('Order Summary (1 row / order)', '订单汇总（1 行 / 单）') },
+                  { value: 'LINE_DETAIL', label: tr('Line Detail (1 row / SKU)', 'SKU 明细展开（1 行 / SKU）') },
+                ]}
+                label={tr('Export Orders', '导出订单')}
+              />
+            </div>
+            <Table<any>
+              rowKey="id"
+              dataSource={orders}
+              rowSelection={{
+                selectedRowKeys: selectedOrderIds,
+                onChange: (keys) => setSelectedOrderIds(keys.map(String)),
+              }}
+              columns={[
+                { title: tr('Order No.', '出库单号'), dataIndex: 'orderNo', width: 165 },
+                { title: tr('Ref No.', '客户参考号'), dataIndex: 'customerRef', render: (v) => v || '—' },
+                { title: tr('Recipient', '收件人'), dataIndex: 'recipientName' },
+                { title: tr('Carrier', '承运商'), dataIndex: 'carrier', render: (v) => v || '—' },
+                { title: tr('Tracking No.', '跟踪号'), dataIndex: 'trackingNo', render: (v) => v || '—' },
+                { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <V4StatusPill label={v} tone={v === 'SHIPPED' ? 'green' : 'primary'} /> },
+                {
+                  title: tr('Label', '面单'),
+                  width: 130,
+                  render: (_, r) => (
+                    <Button
+                      size="small"
+                      type="link"
+                      onClick={() => {
+                        setLabelOrder(r);
+                        labelForm.setFieldsValue({ format: 'PDF', carrier: r.carrier, trackingNo: r.trackingNo });
+                      }}
+                    >
+                      {tr('Upload Label', '上传面单')}
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          </div>
         )}
 
         {tab === 'bills' && (

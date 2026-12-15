@@ -673,4 +673,102 @@ describe('Global Export Engine (Batch 1)', () => {
     await runAsActor(actor, () => svc.retryJob('job-retry-1', actor));
     expect(callOrder).toEqual(['updateMany', 'updateMany-win', 'storage.delete']);
   });
+
+  it('enforces Batch 2 CUSTOMER multi-tenant guards: spoofed customerId -> 403, templateId -> 403, unbound user -> 403, staff entity -> 403', async () => {
+    const prisma: any = {
+      user: { findUnique: jest.fn().mockResolvedValue({ customerId: 'cust-A' }) },
+      exportJob: { count: jest.fn().mockResolvedValue(0) },
+      outboundOrder: { count: jest.fn().mockResolvedValue(1) },
+      stockCountLine: { count: jest.fn().mockResolvedValue(1) },
+    };
+    const opLog: any = { log: jest.fn() };
+    const storage = new LocalDiskExportStorage();
+    const worker = new ExportWorkerService(prisma, storage);
+    worker.registerHandler(new OutboundOrderExportHandler(prisma));
+    worker.registerHandler(new StockCountExportHandler(prisma));
+    const svc = new ExportsService(prisma, opLog, worker, storage);
+    const custActor = { sub: 'u-cust-a', email: 'a@cust.test', role: 'CUSTOMER', warehouseId: null };
+
+    // 1. Spoofed filters.customerId -> 403
+    await expect(
+      runAsActor(custActor, () =>
+        svc.createJob(
+          { entityType: 'OUTBOUND_ORDER', fileFormat: 'XLSX', filters: { customerId: 'cust-B' } },
+          custActor,
+        ),
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2. Staff templateId passed by CUSTOMER -> 403
+    await expect(
+      runAsActor(custActor, () =>
+        svc.createJob(
+          { entityType: 'OUTBOUND_ORDER', fileFormat: 'XLSX', templateId: 'tpl-staff-1' },
+          custActor,
+        ),
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 3. Staff-only entity (STOCK_COUNT) by CUSTOMER -> 403
+    await expect(
+      runAsActor(custActor, () =>
+        svc.createJob({ entityType: 'STOCK_COUNT', fileFormat: 'CSV' }, custActor),
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 4. Unbound CUSTOMER (live User.customerId === null) -> 403
+    prisma.user.findUnique.mockResolvedValueOnce({ customerId: null });
+    await expect(
+      runAsActor(custActor, () =>
+        svc.createJob({ entityType: 'OUTBOUND_ORDER', fileFormat: 'CSV' }, custActor),
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('strips internal fields (pickingType, platformBatchNo, fee) on OUTBOUND_ORDER when visibility === CUSTOMER', async () => {
+    const prisma: any = {
+      outboundOrder: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'ord-c1',
+            orderNo: 'OUT-C1',
+            status: 'SHIPPED',
+            pickingType: 'WAVE_SOW',
+            platformBatchNo: 'PB-INTERNAL-99',
+            fee: 88.88,
+            customer: { code: 'CA', name: 'Customer A' },
+            warehouse: { code: 'WH-TOR', address: '100 King St' },
+            items: [],
+            createdAt: new Date('2026-12-15T00:00:00Z'),
+            submittedAt: null,
+            shippedAt: null,
+          },
+        ]),
+      },
+    };
+    const handler = new OutboundOrderExportHandler(prisma);
+    const outFile = path.join(tmpRoot, 'cust-orders.csv');
+    await handler.writeToFile(
+      {},
+      'CSV',
+      {
+        actorId: 'u-cust-a',
+        actorRole: 'CUSTOMER',
+        visibility: 'CUSTOMER',
+        customerId: 'cust-A',
+        warehouseId: null,
+        timezone: 'UTC',
+      },
+      outFile,
+      async () => undefined,
+    );
+    const csv = await fs.promises.readFile(outFile, 'utf8');
+    expect(csv).toContain('OUT-C1');
+    expect(csv).not.toContain('Picking Type');
+    expect(csv).not.toContain('WAVE_SOW');
+    expect(csv).not.toContain('平台发货批次');
+    expect(csv).not.toContain('PB-INTERNAL-99');
+    expect(csv).not.toContain('Fee (预估/订单费用)');
+    expect(csv).not.toContain('88.88');
+  });
 });

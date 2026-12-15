@@ -320,7 +320,7 @@ export const V4AppLayout: React.FC = () => {
             workspaceMode={role !== 'CUSTOMER' ? effectiveWorkspaceMode : undefined}
             onSetWorkspaceMode={role !== 'CUSTOMER' ? handleWorkspaceModeSwitch : undefined}
             onOpenSearch={role !== 'CUSTOMER' ? () => setSearchOpen(true) : undefined}
-            onOpenExports={role !== 'CUSTOMER' ? () => setExportsOpen(true) : undefined}
+            onOpenExports={() => setExportsOpen(true)}
             onOpenQuickModal={() => setQuickModalOpen(true)}
           />
 

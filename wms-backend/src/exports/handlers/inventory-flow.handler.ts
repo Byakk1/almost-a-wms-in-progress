@@ -50,6 +50,7 @@ export class InventoryFlowExportHandler implements ExportHandler {
     'OPERATOR',
     'CUSTOMER_SERVICE',
     'FINANCE',
+    'CUSTOMER',
   ] as const;
   readonly supportedFormats = ['XLSX', 'CSV'] as const;
   readonly maxRows = 100_000;
@@ -62,6 +63,9 @@ export class InventoryFlowExportHandler implements ExportHandler {
 
     if (ctx.visibility === 'CUSTOMER' && ctx.customerId) {
       where.customerId = ctx.customerId;
+      if (typeof f.warehouseId === 'string' && f.warehouseId.trim()) {
+        where.warehouseId = f.warehouseId.trim();
+      }
     } else {
       if (ctx.warehouseId) {
         where.warehouseId = ctx.warehouseId;

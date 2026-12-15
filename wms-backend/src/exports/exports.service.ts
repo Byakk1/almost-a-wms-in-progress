@@ -336,6 +336,17 @@ export class ExportsService {
       throw new BadRequestException(`该导出类型不支持格式 ${fileFormat}`);
     }
 
+    if (ctx.visibility === 'CUSTOMER') {
+      if (dto.templateId?.trim()) {
+        throw new ForbiddenException('客户门户暂不支持使用内部导出模板');
+      }
+      const requestedCustId =
+        typeof dto.filters?.customerId === 'string' ? dto.filters.customerId.trim() : '';
+      if (requestedCustId && requestedCustId !== ctx.customerId) {
+        throw new ForbiddenException('无权导出其他客户的数据');
+      }
+    }
+
     if (dto.templateId?.trim()) {
       const tpl = await this.prisma.orderExportTemplate.findUnique({
         where: { id: dto.templateId.trim() },
@@ -346,11 +357,17 @@ export class ExportsService {
 
     await this.enforceUserLimits(ctx.actorId);
 
+    const sanitizedFilters = dto.filters ? { ...dto.filters } : undefined;
+    if (ctx.visibility === 'CUSTOMER' && sanitizedFilters) {
+      delete sanitizedFilters.customerId;
+      delete sanitizedFilters.customerName;
+    }
+
     const payload: ExportJobPayload = {
-      filters: dto.filters ? { ...dto.filters } : undefined,
+      filters: sanitizedFilters,
       selectedIds: dto.selectedIds?.length ? [...dto.selectedIds] : undefined,
       options: dto.options ? { ...dto.options } : undefined,
-      templateId: dto.templateId?.trim() || undefined,
+      templateId: ctx.visibility === 'CUSTOMER' ? undefined : dto.templateId?.trim() || undefined,
     };
 
     const totalMatched = await handler.count(payload, ctx);

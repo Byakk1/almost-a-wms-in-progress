@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import { ok } from '../common/api-response';
 import { CustomerPortalGuard } from './customer-portal.guard';
 import { PortalService } from './portal.service';
@@ -6,8 +7,10 @@ import { UnclaimedService } from '../unclaimed/unclaimed.service';
 import { PortalClaimRequestDto } from '../unclaimed/dto/unclaimed.dto';
 import { ReceivablesService } from '../finance-ops/receivables.service';
 import { AnnouncementsService } from '../org-system/announcements.service';
+import { ExportsService } from '../exports/exports.service';
 import { PortalCreditAppDto, PortalPaymentNoticeDto } from '../finance-ops/dto/finance-ops.dto';
 import {
+  PortalCreateExportJobDto,
   PortalCreateOutboundDto,
   PortalCreateReceivingDto,
   PortalUploadLabelDto,
@@ -28,7 +31,17 @@ export class PortalController {
     private readonly unclaimed: UnclaimedService,
     private readonly receivables: ReceivablesService,
     private readonly announcements: AnnouncementsService,
+    private readonly exportsSvc: ExportsService,
   ) {}
+
+  private portalActor(req: PortalReq) {
+    return {
+      sub: req.user.sub,
+      email: req.user.email ?? '',
+      role: 'CUSTOMER' as const,
+      warehouseId: null,
+    };
+  }
 
   @Get('summary')
   async summary(@Req() req: PortalReq) {
@@ -192,5 +205,50 @@ export class PortalController {
         req.user.sub,
       ),
     );
+  }
+
+  // ─── Batch 2: Multi-Tenant Customer Self-Service Async Exports ────────
+
+  @Post('exports/jobs')
+  async createExportJob(@Req() req: PortalReq, @Body() dto: PortalCreateExportJobDto) {
+    return ok(await this.exportsSvc.createJob(dto, this.portalActor(req)));
+  }
+
+  @Get('exports/jobs')
+  async listExportJobs(@Req() req: PortalReq) {
+    return ok(await this.exportsSvc.listJobs(this.portalActor(req)));
+  }
+
+  @Post('exports/jobs/:id/retry')
+  async retryExportJob(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.exportsSvc.retryJob(id, this.portalActor(req)));
+  }
+
+  @Get('exports/jobs/:id/download')
+  async downloadExportJob(
+    @Req() req: PortalReq,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const result = await this.exportsSvc.getJobDownload(id, this.portalActor(req));
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(result.fileName)}"`);
+    if (result.fileSizeBytes !== null && result.fileSizeBytes !== undefined) {
+      res.setHeader('Content-Length', String(result.fileSizeBytes));
+    }
+
+    if (result.stream) {
+      result.stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).end();
+        } else {
+          res.destroy();
+        }
+      });
+      result.stream.pipe(res);
+      return;
+    }
+
+    res.send(result.legacyCsvContent ?? '');
   }
 }

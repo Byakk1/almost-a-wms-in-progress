@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   extensionForFormat,
@@ -97,6 +97,13 @@ export const ORDER_SUMMABLE_FIELDS = new Set([
   'packageActualVolume',
 ]);
 
+/** Internal warehouse / pricing fields stripped when exporting for CUSTOMER visibility. */
+export const CUSTOMER_STRIPPED_ORDER_FIELDS = new Set([
+  'pickingType',
+  'platformBatchNo',
+  'fee',
+]);
+
 const BATCH_SIZE = 500;
 const ALLOWED_DATE_FIELDS = new Set(['createdAt', 'submittedAt', 'shippedAt']);
 
@@ -117,6 +124,7 @@ export class OutboundOrderExportHandler implements ExportHandler {
     'OPERATOR',
     'CUSTOMER_SERVICE',
     'FINANCE',
+    'CUSTOMER',
   ] as const;
   readonly supportedFormats = ['XLSX', 'CSV'] as const;
   readonly maxRows = 50_000;
@@ -129,6 +137,9 @@ export class OutboundOrderExportHandler implements ExportHandler {
 
     if (ctx.visibility === 'CUSTOMER' && ctx.customerId) {
       where.customerId = ctx.customerId;
+      if (typeof f.warehouseId === 'string' && f.warehouseId.trim()) {
+        where.warehouseId = f.warehouseId.trim();
+      }
     } else {
       if (ctx.warehouseId) {
         where.warehouseId = ctx.warehouseId;
@@ -190,11 +201,17 @@ export class OutboundOrderExportHandler implements ExportHandler {
     return where;
   }
 
-  private async resolveColumnsAndMode(payload: ExportJobPayload): Promise<{
+  private async resolveColumnsAndMode(
+    payload: ExportJobPayload,
+    ctx: ResolvedExportContext,
+  ): Promise<{
     exportMode: 'ORDER_SUMMARY' | 'LINE_DETAIL';
     columns: ExportColumnSpec[];
   }> {
     const templateId = payload.templateId?.trim();
+    if (ctx.visibility === 'CUSTOMER' && templateId) {
+      throw new ForbiddenException('客户门户暂不支持使用内部导出模板');
+    }
     let customColumns: ExportColumnDef[] | null = null;
     if (templateId) {
       const tpl = await this.prisma.orderExportTemplate.findUnique({ where: { id: templateId } });
@@ -212,19 +229,28 @@ export class OutboundOrderExportHandler implements ExportHandler {
           ? 'LINE_DETAIL'
           : 'ORDER_SUMMARY';
 
-    const columns: ExportColumnSpec[] = (
+    const rawColumns =
       customColumns ??
       (exportMode === 'LINE_DETAIL'
         ? ORDER_EXPORT_FIELDS.filter((c) => c.field !== 'skuSummary')
-        : ORDER_EXPORT_FIELDS.filter((c) => c.level !== 'LINE'))
-    ).map((c) => ({ field: c.field, header: c.header }));
+        : ORDER_EXPORT_FIELDS.filter((c) => c.level !== 'LINE'));
+
+    const filteredColumns =
+      ctx.visibility === 'CUSTOMER'
+        ? rawColumns.filter((c) => !CUSTOMER_STRIPPED_ORDER_FIELDS.has(c.field))
+        : rawColumns;
+
+    const columns: ExportColumnSpec[] = filteredColumns.map((c) => ({
+      field: c.field,
+      header: c.header,
+    }));
 
     return { exportMode, columns };
   }
 
   async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
     const where = this.buildWhere(payload, ctx);
-    const { exportMode } = await this.resolveColumnsAndMode(payload);
+    const { exportMode } = await this.resolveColumnsAndMode(payload, ctx);
 
     if (exportMode === 'LINE_DETAIL') {
       // Exact row count emitted in LINE_DETAIL: 1 row per OutboundItem + 1 row for any 0-item order.
@@ -248,7 +274,7 @@ export class OutboundOrderExportHandler implements ExportHandler {
     onProgress: (processedRows: number) => Promise<void>,
   ): Promise<StreamWriteResult> {
     const format = fileFormat === 'XLSX' ? 'XLSX' : 'CSV';
-    const { exportMode, columns } = await this.resolveColumnsAndMode(payload);
+    const { exportMode, columns } = await this.resolveColumnsAndMode(payload, ctx);
 
     const where = this.buildWhere(payload, ctx);
 

@@ -4,6 +4,7 @@ import {
   IsArray,
   IsIn,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   Min,
@@ -121,4 +122,36 @@ export class PortalUploadLabelDto {
   @IsOptional()
   @IsString()
   trackingNo?: string;
+}
+
+export const PORTAL_EXPORT_ENTITY_TYPES = [
+  'OUTBOUND_ORDER',
+  'INVENTORY_STOCK',
+  'INVENTORY_FLOW',
+] as const;
+
+export class PortalCreateExportJobDto {
+  @IsIn(PORTAL_EXPORT_ENTITY_TYPES)
+  entityType: (typeof PORTAL_EXPORT_ENTITY_TYPES)[number];
+
+  @IsOptional()
+  @IsIn(['XLSX', 'CSV'])
+  fileFormat?: 'XLSX' | 'CSV';
+
+  @IsOptional()
+  @IsObject()
+  filters?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  selectedIds?: string[];
+
+  @IsOptional()
+  @IsObject()
+  options?: Record<string, unknown>;
+
+  @IsOptional()
+  @IsString()
+  templateId?: string;
 }
