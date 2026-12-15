@@ -98,19 +98,90 @@ export class InventoryStockExportHandler implements ExportHandler {
     if (typeof f.inventoryStatus === 'string' && f.inventoryStatus.trim()) {
       where.inventoryStatus = f.inventoryStatus.trim();
     }
-    if (f.lowStockOnly === true || f.lowStockOnly === 'true') {
-      where.inventoryStatus = 'QUALIFIED';
-      where.product = {
-        ...((where.product as Record<string, unknown>) ?? {}),
-        safetyStock: { gt: 0 },
-      };
-    }
 
     return where;
   }
 
-  async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
+  /**
+   * Resolve effective Prisma `where`, enforcing exact parity with
+   * `InventoryService.computeLowStockRows()` when `lowStockOnly` is enabled:
+   * aggregate QUALIFIED `availableQty` per `(warehouseId, productId)` and keep
+   * ONLY pairs whose warehouse-total availableQty < product.safetyStock.
+   */
+  private async resolveEffectiveWhere(
+    payload: ExportJobPayload,
+    ctx: ResolvedExportContext,
+  ): Promise<{ where: Record<string, unknown>; empty: boolean }> {
     const where = this.buildWhere(payload, ctx);
+    const lowStockOnly =
+      payload.filters?.lowStockOnly === true || payload.filters?.lowStockOnly === 'true';
+    if (!lowStockOnly) {
+      return { where, empty: false };
+    }
+
+    where.inventoryStatus = 'QUALIFIED';
+
+    // Aggregate across ALL QUALIFIED bins for the same (warehouseId, productId),
+    // intentionally ignoring single-bin locationCode so multi-bin stock is summed
+    // accurately before comparing against product.safetyStock.
+    const aggWhere: Record<string, unknown> = {
+      inventoryStatus: 'QUALIFIED',
+      ...(where.warehouseId ? { warehouseId: where.warehouseId } : {}),
+      ...(where.customerId ? { customerId: where.customerId } : {}),
+      ...(where.customer ? { customer: where.customer } : {}),
+      product: {
+        ...((where.product as Record<string, unknown>) ?? {}),
+        safetyStock: { gt: 0 },
+      },
+    };
+
+    const grouped = await this.prisma.inventory.groupBy({
+      by: ['warehouseId', 'productId'],
+      where: aggWhere as any,
+      _sum: { availableQty: true },
+    });
+    if (grouped.length === 0) {
+      return { where, empty: true };
+    }
+
+    const productIds = [...new Set(grouped.map((g) => g.productId))];
+    const products = await this.prisma.product.findMany({
+      where: { id: { in: productIds }, safetyStock: { gt: 0 } },
+      select: { id: true, safetyStock: true },
+    });
+    const safetyByProd = new Map(products.map((p) => [p.id, p.safetyStock]));
+
+    const lowPairs: Array<{ warehouseId: string; productId: string }> = [];
+    for (const g of grouped) {
+      const safety = safetyByProd.get(g.productId) ?? 0;
+      const totalAvail = g._sum.availableQty ?? 0;
+      if (safety > 0 && totalAvail < safety) {
+        lowPairs.push({ warehouseId: g.warehouseId, productId: g.productId });
+      }
+    }
+
+    if (lowPairs.length === 0) {
+      return { where, empty: true };
+    }
+
+    const existingAnd = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+    where.AND = [...existingAnd, { OR: lowPairs }];
+    return { where, empty: false };
+  }
+
+  async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
+    const { where, empty } = await this.resolveEffectiveWhere(payload, ctx);
+    if (empty) return 0;
+
+    const mode = payload.options?.mode === 'SKU_SUMMARY' ? 'SKU_SUMMARY' : 'DETAIL';
+    if (mode === 'SKU_SUMMARY') {
+      const groups = await this.prisma.inventory.groupBy({
+        by: ['warehouseId', 'customerId', 'productId'],
+        where: where as any,
+      });
+      return groups.length;
+    }
+
     return this.prisma.inventory.count({ where: where as any });
   }
 
@@ -123,8 +194,7 @@ export class InventoryStockExportHandler implements ExportHandler {
   ): Promise<StreamWriteResult> {
     const format = fileFormat === 'XLSX' ? 'XLSX' : 'CSV';
     const mode = payload.options?.mode === 'SKU_SUMMARY' ? 'SKU_SUMMARY' : 'DETAIL';
-    const lowStockOnly = payload.filters?.lowStockOnly === true || payload.filters?.lowStockOnly === 'true';
-    const where = this.buildWhere(payload, ctx);
+    const { where, empty } = await this.resolveEffectiveWhere(payload, ctx);
     const nowMs = Date.now();
     const calcAgeDays = (inboundDate?: Date | null, createdAt?: Date | null): number => {
       const ref = inboundDate ?? createdAt;
@@ -151,54 +221,54 @@ export class InventoryStockExportHandler implements ExportHandler {
         }
       >();
 
-      let cursorId: string | undefined;
-      while (true) {
-        const batch = await this.prisma.inventory.findMany({
-          where: where as any,
-          orderBy: { id: 'asc' },
-          take: BATCH_SIZE,
-          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-          include: {
-            warehouse: { select: { code: true } },
-            customer: { select: { code: true, name: true } },
-            product: { select: { sku: true, externalSkuId: true, name: true, safetyStock: true } },
-          },
-        });
-        if (batch.length === 0) break;
+      if (!empty) {
+        let cursorId: string | undefined;
+        while (true) {
+          const batch = await this.prisma.inventory.findMany({
+            where: where as any,
+            orderBy: { id: 'asc' },
+            take: BATCH_SIZE,
+            ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+            include: {
+              warehouse: { select: { code: true } },
+              customer: { select: { code: true, name: true } },
+              product: { select: { sku: true, externalSkuId: true, name: true, safetyStock: true } },
+            },
+          });
+          if (batch.length === 0) break;
 
-        for (const r of batch) {
-          const key = `${r.warehouseId}:${r.customerId}:${r.productId}`;
-          const age = calcAgeDays(r.inboundDate, r.createdAt);
-          const safety = r.product.safetyStock > 0 ? r.product.safetyStock : r.safetyStock;
-          const prev = aggMap.get(key) ?? {
-            warehouseCode: r.warehouse.code,
-            customerCode: r.customer.code,
-            customerName: r.customer.name,
-            sku: r.product.sku,
-            externalSkuId: r.product.externalSkuId ?? '',
-            productName: r.product.name,
-            availableQty: 0,
-            frozenQty: 0,
-            totalQty: 0,
-            safetyStock: safety,
-            lotCount: 0,
-            maxStorageAgeDays: 0,
-          };
-          prev.availableQty += r.availableQty;
-          prev.frozenQty += r.frozenQty;
-          prev.totalQty += r.totalQty;
-          prev.lotCount += 1;
-          prev.maxStorageAgeDays = Math.max(prev.maxStorageAgeDays, age);
-          aggMap.set(key, prev);
+          for (const r of batch) {
+            const key = `${r.warehouseId}:${r.customerId}:${r.productId}`;
+            const age = calcAgeDays(r.inboundDate, r.createdAt);
+            const safety = r.product.safetyStock > 0 ? r.product.safetyStock : r.safetyStock;
+            const prev = aggMap.get(key) ?? {
+              warehouseCode: r.warehouse.code,
+              customerCode: r.customer.code,
+              customerName: r.customer.name,
+              sku: r.product.sku,
+              externalSkuId: r.product.externalSkuId ?? '',
+              productName: r.product.name,
+              availableQty: 0,
+              frozenQty: 0,
+              totalQty: 0,
+              safetyStock: safety,
+              lotCount: 0,
+              maxStorageAgeDays: 0,
+            };
+            prev.availableQty += r.availableQty;
+            prev.frozenQty += r.frozenQty;
+            prev.totalQty += r.totalQty;
+            prev.lotCount += 1;
+            prev.maxStorageAgeDays = Math.max(prev.maxStorageAgeDays, age);
+            aggMap.set(key, prev);
+          }
+
+          cursorId = batch[batch.length - 1].id;
+          if (batch.length < BATCH_SIZE) break;
         }
-
-        cursorId = batch[batch.length - 1].id;
-        if (batch.length < BATCH_SIZE) break;
       }
 
-      const summaryRows = [...aggMap.values()].filter((r) =>
-        lowStockOnly ? r.safetyStock > 0 && r.availableQty < r.safetyStock : true,
-      );
+      const summaryRows = [...aggMap.values()];
 
       const { rowCount, sizeBytes } = await writeTabularExport({
         targetFilePath,
@@ -235,6 +305,7 @@ export class InventoryStockExportHandler implements ExportHandler {
       sheetName: 'Inventory Stock',
       columns,
       produceRows: async (emit) => {
+        if (empty) return;
         let cursorId: string | undefined;
         let emitted = 0;
 
@@ -255,7 +326,6 @@ export class InventoryStockExportHandler implements ExportHandler {
 
           for (const r of batch) {
             const safety = r.product.safetyStock > 0 ? r.product.safetyStock : r.safetyStock;
-            if (lowStockOnly && r.availableQty >= safety) continue;
             await emit({
               warehouseCode: r.warehouse.code,
               customerCode: r.customer.code,

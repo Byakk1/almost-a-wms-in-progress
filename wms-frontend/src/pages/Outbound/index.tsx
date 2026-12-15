@@ -612,6 +612,7 @@ const OutboundList: React.FC = () => {
   const [orderNo, setOrderNo] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -929,6 +930,7 @@ const OutboundList: React.FC = () => {
                 customerName,
                 status: statusFilter,
               }}
+              selectedOrderIds={selectedOrderIds}
               visibleOrders={rows.map((r) => ({
                 id: r.id,
                 orderNo: r.orderNo,
@@ -1049,6 +1051,10 @@ const OutboundList: React.FC = () => {
             dataSource={rows}
             rowKey="id"
             loading={loading}
+            rowSelection={{
+              selectedKeys: selectedOrderIds,
+              onChange: setSelectedOrderIds,
+            }}
             rowActions={getRowActions}
             pagination={{
               current: page,

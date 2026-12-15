@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as ExcelJS from 'exceljs';
-import { BadRequestException, ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
 import { runAsActor } from '../common/actor-context';
 import { escapeCsvCell, ExportsService, ORDER_EXPORT_FIELDS } from './exports.service';
 import { LocalDiskExportStorage } from './export-storage.service';
@@ -10,6 +10,7 @@ import { ExportWorkerService, STUCK_JOB_TIMEOUT_MS } from './export-worker.servi
 import { resolveExportTimezone } from './export.types';
 import { formatExportTimestamp, StreamingXlsxWriter } from './spreadsheet.util';
 import { OutboundOrderExportHandler } from './handlers/outbound-order.handler';
+import { InventoryStockExportHandler } from './handlers/inventory-stock.handler';
 import { InventoryFlowExportHandler } from './handlers/inventory-flow.handler';
 import { StockCountExportHandler } from './handlers/stock-count.handler';
 import { ReportExportHandler } from './handlers/report.handler';
@@ -193,8 +194,11 @@ describe('Global Export Engine (Batch 1)', () => {
           return j;
         }),
       },
+      outboundItem: {
+        count: jest.fn().mockResolvedValue(2),
+      },
       outboundOrder: {
-        count: jest.fn().mockResolvedValue(1),
+        count: jest.fn().mockResolvedValue(0),
         findMany: jest.fn().mockResolvedValue([
           {
             id: 'ord-1',
@@ -241,7 +245,7 @@ describe('Global Export Engine (Batch 1)', () => {
       svc.createOrderExportJob({ templateId: 'tpl-line', exportMode: 'LINE_DETAIL', fileFormat: 'CSV' }, actor),
     );
     expect(created.status).toBe('PENDING');
-    expect(created.totalMatched).toBe(1);
+    expect(created.totalMatched).toBe(2);
 
     // Run worker completely OUTSIDE runAsActor (empty AsyncLocalStorage)
     const processed = await worker.processJobById(created.id);
@@ -539,5 +543,134 @@ describe('Global Export Engine (Batch 1)', () => {
       lt: new Date(now.getTime() - STUCK_JOB_TIMEOUT_MS),
     });
     expect(callArg.where.createdAt).toBeUndefined();
+  });
+
+  it('counts LINE_DETAIL by OutboundItem + empty orders and enforces maxRows on line count (Fix #2)', async () => {
+    const prisma: any = {
+      warehouse: { findUnique: jest.fn().mockResolvedValue({ timezone: 'UTC' }) },
+      orderExportTemplate: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'tpl-sku',
+          columnsJson: JSON.stringify([
+            { field: 'orderNo', header: 'Order No' },
+            { field: 'skuNumber', header: 'SKU' },
+          ]),
+        }),
+      },
+      exportJob: { count: jest.fn().mockResolvedValue(0) },
+      outboundItem: { count: jest.fn().mockResolvedValue(80_000) },
+      outboundOrder: { count: jest.fn().mockResolvedValue(0) },
+    };
+    const opLog: any = { log: jest.fn() };
+    const storage = new LocalDiskExportStorage();
+    const worker = new ExportWorkerService(prisma, storage);
+    worker.registerHandler(new OutboundOrderExportHandler(prisma));
+    const svc = new ExportsService(prisma, opLog, worker, storage);
+    const actor = { sub: 'u-sa', email: 'sa@test', role: 'SUPER_ADMIN', warehouseId: null };
+
+    // Even without explicit exportMode, template with LINE field (`skuNumber`) infers LINE_DETAIL
+    // and rejects 80,000 lines > 50,000 limit instead of letting 10,000 orders slip through.
+    await expect(
+      runAsActor(actor, () =>
+        svc.createJob(
+          { entityType: 'OUTBOUND_ORDER', fileFormat: 'XLSX', templateId: 'tpl-sku' },
+          actor,
+        ),
+      ),
+    ).rejects.toThrow(/80000.*50000/);
+  });
+
+  it('aggregates lowStockOnly per (warehouseId, productId) across bins for both count() and writeToFile() (Fix #1)', async () => {
+    const prisma: any = {
+      inventory: {
+        // SKU-OK has 60 + 60 = 120 >= 100 (NOT low stock); SKU-LOW has 40 + 40 = 80 < 100 (low stock)
+        groupBy: jest.fn(),
+        count: jest.fn().mockResolvedValue(2),
+      },
+      product: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'p-ok', safetyStock: 100 },
+          { id: 'p-low', safetyStock: 100 },
+        ]),
+      },
+    };
+    const handler = new InventoryStockExportHandler(prisma);
+    const ctx = {
+      actorId: 'u-1',
+      actorRole: 'SUPER_ADMIN',
+      visibility: 'STAFF' as const,
+      customerId: null,
+      warehouseId: 'wh-1',
+      timezone: 'UTC',
+    };
+
+    // Case A: only SKU-OK (120 >= 100) exists -> count() MUST return 0 (triggers 400, no empty file)
+    prisma.inventory.groupBy.mockResolvedValueOnce([
+      { warehouseId: 'wh-1', productId: 'p-ok', _sum: { availableQty: 120 } },
+    ]);
+    const zeroCount = await handler.count({ filters: { lowStockOnly: true } }, ctx);
+    expect(zeroCount).toBe(0);
+    expect(prisma.inventory.count).not.toHaveBeenCalled();
+
+    // Case B: SKU-OK (120 >= 100) + SKU-LOW (80 < 100) -> only p-low pair is passed to inventory.count()
+    prisma.inventory.groupBy.mockResolvedValueOnce([
+      { warehouseId: 'wh-1', productId: 'p-ok', _sum: { availableQty: 120 } },
+      { warehouseId: 'wh-1', productId: 'p-low', _sum: { availableQty: 80 } },
+    ]);
+    const lowCount = await handler.count({ filters: { lowStockOnly: true } }, ctx);
+    expect(lowCount).toBe(2);
+    const countWhere = prisma.inventory.count.mock.calls[0][0].where;
+    expect(countWhere.AND).toEqual([{ OR: [{ warehouseId: 'wh-1', productId: 'p-low' }] }]);
+  });
+
+  it('does NOT delete old artifact when retryJob() loses atomic status claim (Fix #3)', async () => {
+    const storage = new LocalDiskExportStorage();
+    const deleteSpy = jest.spyOn(storage, 'delete');
+    const callOrder: string[] = [];
+
+    const prisma: any = {
+      exportJob: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'job-retry-1',
+          jobNo: 'EXP-261215-0099',
+          visibility: 'STAFF',
+          warehouseId: null,
+          customerId: null,
+          entityType: 'OUTBOUND_ORDER',
+          payloadJson: JSON.stringify({}),
+          status: 'COMPLETED',
+          storageKey: 'EXP-261215-0099-job-retry-1.xlsx',
+          createdBy: 'u-sa',
+        }),
+        count: jest.fn().mockResolvedValue(0),
+        updateMany: jest.fn().mockImplementation(async () => {
+          callOrder.push('updateMany');
+          return { count: 0 };
+        }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'job-retry-1', status: 'PENDING' }),
+      },
+    };
+    const opLog: any = { log: jest.fn() };
+    const worker = new ExportWorkerService(prisma, storage);
+    worker.registerHandler(new OutboundOrderExportHandler(prisma));
+    const svc = new ExportsService(prisma, opLog, worker, storage);
+    const actor = { sub: 'u-sa', email: 'sa@test', role: 'SUPER_ADMIN', warehouseId: null };
+
+    // Race lost (claimed.count === 0) -> throws 409 and MUST NOT delete old artifact
+    await expect(runAsActor(actor, () => svc.retryJob('job-retry-1', actor))).rejects.toThrow(
+      ConflictException,
+    );
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // Race won (claimed.count === 1) -> deletes old artifact strictly AFTER updateMany
+    prisma.exportJob.updateMany.mockImplementationOnce(async () => {
+      callOrder.push('updateMany-win');
+      return { count: 1 };
+    });
+    deleteSpy.mockImplementationOnce(async () => {
+      callOrder.push('storage.delete');
+    });
+    await runAsActor(actor, () => svc.retryJob('job-retry-1', actor));
+    expect(callOrder).toEqual(['updateMany', 'updateMany-win', 'storage.delete']);
   });
 });

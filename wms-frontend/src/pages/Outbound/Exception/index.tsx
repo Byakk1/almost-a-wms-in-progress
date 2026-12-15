@@ -46,6 +46,7 @@ const OutboundException: React.FC = () => {
   const [keyword, setKeyword] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -234,6 +235,7 @@ const OutboundException: React.FC = () => {
         extra={
           <V4ExportButton
             entityType="OUTBOUND_EXCEPTION"
+            selectedIds={selectedIds}
             filters={{
               q: keyword.trim() || undefined,
               type: typeFilter || undefined,
@@ -309,6 +311,10 @@ const OutboundException: React.FC = () => {
           dataSource={paged}
           rowKey="id"
           loading={loading}
+          rowSelection={{
+            selectedKeys: selectedIds,
+            onChange: setSelectedIds,
+          }}
           pagination={{
             current: page,
             pageSize,

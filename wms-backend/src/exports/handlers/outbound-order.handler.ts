@@ -190,19 +190,10 @@ export class OutboundOrderExportHandler implements ExportHandler {
     return where;
   }
 
-  async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
-    const where = this.buildWhere(payload, ctx);
-    return this.prisma.outboundOrder.count({ where: where as any });
-  }
-
-  async writeToFile(
-    payload: ExportJobPayload,
-    fileFormat: ExportFileFormat,
-    ctx: ResolvedExportContext,
-    targetFilePath: string,
-    onProgress: (processedRows: number) => Promise<void>,
-  ): Promise<StreamWriteResult> {
-    const format = fileFormat === 'XLSX' ? 'XLSX' : 'CSV';
+  private async resolveColumnsAndMode(payload: ExportJobPayload): Promise<{
+    exportMode: 'ORDER_SUMMARY' | 'LINE_DETAIL';
+    columns: ExportColumnSpec[];
+  }> {
     const templateId = payload.templateId?.trim();
     let customColumns: ExportColumnDef[] | null = null;
     if (templateId) {
@@ -227,6 +218,37 @@ export class OutboundOrderExportHandler implements ExportHandler {
         ? ORDER_EXPORT_FIELDS.filter((c) => c.field !== 'skuSummary')
         : ORDER_EXPORT_FIELDS.filter((c) => c.level !== 'LINE'))
     ).map((c) => ({ field: c.field, header: c.header }));
+
+    return { exportMode, columns };
+  }
+
+  async count(payload: ExportJobPayload, ctx: ResolvedExportContext): Promise<number> {
+    const where = this.buildWhere(payload, ctx);
+    const { exportMode } = await this.resolveColumnsAndMode(payload);
+
+    if (exportMode === 'LINE_DETAIL') {
+      // Exact row count emitted in LINE_DETAIL: 1 row per OutboundItem + 1 row for any 0-item order.
+      const [itemCount, emptyOrderCount] = await Promise.all([
+        this.prisma.outboundItem.count({ where: { outboundOrder: where as any } }),
+        this.prisma.outboundOrder.count({
+          where: { ...(where as any), items: { none: {} } },
+        }),
+      ]);
+      return itemCount + emptyOrderCount;
+    }
+
+    return this.prisma.outboundOrder.count({ where: where as any });
+  }
+
+  async writeToFile(
+    payload: ExportJobPayload,
+    fileFormat: ExportFileFormat,
+    ctx: ResolvedExportContext,
+    targetFilePath: string,
+    onProgress: (processedRows: number) => Promise<void>,
+  ): Promise<StreamWriteResult> {
+    const format = fileFormat === 'XLSX' ? 'XLSX' : 'CSV';
+    const { exportMode, columns } = await this.resolveColumnsAndMode(payload);
 
     const where = this.buildWhere(payload, ctx);
 

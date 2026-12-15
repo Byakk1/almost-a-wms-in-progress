@@ -517,10 +517,7 @@ export class ExportsService {
 
     await this.enforceUserLimits(actor?.sub ?? '');
 
-    if (job.storageKey) {
-      await this.storage.delete(job.storageKey);
-    }
-
+    const oldStorageKey = job.storageKey;
     const claimed = await this.prisma.exportJob.updateMany({
       where: { id, status: { in: ['FAILED', 'COMPLETED'] } },
       data: {
@@ -536,6 +533,10 @@ export class ExportsService {
     });
     if (claimed.count === 0) {
       throw new ConflictException('任务状态已变更，请刷新后重试');
+    }
+
+    if (oldStorageKey) {
+      await this.storage.delete(oldStorageKey);
     }
 
     const updated = await this.prisma.exportJob.findUniqueOrThrow({

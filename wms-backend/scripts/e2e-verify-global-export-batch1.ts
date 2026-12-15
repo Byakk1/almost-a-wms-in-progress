@@ -107,10 +107,16 @@ async function main() {
       data: { code: CUST_CODE, name: 'Global Export Test Customer' },
     });
     const prod = await prisma.product.create({
-      data: { sku: SKU_CODE, externalSkuId: '940011189922345601', name: 'Test SKU', customerId: cust.id },
+      data: { sku: SKU_CODE, externalSkuId: '940011189922345601', name: 'Test SKU', customerId: cust.id, safetyStock: 100 },
+    });
+    const prodOk = await prisma.product.create({
+      data: { sku: `${SKU_CODE}-OK`, name: 'Sufficient Multi-Bin SKU', customerId: cust.id, safetyStock: 100 },
     });
     const loc1 = await prisma.location.create({
       data: { code: `LOC1-${TAG}`, warehouseId: wh1.id, zone: 'A' },
+    });
+    const loc2 = await prisma.location.create({
+      data: { code: `LOC2-${TAG}`, warehouseId: wh1.id, zone: 'A' },
     });
     const inv1 = await prisma.inventory.create({
       data: {
@@ -118,11 +124,30 @@ async function main() {
         customerId: cust.id,
         productId: prod.id,
         locationId: loc1.id,
-        availableQty: 50,
+        availableQty: 40,
         frozenQty: 0,
-        totalQty: 50,
+        totalQty: 40,
         inboundDate: new Date(Date.now() - 10 * 86_400_000),
       },
+    });
+    await prisma.inventory.create({
+      data: {
+        warehouseId: wh1.id,
+        customerId: cust.id,
+        productId: prod.id,
+        locationId: loc2.id,
+        availableQty: 40,
+        frozenQty: 0,
+        totalQty: 40,
+        inboundDate: new Date(Date.now() - 8 * 86_400_000),
+      },
+    });
+    // Sufficient multi-bin SKU: 60 + 60 = 120 >= safetyStock(100), each bin < 100
+    await prisma.inventory.createMany({
+      data: [
+        { warehouseId: wh1.id, customerId: cust.id, productId: prodOk.id, locationId: loc1.id, availableQty: 60, frozenQty: 0, totalQty: 60 },
+        { warehouseId: wh1.id, customerId: cust.id, productId: prodOk.id, locationId: loc2.id, availableQty: 60, frozenQty: 0, totalQty: 60 },
+      ],
     });
     await prisma.inventoryTransaction.create({
       data: {
@@ -151,7 +176,12 @@ async function main() {
         recipientName: '=1+1',
         fee: -12.34,
         shippedAt: new Date('2026-12-10T15:00:00Z'),
-        items: { create: [{ productId: prod.id, requiredQty: 2, shippedQty: 2 }] },
+        items: {
+          create: [
+            { productId: prod.id, requiredQty: 2, shippedQty: 2 },
+            { productId: prodOk.id, requiredQty: 1, shippedQty: 1 },
+          ],
+        },
       },
     });
     await prisma.outboundException.create({
@@ -379,6 +409,63 @@ async function main() {
       .get(`/api/v1/exports/jobs/${saJobId}/download`)
       .set('Authorization', `Bearer ${saToken}`);
     check('POST /exports/jobs/:id/retry re-queues and regenerates artifact', retryRes.status === 201 && retryRes.body?.data?.status === 'PENDING' && retryDl.status === 200, { retry: retryRes.status, dl: retryDl.status });
+
+    // 9. Regression (Fix #1): multi-bin lowStockOnly aggregates (warehouseId, productId)
+    //    prodOk (60+60=120 >= 100) returns 400; prod (40+40=80 < 100) exports ONLY its 2 bins, excluding prodOk
+    const okLow400 = await request(server)
+      .post('/api/v1/exports/jobs')
+      .set('Authorization', `Bearer ${saToken}`)
+      .send({
+        entityType: 'INVENTORY_STOCK',
+        fileFormat: 'CSV',
+        filters: { sku: `${SKU_CODE}-OK`, lowStockOnly: true },
+      });
+    const realLowExp = await request(server)
+      .post('/api/v1/exports/jobs')
+      .set('Authorization', `Bearer ${saToken}`)
+      .send({
+        entityType: 'INVENTORY_STOCK',
+        fileFormat: 'CSV',
+        filters: { warehouseId: wh1.id, lowStockOnly: true },
+      });
+    await worker.processJobById(realLowExp.body?.data?.id);
+    const realLowDl = await request(server)
+      .get(`/api/v1/exports/jobs/${realLowExp.body?.data?.id}/download`)
+      .set('Authorization', `Bearer ${saToken}`);
+    check(
+      'Regression (Fix #1): lowStockOnly aggregates multi-bin stock (60+60>=100 -> 400; 40+40<100 -> 2 bins only)',
+      okLow400.status === 400 &&
+        realLowExp.status === 201 &&
+        realLowExp.body?.data?.totalMatched === 2 &&
+        realLowDl.status === 200 &&
+        realLowDl.text.includes(SKU_CODE) &&
+        !realLowDl.text.includes(`${SKU_CODE}-OK`),
+      { okLow400: okLow400.status, totalMatched: realLowExp.body?.data?.totalMatched },
+    );
+
+    // 10. Regression (Fix #2 + #4): LINE_DETAIL totalMatched counts exact line rows (2 items) & selectedIds works
+    const lineSelExp = await request(server)
+      .post('/api/v1/exports/jobs')
+      .set('Authorization', `Bearer ${saToken}`)
+      .send({
+        entityType: 'OUTBOUND_ORDER',
+        fileFormat: 'CSV',
+        selectedIds: [ord.id],
+        options: { exportMode: 'LINE_DETAIL' },
+      });
+    await worker.processJobById(lineSelExp.body?.data?.id);
+    const lineSelDl = await request(server)
+      .get(`/api/v1/exports/jobs/${lineSelExp.body?.data?.id}/download`)
+      .set('Authorization', `Bearer ${saToken}`);
+    const lineSelRows = lineSelDl.text.replace(/^\uFEFF/, '').split('\r\n');
+    check(
+      'Regression (Fix #2 & #4): LINE_DETAIL + selectedIds counts exact 2 item rows and streams 2 data rows',
+      lineSelExp.status === 201 &&
+        lineSelExp.body?.data?.totalMatched === 2 &&
+        lineSelDl.status === 200 &&
+        lineSelRows.length === 3,
+      { status: lineSelExp.status, totalMatched: lineSelExp.body?.data?.totalMatched, rows: lineSelRows.length },
+    );
 
     console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
     if (failed > 0) process.exitCode = 1;

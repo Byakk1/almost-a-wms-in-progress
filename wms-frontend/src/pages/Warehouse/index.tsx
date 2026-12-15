@@ -90,6 +90,7 @@ const InventoryQuery: React.FC = () => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [total, setTotal] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   // Only sku / locationCode / customerName are supported server-side; sending
   // anything else would be silently ignored and make the search bar lie.
@@ -653,6 +654,7 @@ const InventoryQuery: React.FC = () => {
             />
             <V4ExportButton
               entityType="INVENTORY_STOCK"
+              selectedIds={viewMode === 'detail' ? selectedIds : []}
               filters={{
                 sku: appliedFilters.sku || undefined,
                 locationCode: appliedFilters.locationCode || undefined,
@@ -792,6 +794,10 @@ const InventoryQuery: React.FC = () => {
             dataSource={rows}
             rowKey="id"
             loading={loading}
+            rowSelection={{
+              selectedKeys: selectedIds,
+              onChange: setSelectedIds,
+            }}
             emptyText={tr('No inventory records found', '暂无库存记录')}
             pagination={{
               current: page,
