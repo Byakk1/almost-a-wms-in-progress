@@ -91,6 +91,8 @@ const CustomerPortal: React.FC = () => {
       setTransactions(Array.isArray(tx?.data) ? tx.data : []);
       setProducts(Array.isArray(prod?.data) ? prod.data : []);
       setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
+      setSelectedInventoryIds([]);
+      setSelectedOrderIds([]);
     } catch (e: any) {
       setErrorMsg(
         e?.response?.data?.message ||
@@ -316,6 +318,7 @@ const CustomerPortal: React.FC = () => {
                 entityType="INVENTORY_STOCK"
                 apiPrefix="/portal/exports"
                 selectedIds={selectedInventoryIds}
+                onSubmitted={() => setSelectedInventoryIds([])}
                 modeOptionKey="mode"
                 defaultMode="DETAIL"
                 modeOptions={[
@@ -357,6 +360,7 @@ const CustomerPortal: React.FC = () => {
                 entityType="OUTBOUND_ORDER"
                 apiPrefix="/portal/exports"
                 selectedIds={selectedOrderIds}
+                onSubmitted={() => setSelectedOrderIds([])}
                 modeOptionKey="exportMode"
                 defaultMode="ORDER_SUMMARY"
                 modeOptions={[
