@@ -1,12 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Drawer, Empty, Progress, Spin, Tag } from 'antd';
-import { DownloadOutlined, RedoOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Button, Drawer, Empty, Modal, Progress, Spin, Table, Tag } from 'antd';
+import { DownloadOutlined, RedoOutlined, ReloadOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import axios from 'axios';
 import request from '../../utils/request';
 import { useAuthStore } from '../../store/auth';
 import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
+
+interface ExportJobResultSummary {
+  successCount: number;
+  skippedCount: number;
+}
+
+interface ExportJobSkippedItem {
+  orderNo: string;
+  reason: string;
+}
 
 interface ExportJobRow {
   id: string;
@@ -18,6 +28,7 @@ interface ExportJobRow {
   totalMatched?: number;
   rowCount: number;
   fileSizeBytes?: number | null;
+  resultSummary?: ExportJobResultSummary | null;
   errorMessage?: string | null;
   createdAt: string;
   startedAt?: string | null;
@@ -65,6 +76,49 @@ export const AsyncExportDrawer: React.FC<AsyncExportDrawerProps> = ({
   const [loading, setLoading] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [skipModalOpen, setSkipModalOpen] = useState(false);
+  const [skipModalLoading, setSkipModalLoading] = useState(false);
+  const [skipModalTitle, setSkipModalTitle] = useState('');
+  const [skipModalSummary, setSkipModalSummary] = useState<ExportJobResultSummary | null>(null);
+  const [skipModalItems, setSkipModalItems] = useState<ExportJobSkippedItem[]>([]);
+
+  const skipReasonLabel = (reason: string) => {
+    switch (reason) {
+      case 'NO_LABEL':
+        return tr('No Label Uploaded', '未上传面单 (NO_LABEL)');
+      case 'ZPL_NOT_MERGEABLE':
+        return tr('ZPL Not Mergeable in PDF', 'ZPL 无法合并到 PDF (ZPL_NOT_MERGEABLE)');
+      case 'CANCELLED':
+        return tr('Order Cancelled', '订单已取消 (CANCELLED)');
+      case 'CORRUPT':
+        return tr('Corrupt Label File', '面单文件损坏 (CORRUPT)');
+      default:
+        return reason;
+    }
+  };
+
+  const handleOpenSkipList = async (job: ExportJobRow) => {
+    setSkipModalOpen(true);
+    setSkipModalLoading(true);
+    setSkipModalTitle(job.jobNo);
+    setSkipModalSummary(job.resultSummary ?? null);
+    setSkipModalItems([]);
+    try {
+      const res: any = await request.get(`${resolvedPrefix}/jobs/${job.id}`);
+      const detail = res?.data;
+      if (detail?.result) {
+        setSkipModalSummary({
+          successCount: detail.result.successCount ?? 0,
+          skippedCount: detail.result.skippedCount ?? 0,
+        });
+        setSkipModalItems(Array.isArray(detail.result.skipped) ? detail.result.skipped : []);
+      }
+    } catch {
+      // handled by interceptor
+    } finally {
+      setSkipModalLoading(false);
+    }
+  };
 
   const loadJobs = useCallback(
     async (silent = false) => {
@@ -200,6 +254,14 @@ export const AsyncExportDrawer: React.FC<AsyncExportDrawerProps> = ({
                         </span>
                         <Tag color={statusColor}>{job.status}</Tag>
                         {job.fileFormat && <Tag>{job.fileFormat}</Tag>}
+                        {job.resultSummary && (
+                          <Tag color={job.resultSummary.skippedCount > 0 ? 'gold' : 'green'}>
+                            {tr(
+                              `OK ${job.resultSummary.successCount} / Skipped ${job.resultSummary.skippedCount}`,
+                              `成功 ${job.resultSummary.successCount} / 跳过 ${job.resultSummary.skippedCount}`,
+                            )}
+                          </Tag>
+                        )}
                         {isExpired && <Tag color="orange">{tr('Expired', '已过期')}</Tag>}
                       </div>
                       <div className="text-[12.5px] text-v4-ink truncate mt-0.5">{job.fileName}</div>
@@ -221,6 +283,15 @@ export const AsyncExportDrawer: React.FC<AsyncExportDrawerProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {job.status === 'COMPLETED' && job.resultSummary && (
+                        <Button
+                          size="small"
+                          icon={<UnorderedListOutlined />}
+                          onClick={() => void handleOpenSkipList(job)}
+                        >
+                          {tr('Skip List', '查看跳过清单')}
+                        </Button>
+                      )}
                       {(job.status === 'FAILED' || isExpired) && (
                         <Button
                           size="small"
@@ -258,6 +329,57 @@ export const AsyncExportDrawer: React.FC<AsyncExportDrawerProps> = ({
           </div>
         )}
       </Spin>
+
+      <Modal
+        open={skipModalOpen}
+        onCancel={() => setSkipModalOpen(false)}
+        footer={
+          <Button type="primary" onClick={() => setSkipModalOpen(false)}>
+            {tr('Close', '关闭')}
+          </Button>
+        }
+        title={tr(`Batch Label Summary · ${skipModalTitle}`, `批量面单跳过清单 · ${skipModalTitle}`)}
+        width={600}
+      >
+        <Spin spinning={skipModalLoading}>
+          {skipModalSummary && (
+            <div className="mb-3 flex items-center gap-2">
+              <Tag color="green">
+                {tr(`Succeeded: ${skipModalSummary.successCount}`, `成功：${skipModalSummary.successCount}`)}
+              </Tag>
+              <Tag color={skipModalSummary.skippedCount > 0 ? 'gold' : 'default'}>
+                {tr(`Skipped: ${skipModalSummary.skippedCount}`, `跳过：${skipModalSummary.skippedCount}`)}
+              </Tag>
+            </div>
+          )}
+          {skipModalItems.length === 0 ? (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={tr('No orders were skipped', '本次导出无跳过订单')}
+            />
+          ) : (
+            <Table<ExportJobSkippedItem>
+              rowKey={(r, i) => `${r.orderNo}-${r.reason}-${i}`}
+              size="small"
+              pagination={{ pageSize: 10 }}
+              dataSource={skipModalItems}
+              columns={[
+                {
+                  title: tr('Order No.', '出库单号'),
+                  dataIndex: 'orderNo',
+                  width: 190,
+                  render: (v: string) => <span className="font-mono font-medium">{v}</span>,
+                },
+                {
+                  title: tr('Skip Reason', '跳过原因'),
+                  dataIndex: 'reason',
+                  render: (v: string) => <Tag color="orange">{skipReasonLabel(v)}</Tag>,
+                },
+              ]}
+            />
+          )}
+        </Spin>
+      </Modal>
     </Drawer>
   );
 };

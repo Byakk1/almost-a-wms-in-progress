@@ -22,6 +22,7 @@ export const SUPPORTED_EXPORT_ENTITY_TYPES = [
   'BILL',
   'ACCOUNT_FLOW',
   'PAYMENT_RECEIPTS',
+  'ORDER_LABEL_BATCH',
 ] as const;
 
 export const BATCH1_ENTITY_TYPES = SUPPORTED_EXPORT_ENTITY_TYPES;
@@ -77,7 +78,7 @@ export class CreateExportJobDto {
   entityType!: ExportEntityType;
 
   @IsOptional()
-  @IsIn(['XLSX', 'CSV', 'PDF'])
+  @IsIn(['XLSX', 'CSV', 'PDF', 'ZIP'])
   fileFormat?: ExportFileFormat;
 
   @IsOptional()

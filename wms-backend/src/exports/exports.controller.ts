@@ -76,6 +76,12 @@ export class ExportsController {
   }
 
   @Roles(...STAFF_ROLES)
+  @Get('jobs/:id')
+  async getJobDetail(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.getJobDetail(id, req.user));
+  }
+
+  @Roles(...STAFF_ROLES)
   @Post('jobs/:id/retry')
   async retryJob(@Param('id') id: string, @Req() req: { user: Actor }) {
     return ok(await this.svc.retryJob(id, req.user));

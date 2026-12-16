@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
 import { ReceivingOrdersService } from '../receiving-orders/receiving-orders.service';
 import { PrintingService } from '../printing/printing.service';
+import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 
 /**
  * P2-01: Multi-tenant Customer Portal service.
@@ -350,11 +351,18 @@ export class PortalService {
   ) {
     const order = await this.prisma.outboundOrder.findFirst({
       where: { id: orderId, customerId },
-      select: { id: true, warehouseId: true, carrier: true, trackingNo: true },
+      select: { id: true, status: true, warehouseId: true, carrier: true, trackingNo: true },
     });
     if (!order) throw new NotFoundException('订单不存在或无权访问');
-    if (!body.fileName?.trim() || !body.contentBase64?.trim()) {
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('已取消订单不可上传面单');
+    }
+    const cleanBase64 = sanitizeBase64Payload(body.contentBase64);
+    if (!body.fileName?.trim() || !cleanBase64) {
       throw new BadRequestException('请提供面单文件名与 Base64 内容');
+    }
+    if (approxBase64Bytes(cleanBase64) > MAX_LABEL_BYTES) {
+      throw new BadRequestException('面单文件过大，单文件上限 2MB');
     }
     const format = (body.format || 'PDF').toUpperCase();
     if (!['PDF', 'ZPL', 'PNG'].includes(format)) {
@@ -368,7 +376,7 @@ export class PortalService {
         source: 'UPLOADED',
         format,
         fileName: body.fileName.trim(),
-        contentBase64: body.contentBase64.trim(),
+        contentBase64: cleanBase64,
         carrier: body.carrier?.trim() || order.carrier || null,
         trackingNo: body.trackingNo?.trim() || order.trackingNo || null,
         uploadedBy: userId,

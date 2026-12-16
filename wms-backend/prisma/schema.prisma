@@ -1535,6 +1535,7 @@ model ExportJob {
   rowCount      Int        @default(0)
   storageKey    String?
   fileSizeBytes Int?
+  resultJson    String?
   csvContent    String?
   errorMessage  String?
   createdBy     String?

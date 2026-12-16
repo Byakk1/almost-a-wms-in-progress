@@ -13,6 +13,7 @@ export type ExportEntityType =
   | 'ACCOUNT_FLOW'
   | 'PAYMENT_RECEIPTS'
   | 'ORDER_LABEL_BATCH'
+  | 'CARRIER_RECON'
   | 'RECEIVING'
   | 'RETURN'
   | 'UNCLAIMED'
@@ -38,11 +39,63 @@ export interface ResolvedExportContext {
   timezone: string;
 }
 
+export interface ExportJobResultSummary {
+  successCount: number;
+  skippedCount: number;
+}
+
+export interface ExportJobSkippedItem {
+  orderNo: string;
+  reason: string;
+}
+
+export interface ExportJobResultPayload extends ExportJobResultSummary {
+  skipped: ExportJobSkippedItem[];
+}
+
+export function parseExportResultSummary(
+  resultJson?: string | null,
+): ExportJobResultSummary | null {
+  if (!resultJson) return null;
+  try {
+    const parsed = JSON.parse(resultJson) as Partial<ExportJobResultPayload>;
+    if (typeof parsed.successCount === 'number' && typeof parsed.skippedCount === 'number') {
+      return {
+        successCount: parsed.successCount,
+        skippedCount: parsed.skippedCount,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseExportResultPayload(
+  resultJson?: string | null,
+): ExportJobResultPayload | null {
+  if (!resultJson) return null;
+  try {
+    const parsed = JSON.parse(resultJson) as Partial<ExportJobResultPayload>;
+    if (typeof parsed.successCount === 'number' && typeof parsed.skippedCount === 'number') {
+      return {
+        successCount: parsed.successCount,
+        skippedCount: parsed.skippedCount,
+        skipped: Array.isArray(parsed.skipped) ? parsed.skipped : [],
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface StreamWriteResult {
   fileName: string;
   mimeType: string;
   rowCount: number;
   sizeBytes: number;
+  resultJson?: string | null;
 }
 
 export interface ExportColumnSpec {
@@ -57,6 +110,8 @@ export interface ExportHandler {
   readonly allowedRoles: readonly string[];
   readonly supportedFormats: readonly ExportFileFormat[];
   readonly maxRows: number;
+  /** When true, machine-identity API keys (`X-API-Key` / `Authorization: ApiKey`) are denied. */
+  readonly humanSessionOnly?: boolean;
 
   count(
     payload: ExportJobPayload,

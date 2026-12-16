@@ -20,6 +20,7 @@ export interface Actor {
   email?: string;
   role: string;
   warehouseId?: string | null;
+  apiKeyId?: string;
 }
 
 /** Everything a client may see about a user. passwordHash never leaves the service. */

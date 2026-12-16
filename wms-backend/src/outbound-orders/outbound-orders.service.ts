@@ -6,6 +6,7 @@ import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
+import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
 import { SerialsService } from '../serials/serials.service';
 import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
@@ -1976,9 +1977,12 @@ export class OutboundOrdersService {
     if (order.status === 'CANCELLED') {
       throw new BadRequestException('已取消订单不可上传面单');
     }
-    const maxBytes = 2 * 1024 * 1024;
-    const approxBytes = Math.ceil((dto.contentBase64.length * 3) / 4);
-    if (approxBytes > maxBytes) {
+    const cleanBase64 = sanitizeBase64Payload(dto.contentBase64);
+    if (!cleanBase64) {
+      throw new BadRequestException('请提供有效的 Base64 面单内容');
+    }
+    const approxBytes = approxBase64Bytes(cleanBase64);
+    if (approxBytes > MAX_LABEL_BYTES) {
       throw new BadRequestException('面单文件过大，单文件上限 2MB');
     }
 
@@ -1990,7 +1994,7 @@ export class OutboundOrdersService {
           source: 'UPLOADED',
           format: dto.format,
           fileName: dto.fileName.trim(),
-          contentBase64: dto.contentBase64,
+          contentBase64: cleanBase64,
           carrier: dto.carrier?.trim() || order.carrier || null,
           trackingNo: dto.trackingNo?.trim() || order.trackingNo || null,
           uploadedBy: actor?.sub ?? null,

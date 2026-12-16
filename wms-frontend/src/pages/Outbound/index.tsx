@@ -31,6 +31,7 @@ import {
   V4Card,
   V4FilterBar,
   V4DataTable,
+  V4ExportButton,
   V4StatusPill,
   V4Segmented,
   V4KpiCard,
@@ -938,6 +939,21 @@ const OutboundList: React.FC = () => {
                 carrier: r.carrier,
               }))}
             />
+            {role !== 'FINANCE' && (
+              <V4ExportButton
+                entityType="ORDER_LABEL_BATCH"
+                supportedFormats={['PDF', 'ZIP']}
+                defaultFormat="PDF"
+                selectedIds={selectedOrderIds}
+                onSubmitted={() => setSelectedOrderIds([])}
+                filters={{
+                  orderNo: orderNo || undefined,
+                  customerName: customerName || undefined,
+                  status: statusFilter || undefined,
+                }}
+                label={tr('Batch Export Labels', '批量导出面单')}
+              />
+            )}
             <Authorized action="outbound.bulkImport">
               <button
                 type="button"

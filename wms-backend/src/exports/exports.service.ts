@@ -27,6 +27,8 @@ import { ExportWorkerService } from './export-worker.service';
 import {
   extensionForFormat,
   MIME_TYPE_BY_FORMAT,
+  parseExportResultPayload,
+  parseExportResultSummary,
   resolveExportTimezone,
   type ExportFileFormat,
   type ExportJobPayload,
@@ -64,6 +66,7 @@ const JOB_LIST_SELECT = {
   totalMatched: true,
   rowCount: true,
   fileSizeBytes: true,
+  resultJson: true,
   errorMessage: true,
   createdBy: true,
   createdAt: true,
@@ -71,6 +74,14 @@ const JOB_LIST_SELECT = {
   completedAt: true,
   expiresAt: true,
 } as const;
+
+function mapJobForList<T extends { resultJson?: string | null }>(row: T) {
+  const { resultJson, ...rest } = row;
+  return {
+    ...rest,
+    resultSummary: parseExportResultSummary(resultJson),
+  };
+}
 
 export interface JobDownloadStreamResult {
   fileName: string;
@@ -247,8 +258,21 @@ export class ExportsService {
     };
   }
 
+  private assertHandlerPolicyForActor(entityType: string, actor?: Actor): void {
+    const handler = this.worker.getHandler(entityType);
+    if (!handler) return;
+    const actorRole = actor?.role ?? '';
+    if (actorRole && !handler.allowedRoles.includes(actorRole)) {
+      throw new ForbiddenException('当前角色无权访问该类型导出任务');
+    }
+    if (handler.humanSessionOnly && actor?.apiKeyId) {
+      throw new ForbiddenException('API Key 无权访问该敏感导出任务，请使用用户登录凭证');
+    }
+  }
+
   private async assertJobAccess(
     job: {
+      entityType: string;
       visibility: string;
       warehouseId: string | null;
       customerId: string | null;
@@ -258,6 +282,8 @@ export class ExportsService {
   ): Promise<void> {
     const actorRole = actor?.role ?? '';
     const actorId = actor?.sub ?? '';
+
+    this.assertHandlerPolicyForActor(job.entityType, actor);
 
     if (actorRole === 'CUSTOMER') {
       const resolvedCustomerId = await this.resolveLiveCustomerId(actorId);
@@ -289,7 +315,7 @@ export class ExportsService {
   async listJobs(actor?: Actor) {
     if (actor?.role === 'CUSTOMER') {
       const customerId = await this.resolveLiveCustomerId(actor.sub);
-      return this.prisma.exportJob.findMany({
+      const rows = await this.prisma.exportJob.findMany({
         where: {
           visibility: 'CUSTOMER',
           customerId,
@@ -299,25 +325,55 @@ export class ExportsService {
         take: 50,
         select: JOB_LIST_SELECT,
       });
+      return rows.map(mapJobForList);
     }
 
     const scope = scopedWarehouseId();
     if (scope === NO_WAREHOUSE_SENTINEL) return [];
 
+    const registered = this.worker.listHandlers?.() ?? [];
+    const deniedEntityTypes: string[] = [];
+    if (actor?.role && registered.length > 0) {
+      for (const h of registered) {
+        if (!h.allowedRoles.includes(actor.role) || (h.humanSessionOnly && actor.apiKeyId)) {
+          deniedEntityTypes.push(h.entityType);
+        }
+      }
+    }
+
     const where: Record<string, unknown> = {
       visibility: 'STAFF',
       ...(scope ? { warehouseId: scope } : {}),
+      ...(deniedEntityTypes.length > 0 ? { entityType: { notIn: deniedEntityTypes } } : {}),
     };
     if (actor?.role && !ELEVATED_STAFF_DOWNLOAD_ROLES.has(actor.role)) {
       where.createdBy = actor.sub;
     }
 
-    return this.prisma.exportJob.findMany({
+    const rows = await this.prisma.exportJob.findMany({
       where: where as any,
       orderBy: { createdAt: 'desc' },
       take: 50,
       select: JOB_LIST_SELECT,
     });
+    return rows.map(mapJobForList);
+  }
+
+  async getJobDetail(id: string, actor?: Actor) {
+    const job = await this.prisma.exportJob.findUnique({
+      where: { id },
+      select: JOB_LIST_SELECT,
+    });
+    if (!job) throw new NotFoundException('导出任务不存在');
+
+    await this.assertJobAccess(job, actor);
+
+    const { resultJson, ...rest } = job;
+    return {
+      ...rest,
+      resultSummary: parseExportResultSummary(resultJson),
+      result: parseExportResultPayload(resultJson),
+    };
   }
 
   async createJob(dto: CreateExportJobDto, actor?: Actor) {
@@ -329,6 +385,9 @@ export class ExportsService {
     const ctx = await this.resolveContextForActor(actor);
     if (!handler.allowedRoles.includes(ctx.actorRole)) {
       throw new ForbiddenException('当前角色无权导出该类型数据');
+    }
+    if (handler.humanSessionOnly && actor?.apiKeyId) {
+      throw new ForbiddenException('API Key 无权导出该敏感数据类型，请使用用户登录凭证');
     }
 
     const fileFormat = ((dto.fileFormat ?? 'XLSX').toUpperCase()) as ExportFileFormat;
@@ -431,7 +490,7 @@ export class ExportsService {
         tx,
       );
 
-      return job;
+      return mapJobForList(job);
     });
 
     return created;
@@ -546,6 +605,7 @@ export class ExportsService {
         rowCount: 0,
         storageKey: null,
         fileSizeBytes: null,
+        resultJson: null,
       },
     });
     if (claimed.count === 0) {
@@ -570,6 +630,6 @@ export class ExportsService {
       operatorId: actor?.sub,
     });
 
-    return updated;
+    return mapJobForList(updated);
   }
 }

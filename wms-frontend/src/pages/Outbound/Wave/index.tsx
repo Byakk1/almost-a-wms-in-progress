@@ -25,6 +25,7 @@ import {
   V4Card,
   V4FilterBar,
   V4DataTable,
+  V4ExportButton,
   V4StatusPill,
   IconPlus,
   type V4Column,
@@ -118,6 +119,7 @@ const WaveList: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('');
 
   const [pickOpen, setPickOpen] = useState(false);
+  const [pickWaveId, setPickWaveId] = useState<string | null>(null);
   const [pickLoading, setPickLoading] = useState(false);
   const [pickData, setPickData] = useState<PickListData | null>(null);
 
@@ -229,6 +231,7 @@ const WaveList: React.FC = () => {
   };
 
   const openPickList = async (id: string) => {
+    setPickWaveId(id);
     setPickOpen(true);
     setPickLoading(true);
     setPickData(null);
@@ -755,6 +758,17 @@ const WaveList: React.FC = () => {
         width={680}
         open={pickOpen}
         onClose={() => setPickOpen(false)}
+        extra={
+          pickWaveId ? (
+            <V4ExportButton
+              entityType="ORDER_LABEL_BATCH"
+              supportedFormats={['PDF', 'ZIP']}
+              defaultFormat="PDF"
+              filters={{ waveId: pickWaveId }}
+              label={tr('Export Wave Labels', '导出本波次面单')}
+            />
+          ) : null
+        }
       >
         {pickData && (
           <div className="mb-3">

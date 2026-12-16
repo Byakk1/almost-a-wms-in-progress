@@ -13,6 +13,7 @@ import { ReportExportHandler } from './handlers/report.handler';
 import { BillExportHandler } from './handlers/bill.handler';
 import { AccountFlowExportHandler } from './handlers/account-flow.handler';
 import { PaymentReceiptsExportHandler } from './handlers/payment-receipts.handler';
+import { OrderLabelBatchExportHandler } from './handlers/order-label-batch.handler';
 
 @Module({
   imports: [forwardRef(() => ReportsModule)],
@@ -30,6 +31,7 @@ import { PaymentReceiptsExportHandler } from './handlers/payment-receipts.handle
     BillExportHandler,
     AccountFlowExportHandler,
     PaymentReceiptsExportHandler,
+    OrderLabelBatchExportHandler,
   ],
   exports: [ExportsService, ExportWorkerService, LocalDiskExportStorage],
 })
@@ -45,6 +47,7 @@ export class ExportsModule implements OnModuleInit {
     private readonly billHandler: BillExportHandler,
     private readonly accountFlowHandler: AccountFlowExportHandler,
     private readonly paymentReceiptsHandler: PaymentReceiptsExportHandler,
+    private readonly orderLabelBatchHandler: OrderLabelBatchExportHandler,
   ) {}
 
   onModuleInit(): void {
@@ -57,5 +60,6 @@ export class ExportsModule implements OnModuleInit {
     this.worker.registerHandler(this.billHandler);
     this.worker.registerHandler(this.accountFlowHandler);
     this.worker.registerHandler(this.paymentReceiptsHandler);
+    this.worker.registerHandler(this.orderLabelBatchHandler);
   }
 }

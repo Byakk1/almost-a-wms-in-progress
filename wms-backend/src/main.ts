@@ -1,5 +1,6 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { jwtRefreshSecret, jwtSecret } from './common/secrets';
@@ -10,7 +11,9 @@ async function bootstrap() {
   jwtSecret();
   jwtRefreshSecret();
 
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // Allow up to 2MB base64-encoded shipping labels (~2.7MB JSON payload) while bounding DoS surface.
+  app.useBodyParser('json', { limit: '4mb' });
 
   // Behind Nginx / Caddy / Cloudflare Tunnel (docker-compose.prod.yml), Express must
   // trust the reverse proxy hop so ThrottlerGuard keys by real client IP instead of

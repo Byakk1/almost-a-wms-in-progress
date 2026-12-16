@@ -15,14 +15,15 @@ export type ExportEntityTypeFE =
   | 'REPORT'
   | 'BILL'
   | 'ACCOUNT_FLOW'
-  | 'PAYMENT_RECEIPTS';
+  | 'PAYMENT_RECEIPTS'
+  | 'ORDER_LABEL_BATCH';
 
 export interface V4ExportModeOption {
   value: string;
   label: string;
 }
 
-export type ExportFileFormatFE = 'XLSX' | 'CSV' | 'PDF';
+export type ExportFileFormatFE = 'XLSX' | 'CSV' | 'PDF' | 'ZIP';
 
 export interface V4ExportButtonProps {
   entityType: ExportEntityTypeFE;
@@ -161,7 +162,13 @@ export const V4ExportButton: React.FC<V4ExportButtonProps> = ({
           options={supportedFormats.map((fmt) => ({
             value: fmt,
             label:
-              fmt === 'XLSX' ? 'Excel (.xlsx)' : fmt === 'PDF' ? 'PDF (.pdf)' : 'CSV (.csv)',
+              fmt === 'XLSX'
+                ? 'Excel (.xlsx)'
+                : fmt === 'PDF'
+                  ? 'PDF (.pdf)'
+                  : fmt === 'ZIP'
+                    ? 'ZIP (.zip)'
+                    : 'CSV (.csv)',
           }))}
         />
       </div>

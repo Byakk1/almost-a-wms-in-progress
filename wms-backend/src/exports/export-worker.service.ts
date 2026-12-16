@@ -17,14 +17,18 @@ export const STUCK_JOB_TIMEOUT_MS = 15 * 60 * 1000;
 export const EXPORT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const POLL_INTERVAL_MS = 2_000;
 const MAINTENANCE_INTERVAL_MS = 5 * 60 * 1000;
+/** Heavy binary/merge jobs run in a dedicated concurrency-1 slot so they never head-of-line block CSV/XLSX exports. */
+export const HEAVY_EXPORT_ENTITY_TYPES: readonly ExportEntityType[] = ['ORDER_LABEL_BATCH'];
 
 @Injectable()
 export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ExportWorkerService.name);
   private readonly handlers = new Map<ExportEntityType, ExportHandler>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private heavyPollTimer: ReturnType<typeof setInterval> | null = null;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  private heavyPolling = false;
   private maintaining = false;
 
   constructor(
@@ -40,6 +44,10 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
     return this.handlers.get(entityType as ExportEntityType);
   }
 
+  listHandlers(): ExportHandler[] {
+    return Array.from(this.handlers.values());
+  }
+
   onModuleInit(): void {
     if (process.env.NODE_ENV === 'test' || process.env.EXPORT_WORKER === 'off') {
       return;
@@ -48,6 +56,11 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
       void this.pollOnce();
     }, POLL_INTERVAL_MS);
     this.pollTimer.unref?.();
+
+    this.heavyPollTimer = setInterval(() => {
+      void this.pollHeavyOnce();
+    }, POLL_INTERVAL_MS);
+    this.heavyPollTimer.unref?.();
 
     this.maintenanceTimer = setInterval(() => {
       void this.runMaintenance();
@@ -60,28 +73,83 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.heavyPollTimer) {
+      clearInterval(this.heavyPollTimer);
+      this.heavyPollTimer = null;
+    }
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
     }
   }
 
+  private async pickNextPendingJobId(heavyOnly: boolean): Promise<string | null> {
+    // Prefer FOR UPDATE SKIP LOCKED on PostgreSQL for multi-instance deployments;
+    // gracefully fall back to Prisma findFirst in unit tests without $queryRaw.
+    if (typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
+      try {
+        const heavyList = HEAVY_EXPORT_ENTITY_TYPES as readonly string[];
+        const rows = heavyOnly
+          ? await this.prisma.$queryRaw<Array<{ id: string }>>`
+              SELECT "id" FROM "ExportJob"
+              WHERE "status" = 'PENDING' AND "entityType" = ANY(${heavyList})
+              ORDER BY "createdAt" ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            `
+          : await this.prisma.$queryRaw<Array<{ id: string }>>`
+              SELECT "id" FROM "ExportJob"
+              WHERE "status" = 'PENDING' AND NOT ("entityType" = ANY(${heavyList}))
+              ORDER BY "createdAt" ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            `;
+        return rows[0]?.id ?? null;
+      } catch {
+        // Fallback below when mocked or non-PG adapter is active.
+      }
+    }
+
+    const next = await this.prisma.exportJob.findFirst({
+      where: {
+        status: 'PENDING',
+        entityType: heavyOnly
+          ? { in: [...HEAVY_EXPORT_ENTITY_TYPES] }
+          : { notIn: [...HEAVY_EXPORT_ENTITY_TYPES] },
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    return next?.id ?? null;
+  }
+
   async pollOnce(): Promise<boolean> {
     if (this.polling) return false;
     this.polling = true;
     try {
-      const next = await this.prisma.exportJob.findFirst({
-        where: { status: 'PENDING' },
-        orderBy: { createdAt: 'asc' },
-        select: { id: true },
-      });
-      if (!next) return false;
-      return await this.processJobById(next.id);
+      const nextId = await this.pickNextPendingJobId(false);
+      if (!nextId) return false;
+      return await this.processJobById(nextId);
     } catch (err) {
       this.logger.error(`Export worker poll error: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     } finally {
       this.polling = false;
+    }
+  }
+
+  async pollHeavyOnce(): Promise<boolean> {
+    if (this.heavyPolling) return false;
+    this.heavyPolling = true;
+    try {
+      const nextId = await this.pickNextPendingJobId(true);
+      if (!nextId) return false;
+      return await this.processJobById(nextId);
+    } catch (err) {
+      this.logger.error(`Export heavy worker poll error: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    } finally {
+      this.heavyPolling = false;
     }
   }
 
@@ -231,6 +299,7 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
           rowCount: result.rowCount,
           storageKey: stored.storageKey,
           fileSizeBytes: stored.sizeBytes,
+          resultJson: result.resultJson ?? null,
           completedAt,
           expiresAt,
           errorMessage: null,
