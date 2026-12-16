@@ -365,4 +365,36 @@ describe('M1 Export Security Hardening & ORDER_LABEL_BATCH', () => {
     );
     expect(created.contentBase64).toBe(VALID_1X1_PNG_BASE64);
   });
+
+  it('throws BadRequestException and cleans temp file when all labels in ZIP mode are corrupt/skipped (successCount === 0)', async () => {
+    const prismaMock = {
+      outboundOrder: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'o-bad', orderNo: 'OUT-BAD-1', status: 'PACKED', trackingNo: 'TRK-BAD' },
+        ]),
+      },
+      orderLabel: {
+        findFirst: jest.fn().mockResolvedValue({
+          format: 'PDF',
+          contentBase64: Buffer.from('not-a-pdf-header').toString('base64'),
+          trackingNo: 'TRK-BAD',
+        }),
+      },
+    };
+
+    const handler = new OrderLabelBatchExportHandler(prismaMock as any);
+    const ctx: ResolvedExportContext = {
+      actorId: 'u1',
+      actorRole: 'WAREHOUSE_ADMIN',
+      visibility: 'STAFF',
+      customerId: null,
+      warehouseId: 'wh-1',
+      timezone: 'UTC',
+    };
+    const zipPath = path.join(tmpRoot, 'all-corrupt.zip');
+    await expect(
+      handler.writeToFile({}, 'ZIP', ctx, zipPath, async () => undefined),
+    ).rejects.toThrow(BadRequestException);
+    expect(fs.existsSync(zipPath)).toBe(false);
+  });
 });

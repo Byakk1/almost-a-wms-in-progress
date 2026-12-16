@@ -588,6 +588,10 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
         if (processed % 10 === 0) await onProgress(processed);
       }
 
+      if (successCount === 0) {
+        throw new BadRequestException('所有面单均已跳过或损坏，无法生成 ZIP 压缩包');
+      }
+
       const skipLines = [
         `# Cherry WMS Batch Label Export Summary`,
         `# Succeeded: ${successCount}, Skipped: ${skipped.length}`,
@@ -604,7 +608,13 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
       return { successCount, sizeBytes: stat.size };
     } catch (err) {
       archive.abort();
-      outStream.destroy();
+      if (!outStream.closed) {
+        await new Promise<void>((resolve) => {
+          outStream.once('close', () => resolve());
+          outStream.once('error', () => resolve());
+          outStream.destroy();
+        });
+      }
       await fs.promises.unlink(targetFilePath).catch(() => undefined);
       throw err;
     }

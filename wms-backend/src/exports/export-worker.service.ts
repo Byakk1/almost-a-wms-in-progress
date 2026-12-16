@@ -83,28 +83,45 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async pickNextPendingJobId(heavyOnly: boolean): Promise<string | null> {
-    // Prefer FOR UPDATE SKIP LOCKED on PostgreSQL for multi-instance deployments;
-    // gracefully fall back to Prisma findFirst in unit tests without $queryRaw.
+  private async claimNextPendingJobId(
+    heavyOnly: boolean,
+  ): Promise<{ id: string; alreadyClaimed: boolean } | null> {
+    // Atomically select AND transition PENDING -> PROCESSING in a single SQL CTE
+    // using FOR UPDATE SKIP LOCKED so multi-instance pollers never contend on the same job.
     if (typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
       try {
         const heavyList = HEAVY_EXPORT_ENTITY_TYPES as readonly string[];
+        const startedAt = new Date();
         const rows = heavyOnly
           ? await this.prisma.$queryRaw<Array<{ id: string }>>`
-              SELECT "id" FROM "ExportJob"
-              WHERE "status" = 'PENDING' AND "entityType" = ANY(${heavyList})
-              ORDER BY "createdAt" ASC
-              LIMIT 1
-              FOR UPDATE SKIP LOCKED
+              WITH next_job AS (
+                SELECT "id" FROM "ExportJob"
+                WHERE "status" = 'PENDING' AND "entityType" = ANY(${heavyList})
+                ORDER BY "createdAt" ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+              )
+              UPDATE "ExportJob"
+              SET "status" = 'PROCESSING', "startedAt" = ${startedAt}, "errorMessage" = NULL
+              FROM next_job
+              WHERE "ExportJob"."id" = next_job."id"
+              RETURNING "ExportJob"."id"
             `
           : await this.prisma.$queryRaw<Array<{ id: string }>>`
-              SELECT "id" FROM "ExportJob"
-              WHERE "status" = 'PENDING' AND NOT ("entityType" = ANY(${heavyList}))
-              ORDER BY "createdAt" ASC
-              LIMIT 1
-              FOR UPDATE SKIP LOCKED
+              WITH next_job AS (
+                SELECT "id" FROM "ExportJob"
+                WHERE "status" = 'PENDING' AND NOT ("entityType" = ANY(${heavyList}))
+                ORDER BY "createdAt" ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+              )
+              UPDATE "ExportJob"
+              SET "status" = 'PROCESSING', "startedAt" = ${startedAt}, "errorMessage" = NULL
+              FROM next_job
+              WHERE "ExportJob"."id" = next_job."id"
+              RETURNING "ExportJob"."id"
             `;
-        return rows[0]?.id ?? null;
+        return rows[0]?.id ? { id: rows[0].id, alreadyClaimed: true } : null;
       } catch {
         // Fallback below when mocked or non-PG adapter is active.
       }
@@ -120,16 +137,16 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
       orderBy: { createdAt: 'asc' },
       select: { id: true },
     });
-    return next?.id ?? null;
+    return next?.id ? { id: next.id, alreadyClaimed: false } : null;
   }
 
   async pollOnce(): Promise<boolean> {
     if (this.polling) return false;
     this.polling = true;
     try {
-      const nextId = await this.pickNextPendingJobId(false);
-      if (!nextId) return false;
-      return await this.processJobById(nextId);
+      const next = await this.claimNextPendingJobId(false);
+      if (!next) return false;
+      return await this.processJobById(next.id, next.alreadyClaimed);
     } catch (err) {
       this.logger.error(`Export worker poll error: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -142,9 +159,9 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
     if (this.heavyPolling) return false;
     this.heavyPolling = true;
     try {
-      const nextId = await this.pickNextPendingJobId(true);
-      if (!nextId) return false;
-      return await this.processJobById(nextId);
+      const next = await this.claimNextPendingJobId(true);
+      if (!next) return false;
+      return await this.processJobById(next.id, next.alreadyClaimed);
     } catch (err) {
       this.logger.error(`Export heavy worker poll error: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -223,13 +240,15 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
    * Atomically claim and execute a single ExportJob by ID.
    * Safe for direct invocation in unit/E2E tests when timers are suppressed.
    */
-  async processJobById(jobId: string): Promise<boolean> {
-    const startedAt = new Date();
-    const claimed = await this.prisma.exportJob.updateMany({
-      where: { id: jobId, status: 'PENDING' },
-      data: { status: 'PROCESSING', startedAt, errorMessage: null },
-    });
-    if (claimed.count === 0) return false;
+  async processJobById(jobId: string, alreadyClaimed = false): Promise<boolean> {
+    if (!alreadyClaimed) {
+      const startedAt = new Date();
+      const claimed = await this.prisma.exportJob.updateMany({
+        where: { id: jobId, status: 'PENDING' },
+        data: { status: 'PROCESSING', startedAt, errorMessage: null },
+      });
+      if (claimed.count === 0) return false;
+    }
 
     const job = await this.prisma.exportJob.findUnique({ where: { id: jobId } });
     if (!job) return false;

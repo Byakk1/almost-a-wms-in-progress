@@ -17,7 +17,7 @@ import {
 import { ThunderboltOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
-import { useCan } from '../../../router/permissions';
+import { useCan, useRole } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import {
@@ -107,6 +107,7 @@ const WaveList: React.FC = () => {
   const { tr } = useI18n();
   const navigate = useNavigate();
   const canManageWaves = useCan('wave.manage');
+  const role = useRole();
 
   const [rows, setRows] = useState<WaveRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -759,7 +760,7 @@ const WaveList: React.FC = () => {
         open={pickOpen}
         onClose={() => setPickOpen(false)}
         extra={
-          pickWaveId ? (
+          pickWaveId && role !== 'FINANCE' ? (
             <V4ExportButton
               entityType="ORDER_LABEL_BATCH"
               supportedFormats={['PDF', 'ZIP']}
