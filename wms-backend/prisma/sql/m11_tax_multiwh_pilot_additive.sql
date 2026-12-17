@@ -31,7 +31,7 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS "User_customerId_idx" ON "User"("customerId");
 
--- Epic 3 (M9): Deactivate leftover E2E/fixture warehouses so UI dropdowns show only the 8 real warehouses
+-- Epic 3 (M9): Deactivate leftover E2E/fixture warehouses while keeping active sample warehouses enabled
 UPDATE "Warehouse"
 SET "isActive" = false
-WHERE "code" NOT IN ('AUMEL4', 'AUSYN1', 'AUSYN3', 'CAVAN1', 'CAVAN3', 'CAYYZ2', 'CAYYZ7', 'NZAKL1');
+WHERE "code" IN ('WH-E2E-01', 'WH-OBF-E2E');

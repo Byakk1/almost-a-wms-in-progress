@@ -1,0 +1,105 @@
+# Cherry WMS — One-Command Local Quickstart & Demo Stack
+#
+# Usage:
+#   docker compose up --build
+#
+# Open http://localhost:8080 and sign in with the demo credentials below:
+#   Email:    admin@cherry-wms.local
+#   Password: CherryDemo123!
+#
+# WARNING: Default credentials and JWT secrets below are strictly for local
+# evaluation on localhost. For any internet-facing deployment, use
+# docker-compose.prod.yml with freshly generated secrets and strong passwords.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cherry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cherry_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-cherry_wms}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cherry} -d ${POSTGRES_DB:-cherry_wms}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  init-db:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+      target: bootstrap
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WMS_BACKEND_DIR: /app
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+      DATABASE_URL_TEST: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+    volumes:
+      - ./scripts:/workspace-scripts:ro
+    command: ["node", "/workspace-scripts/bootstrap-clean-db.mjs", "--allow-prod", "--with-demo"]
+    restart: "no"
+
+  backend:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+      target: runner
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-db:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      ENABLE_SWAGGER: "true"
+      SNAPSHOT_JOB: "off"
+      BILLING_TIMEZONE: ${BILLING_TIMEZONE:-America/Toronto}
+      SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-America/Toronto}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+      JWT_SECRET: ${JWT_SECRET:-local-demo-only-jwt-secret-change-before-production-0001}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-local-demo-only-refresh-secret-change-before-production-0002}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@cherry-wms.local}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-CherryDemo123!}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Demo Admin}
+      EXPORT_STORAGE_DIR: /app/data/exports
+    volumes:
+      - export_data:/app/data/exports
+    ports:
+      - "127.0.0.1:${WMS_API_PORT:-3001}:3001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./wms-frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WMS_HTTP_PORT:-8080}:80"
+
+volumes:
+  pg_data:
+  export_data:

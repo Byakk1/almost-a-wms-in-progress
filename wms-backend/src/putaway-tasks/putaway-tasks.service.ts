@@ -54,6 +54,7 @@ export class PutawayTasksService {
           product: true,
           location: true,
           receivingOrder: { select: { receivingNo: true } },
+          outboundOrder: { select: { orderNo: true } },
         },
         orderBy: { createdAt: 'desc' },
       }),
@@ -92,7 +93,9 @@ export class PutawayTasksService {
       return {
         id: t.id,
         taskNo: t.taskNo,
-        receivingNo: t.receivingOrder?.receivingNo,
+        sourceType: t.sourceType ?? 'RECEIVING',
+        receivingNo: t.receivingOrder?.receivingNo ?? null,
+        outboundOrderNo: t.outboundOrder?.orderNo ?? null,
         sku: t.product?.sku,
         productName: t.product?.name,
         qty: t.qty,
@@ -114,13 +117,26 @@ export class PutawayTasksService {
    * (including 0 when all units are missing/damaged) and opens an ExceptionCase
    * (`PUTAWAY_TASK` / `QUANTITY_MISMATCH`) inside the same transaction for review.
    */
-  async putaway(id: string, body: PutawayDto, actor: { sub?: string; email?: string }) {
+  async putaway(idOrNo: string, body: PutawayDto, actor: { sub?: string; email?: string }) {
+    const ref = idOrNo.trim();
     return this.prisma.$transaction(async (tx) => {
-      const task = await tx.putawayTask.findUnique({
-        where: { id },
-        include: { product: true, receivingOrder: { select: { receivingNo: true, storageType: true, status: true } } },
+      const taskInclude = {
+        product: true,
+        receivingOrder: { select: { receivingNo: true, storageType: true, status: true } },
+        outboundOrder: { select: { orderNo: true } },
+      };
+      let task = await tx.putawayTask.findUnique({
+        where: { id: ref },
+        include: taskInclude,
       });
+      if (!task && typeof tx.putawayTask.findFirst === 'function') {
+        task = await tx.putawayTask.findFirst({
+          where: { taskNo: ref },
+          include: taskInclude,
+        });
+      }
       if (!task) throw new NotFoundException('上架任务不存在');
+      const id = task.id;
       assertWarehouseAccess(task.warehouseId);
       assertTransition(task.status, 'COMPLETED', PUTAWAY_TASK_TRANSITIONS, '上架任务');
 
@@ -132,13 +148,22 @@ export class PutawayTasksService {
         throw new BadRequestException('库位不能为空');
       }
 
-      // Accept either id or code for locationId param (mock used to)
+      // Scope by task.warehouseId so identical bin codes across warehouses never collide.
       const location = await tx.location.findFirst({
-        where: { OR: [{ id: body.locationId }, { code: body.locationId }] },
+        where: {
+          warehouseId: task.warehouseId,
+          OR: [{ id: body.locationId }, { code: body.locationId }],
+        },
       });
-      if (!location) throw new NotFoundException('库位不存在');
-      if (location.warehouseId !== task.warehouseId) {
-        throw new BadRequestException('库位与任务不属于同一仓库');
+      if (!location) {
+        const otherWhLoc = await tx.location.findFirst({
+          where: { OR: [{ id: body.locationId }, { code: body.locationId }] },
+          select: { id: true, warehouseId: true },
+        });
+        if (otherWhLoc && otherWhLoc.warehouseId !== task.warehouseId) {
+          throw new BadRequestException('库位与任务不属于同一仓库');
+        }
+        throw new NotFoundException('库位不存在');
       }
       if (location.status === 'DISABLED' || location.status === 'RESERVED') {
         throw new BadRequestException(`库位 ${location.code} 当前状态为 ${location.status}，不可上架`);
@@ -180,17 +205,25 @@ export class PutawayTasksService {
         });
 
         // Storage is billed by age and by service line, so stock only joins a row
-        // that shares both: same line, shelved the same UTC day. Anything else gets
-        // its own row, or a later receipt would inherit the older row's age.
-        const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-        const storageType = task.receivingOrder.storageType;
+        // that shares both: same line, shelved the same UTC day. Return-to-stock
+        // tasks preserve original inboundDate & storageType so storage age never resets.
+        const effectiveInboundDate = task.originInboundDate ?? now;
+        const dayStart = new Date(
+          Date.UTC(
+            effectiveInboundDate.getUTCFullYear(),
+            effectiveInboundDate.getUTCMonth(),
+            effectiveInboundDate.getUTCDate(),
+          ),
+        );
+        const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+        const storageType = task.receivingOrder?.storageType ?? task.storageType ?? 'DROPSHIP';
         const existing = await tx.inventory.findFirst({
           where: {
             warehouseId: task.warehouseId,
             productId: task.productId,
             locationId: location.id,
             storageType,
-            inboundDate: { gte: dayStart },
+            inboundDate: { gte: dayStart, lt: dayEnd },
           },
         });
 
@@ -206,7 +239,9 @@ export class PutawayTasksService {
             },
           });
         } else {
-          const batchNo = `BATCH-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${task.id.slice(-4)}`;
+          const batchNo =
+            task.originBatchNo ||
+            `BATCH-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${task.id.slice(-4)}`;
           stock = await tx.inventory.create({
             data: {
               warehouseId: task.warehouseId,
@@ -216,11 +251,16 @@ export class PutawayTasksService {
               batchNo,
               availableQty: qty,
               totalQty: qty,
-              inboundDate: now,
+              inboundDate: effectiveInboundDate,
               storageType,
             },
           });
         }
+
+        const isReturnToStock = (task.sourceType ?? 'RECEIVING') === 'RETURN_TO_STOCK';
+        const sourceLabel = isReturnToStock
+          ? `回库上架 出库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`
+          : `上架入库 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`;
 
         // qtyBefore/qtyAfter track availableQty, as the ADJUST and FREEZE rows do.
         await this.invTx.record(
@@ -238,8 +278,8 @@ export class PutawayTasksService {
             refId: task.id,
             refNo: task.taskNo,
             reason: isDiff
-              ? `差异上架入库 收货单 ${task.receivingOrder.receivingNo}（计划 ${task.qty}，实收 ${qty}：${diffReason}）`
-              : `上架入库 收货单 ${task.receivingOrder.receivingNo}`,
+              ? `差异${sourceLabel}（计划 ${task.qty}，实收 ${qty}：${diffReason}）`
+              : sourceLabel,
             operatorId: actor.sub,
           },
           tx,
@@ -269,7 +309,7 @@ export class PutawayTasksService {
             type: 'QUANTITY_MISMATCH',
             severity,
             title: `上架差异 ${task.taskNo}（${task.product.sku} ${signedDiff}）`,
-            description: `收货单 ${task.receivingOrder.receivingNo}，应上架 ${task.qty}，实上架 ${qty}，差异 ${signedDiff}。原因：${diffReason}`,
+            description: `${task.receivingOrder ? `收货单 ${task.receivingOrder.receivingNo}` : `回库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`}，应上架 ${task.qty}，实上架 ${qty}，差异 ${signedDiff}。原因：${diffReason}`,
             status: ExceptionStatus.OPEN,
             warehouseId: task.warehouseId,
             customerId: task.product.customerId,
@@ -324,34 +364,37 @@ export class PutawayTasksService {
 
       // Advance the parent receipt from PUTAWAY_PENDING -> PUTAWAY_PARTIAL -> PUTAWAY_COMPLETED
       // so the dashboard open-receipt count drains as putaway finishes.
-      const remainingTasks = await tx.putawayTask.count({
-        where: { receivingOrderId: task.receivingOrderId, status: { not: 'COMPLETED' } },
-      });
-      const nextReceiptStatus = remainingTasks === 0 ? 'PUTAWAY_COMPLETED' : 'PUTAWAY_PARTIAL';
-      if (
-        (task.receivingOrder.status === 'PUTAWAY_PENDING' || task.receivingOrder.status === 'PUTAWAY_PARTIAL') &&
-        task.receivingOrder.status !== nextReceiptStatus
-      ) {
-        assertTransition(task.receivingOrder.status, nextReceiptStatus, RECEIVING_TRANSITIONS, '收货单');
-        await tx.receivingOrder.update({
-          where: { id: task.receivingOrderId },
-          data: {
-            status: nextReceiptStatus,
-            ...(nextReceiptStatus === 'PUTAWAY_COMPLETED' ? { putawayCompletedAt: now } : {}),
-          },
+      // Return-to-stock tasks have no receivingOrderId and skip receipt advancement.
+      if (task.receivingOrderId && task.receivingOrder) {
+        const remainingTasks = await tx.putawayTask.count({
+          where: { receivingOrderId: task.receivingOrderId, status: { not: 'COMPLETED' } },
         });
-        await this.opLog.log(
-          {
-            entityType: 'RECEIVING_ORDER',
-            entityId: task.receivingOrderId,
-            action: 'PUTAWAY_PROGRESS',
-            beforeData: { status: task.receivingOrder.status },
-            afterData: { status: nextReceiptStatus },
-            description: `收货单 ${task.receivingOrder.receivingNo} 上架进度：${nextReceiptStatus === 'PUTAWAY_COMPLETED' ? '上架完成' : '部分上架'}`,
-            operatorId: actor.sub,
-          },
-          tx,
-        );
+        const nextReceiptStatus = remainingTasks === 0 ? 'PUTAWAY_COMPLETED' : 'PUTAWAY_PARTIAL';
+        if (
+          (task.receivingOrder.status === 'PUTAWAY_PENDING' || task.receivingOrder.status === 'PUTAWAY_PARTIAL') &&
+          task.receivingOrder.status !== nextReceiptStatus
+        ) {
+          assertTransition(task.receivingOrder.status, nextReceiptStatus, RECEIVING_TRANSITIONS, '收货单');
+          await tx.receivingOrder.update({
+            where: { id: task.receivingOrderId },
+            data: {
+              status: nextReceiptStatus,
+              ...(nextReceiptStatus === 'PUTAWAY_COMPLETED' ? { putawayCompletedAt: now } : {}),
+            },
+          });
+          await this.opLog.log(
+            {
+              entityType: 'RECEIVING_ORDER',
+              entityId: task.receivingOrderId,
+              action: 'PUTAWAY_PROGRESS',
+              beforeData: { status: task.receivingOrder.status },
+              afterData: { status: nextReceiptStatus },
+              description: `收货单 ${task.receivingOrder.receivingNo} 上架进度：${nextReceiptStatus === 'PUTAWAY_COMPLETED' ? '上架完成' : '部分上架'}`,
+              operatorId: actor.sub,
+            },
+            tx,
+          );
+        }
       }
 
       const updated = await tx.putawayTask.findUniqueOrThrow({ where: { id } });

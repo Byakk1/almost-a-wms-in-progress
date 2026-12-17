@@ -421,21 +421,30 @@ model ReceivingItem {
 }
 
 model PutawayTask {
-  id               String            @id @default(cuid())
-  taskNo           String            @unique
-  receivingOrderId String
-  receivingOrder   ReceivingOrder    @relation(fields: [receivingOrderId], references: [id])
-  productId        String
-  product          Product           @relation(fields: [productId], references: [id])
-  warehouseId      String
-  warehouse        Warehouse         @relation(fields: [warehouseId], references: [id])
-  locationId       String?
-  location         Location?         @relation(fields: [locationId], references: [id])
-  qty         Int               @default(0)
-  status      PutawayTaskStatus @default(PENDING)
-  completedAt DateTime?
-  createdAt   DateTime          @default(now())
-  updatedAt   DateTime          @updatedAt
+  id                String            @id @default(cuid())
+  taskNo            String            @unique
+  receivingOrderId  String?
+  receivingOrder    ReceivingOrder?   @relation(fields: [receivingOrderId], references: [id])
+  outboundOrderId   String?
+  outboundOrder     OutboundOrder?    @relation(fields: [outboundOrderId], references: [id], onDelete: SetNull)
+  sourceType        String            @default("RECEIVING") // RECEIVING | RETURN_TO_STOCK
+  storageType       String?
+  originInboundDate DateTime?
+  originBatchNo     String?
+  productId         String
+  product           Product           @relation(fields: [productId], references: [id])
+  warehouseId       String
+  warehouse         Warehouse         @relation(fields: [warehouseId], references: [id])
+  locationId        String?
+  location          Location?         @relation(fields: [locationId], references: [id])
+  qty               Int               @default(0)
+  status            PutawayTaskStatus @default(PENDING)
+  completedAt       DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([outboundOrderId])
+  @@index([sourceType, status])
 }
 
 model OutboundOrder {
@@ -535,6 +544,7 @@ model OutboundOrder {
   sortSlots             SecondarySortSlot[]
   packagingConsumptions PackagingConsumption[]
   serials               ProductSerial[]
+  returnPutawayTasks    PutawayTask[]
 
   @@index([customerId, customerRef])
   @@index([warehouseId, platformBatchNo])

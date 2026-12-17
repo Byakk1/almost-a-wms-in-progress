@@ -4,6 +4,7 @@ import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { AdjustInventoryDto } from './dto/adjust-inventory.dto';
 import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
+import { releaseLocationIfEmpty } from '../common/location-status.util';
 
 interface ListInventoryQuery {
   page?: number;
@@ -419,6 +420,9 @@ export class InventoryService {
         where: { id: row.id },
         include: ROW_INCLUDE,
       });
+      if (deltaQty < 0) {
+        await releaseLocationIfEmpty(tx, updated.locationId);
+      }
       const beforeAvailable = updated.availableQty - deltaQty;
       const beforeTotal = updated.totalQty - deltaQty;
 

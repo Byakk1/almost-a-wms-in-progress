@@ -323,6 +323,81 @@ export class AuthService {
     return true;
   }
 
+  /**
+   * Idempotently bootstrap the first SUPER_ADMIN from environment variables when
+   * no SUPER_ADMIN account exists yet. Never overwrites or resets an existing
+   * administrator's password.
+   */
+  async ensureBootstrapAdmin(): Promise<
+    | { created: true; email: string }
+    | { created: false; reason: 'ALREADY_EXISTS' | 'NO_ENV' | 'EMAIL_TAKEN' }
+  > {
+    const superAdminCount = await this.prisma.user.count({
+      where: { role: Role.SUPER_ADMIN },
+    });
+    if (superAdminCount > 0) {
+      return { created: false, reason: 'ALREADY_EXISTS' };
+    }
+
+    const email = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '';
+    const password = process.env.BOOTSTRAP_ADMIN_PASSWORD ?? '';
+    const name = process.env.BOOTSTRAP_ADMIN_NAME?.trim() || 'System Admin';
+
+    if (!email || !password) {
+      console.warn(
+        '[AuthBootstrap] No SUPER_ADMIN user found in database. Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD to initialize an admin account.',
+      );
+      return { created: false, reason: 'NO_ENV' };
+    }
+
+    if (password.length < 8) {
+      throw new Error(
+        'BOOTSTRAP_ADMIN_PASSWORD must be at least 8 characters long.',
+      );
+    }
+
+    const existingEmail = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    if (existingEmail) {
+      console.warn(
+        `[AuthBootstrap] Email ${email} already belongs to an existing user; skipping bootstrap.`,
+      );
+      return { created: false, reason: 'EMAIL_TAKEN' };
+    }
+
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    const mustChangePassword =
+      process.env.BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD === 'true';
+
+    const created = await this.prisma.user.create({
+      data: {
+        email,
+        passwordHash,
+        name,
+        role: Role.SUPER_ADMIN,
+        warehouseId: null,
+        isActive: true,
+        mustChangePassword,
+      },
+      select: { id: true, email: true },
+    });
+
+    await this.opLog?.log({
+      entityType: 'USER',
+      entityId: created.id,
+      action: 'BOOTSTRAP_ADMIN',
+      operatorId: created.id,
+      operatorName: created.email,
+      afterData: { email: created.email, role: Role.SUPER_ADMIN },
+      description: `首次启动自动创建初始超级管理员 ${created.email}`,
+    });
+
+    console.log(`[AuthBootstrap] Created initial SUPER_ADMIN account: ${created.email}`);
+    return { created: true, email: created.email };
+  }
+
   private signAccessToken(user: {
     id: string;
     email: string;

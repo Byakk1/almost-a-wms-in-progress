@@ -4,9 +4,11 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { OutboundOrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
+import { releaseOrderAllocations } from '../common/return-to-stock.util';
 import { dailyPrefix, nextDocNo } from '../common/doc-no';
 import {
   assertTransition,
@@ -27,7 +29,7 @@ import {
 import type { Actor } from '../users/users.service';
 
 const ACTIVE_INTERCEPT_STATUSES = ['REQUESTED', 'LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING'];
-const PRE_SHIP_STATUSES = [
+const PRE_SHIP_STATUSES: OutboundOrderStatus[] = [
   'PENDING',
   'ALLOCATED',
   'WAVE_ASSIGNED',
@@ -253,27 +255,50 @@ export class InterceptsService {
   }
 
   async complete(id: string, dto: CompleteInterceptDto, actor?: Actor) {
-    const existing = await this.prisma.orderIntercept.findUnique({
-      where: { id },
-      include: { outboundOrder: true },
-    });
-    if (!existing) throw new NotFoundException('拦截单不存在');
-    assertWarehouseAccess(existing.warehouseId);
-
-    assertTransition(existing.status, 'COMPLETED', ORDER_INTERCEPT_TRANSITIONS, '拦截单');
-
-    const order = existing.outboundOrder;
-    const scanned = dto.scannedCode?.trim();
-    if (scanned && scanned !== order.orderNo && scanned !== order.trackingNo) {
-      throw new BadRequestException(
-        `扫描单号「${scanned}」与拦截单目标（${order.orderNo}${order.trackingNo ? ` / ${order.trackingNo}` : ''}）不匹配`,
-      );
-    }
-
     return this.prisma.$transaction(async (tx) => {
-      let restocked = false;
+      const existing = await tx.orderIntercept.findUnique({
+        where: { id },
+        include: { outboundOrder: true },
+      });
+      if (!existing) throw new NotFoundException('拦截单不存在');
+      assertWarehouseAccess(existing.warehouseId);
 
-      if (!order.shippedAt && PRE_SHIP_STATUSES.includes(order.status)) {
+      assertTransition(existing.status, 'COMPLETED', ORDER_INTERCEPT_TRANSITIONS, '拦截单');
+
+      const order = existing.outboundOrder;
+      const scanned = dto.scannedCode?.trim();
+      if (scanned && scanned !== order.orderNo && scanned !== order.trackingNo) {
+        throw new BadRequestException(
+          `扫描单号「${scanned}」与拦截单目标（${order.orderNo}${order.trackingNo ? ` / ${order.trackingNo}` : ''}）不匹配`,
+        );
+      }
+
+      const alreadyShipped = Boolean(order.shippedAt) || ['SHIPPED', 'SIGNED'].includes(order.status);
+      if (alreadyShipped && existing.interceptType === 'WAREHOUSE_ONLY') {
+        throw new BadRequestException(
+          `出库单 ${order.orderNo} 已发货（${order.status}），仓内拦截无法核销完成；请先转物流拦截（notifyLogistics）或标记拦截失败`,
+        );
+      }
+
+      // Atomically claim the active intercept row first so concurrent completions cannot double-unfreeze/double-restock.
+      const completedAt = new Date();
+      const claimedIntercept = await tx.orderIntercept.updateMany({
+        where: { id, status: { in: ACTIVE_INTERCEPT_STATUSES } },
+        data: {
+          status: 'COMPLETED',
+          completedBy: actor?.sub ?? null,
+          completedAt,
+        },
+      });
+      if (claimedIntercept.count === 0) {
+        throw new ConflictException(`拦截单 ${existing.interceptNo} 已被处理或状态已变更，请刷新页面`);
+      }
+
+      let restocked = false;
+      let returnToStockQty = 0;
+      let createdPutawayTasks: Array<{ id: string; taskNo: string; productId: string; qty: number }> = [];
+
+      if (!alreadyShipped && PRE_SHIP_STATUSES.includes(order.status)) {
         // Respect unified OUTBOUND_TRANSITIONS: PICKING/PICKED/PACKING/PACKED -> EXCEPTION -> CANCELLED
         if (['PICKING', 'PICKED', 'PACKING', 'PACKED'].includes(order.status)) {
           assertTransition(order.status, 'EXCEPTION', OUTBOUND_TRANSITIONS, '出库单');
@@ -282,14 +307,21 @@ export class InterceptsService {
           assertTransition(order.status, 'CANCELLED', OUTBOUND_TRANSITIONS, '出库单');
         }
 
-        await tx.outboundOrder.update({
-          where: { id: order.id },
+        const claimedOrder = await tx.outboundOrder.updateMany({
+          where: {
+            id: order.id,
+            shippedAt: null,
+            status: { in: PRE_SHIP_STATUSES },
+          },
           data: {
             status: 'CANCELLED',
-            cancelledAt: new Date(),
+            cancelledAt: completedAt,
             cancelResult: `拦截完成 ${existing.interceptNo}`,
           },
         });
+        if (claimedOrder.count === 0) {
+          throw new ConflictException(`出库单 ${order.orderNo} 状态已变更（可能已发货），请刷新后重试`);
+        }
 
         // Remove any wave link
         const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: order.id } });
@@ -301,51 +333,25 @@ export class InterceptsService {
           });
         }
 
-        // Release all allocations back to available stock
-        const allocs = await tx.outboundAllocation.findMany({
-          where: { outboundItem: { outboundOrderId: order.id } },
-          include: { outboundItem: { select: { productId: true } } },
+        // Pre-pick stock unfreezes in place; picked/packed stock generates RETURN_TO_STOCK putaway tasks & voids boxes.
+        const releaseRes = await releaseOrderAllocations(tx, this.invTx, this.opLog, {
+          order: {
+            id: order.id,
+            orderNo: order.orderNo,
+            warehouseId: order.warehouseId,
+            status: order.status,
+          },
+          refType: 'ORDER_INTERCEPT',
+          refId: existing.id,
+          refNo: existing.interceptNo,
+          unfreezeReason: `拦截释放预占库存（${order.orderNo}）`,
+          returnReason: `拦截已下架回库待上架（${order.orderNo}）`,
+          operatorId: actor?.sub ?? undefined,
         });
-        for (const a of allocs) {
-          const inv = await tx.inventory.findUnique({ where: { id: a.inventoryId } });
-          if (inv) {
-            const releaseQty = Math.min(a.qty, inv.frozenQty);
-            if (releaseQty > 0) {
-              await tx.inventory.update({
-                where: { id: inv.id },
-                data: {
-                  frozenQty: { decrement: releaseQty },
-                  availableQty: { increment: releaseQty },
-                },
-              });
-              await this.invTx.record(
-                {
-                  warehouseId: inv.warehouseId,
-                  customerId: inv.customerId,
-                  productId: a.outboundItem.productId,
-                  locationId: inv.locationId,
-                  batchNo: inv.batchNo ?? undefined,
-                  type: 'UNFREEZE',
-                  qtyBefore: inv.availableQty,
-                  qtyChange: releaseQty,
-                  qtyAfter: inv.availableQty + releaseQty,
-                  refType: 'ORDER_INTERCEPT',
-                  refId: existing.id,
-                  refNo: existing.interceptNo,
-                  reason: `拦截释放预占库存（${order.orderNo}）`,
-                  operatorId: actor?.sub ?? undefined,
-                },
-                tx,
-              );
-              restocked = true;
-            }
-          }
-        }
-        if (allocs.length) {
-          await tx.outboundAllocation.deleteMany({
-            where: { id: { in: allocs.map((a) => a.id) } },
-          });
-        }
+        restocked = releaseRes.unfrozenQty > 0;
+        returnToStockQty = releaseRes.returnToStockQty;
+        createdPutawayTasks = releaseRes.createdPutawayTasks;
+
         // Release any bound serial numbers back to IN_STOCK
         if (tx.productSerial) {
           await tx.productSerial.updateMany({
@@ -357,12 +363,7 @@ export class InterceptsService {
 
       const updated = await tx.orderIntercept.update({
         where: { id },
-        data: {
-          status: 'COMPLETED',
-          restocked,
-          completedBy: actor?.sub ?? null,
-          completedAt: new Date(),
-        },
+        data: { restocked },
         include: {
           outboundOrder: { select: { id: true, orderNo: true, status: true, trackingNo: true } },
         },
@@ -378,13 +379,53 @@ export class InterceptsService {
             status: 'COMPLETED',
             orderStatus: updated.outboundOrder.status,
             restocked,
+            returnToStockQty,
+            createdPutawayTasks: createdPutawayTasks.map((t) => t.taskNo),
           },
-          description: `拦截单 ${existing.interceptNo} 核销完成（订单 ${order.orderNo}，释放库存=${restocked}）`,
+          description: `拦截单 ${existing.interceptNo} 核销完成（订单 ${order.orderNo}，原位释放=${restocked}，待回库=${returnToStockQty}）`,
           operatorId: actor?.sub,
         },
         tx,
       );
 
+      return { ...updated, returnToStockQty, createdPutawayTasks };
+    });
+  }
+
+  async fail(id: string, dto: CancelInterceptDto, actor?: Actor) {
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.orderIntercept.findUnique({ where: { id } });
+      if (!existing) throw new NotFoundException('拦截单不存在');
+      assertWarehouseAccess(existing.warehouseId);
+
+      assertTransition(existing.status, 'FAILED', ORDER_INTERCEPT_TRANSITIONS, '拦截单');
+
+      const claimed = await tx.orderIntercept.updateMany({
+        where: { id, status: { in: ACTIVE_INTERCEPT_STATUSES } },
+        data: {
+          status: 'FAILED',
+          reason: dto.reason?.trim()
+            ? `${existing.reason ?? ''} | 失败: ${dto.reason.trim()}`
+            : existing.reason,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException(`拦截单 ${existing.interceptNo} 状态已变更，请刷新页面`);
+      }
+
+      const updated = await tx.orderIntercept.findUniqueOrThrow({ where: { id } });
+      await this.opLog.log(
+        {
+          entityType: 'ORDER_INTERCEPT',
+          entityId: id,
+          action: 'FAIL',
+          beforeData: { status: existing.status },
+          afterData: { status: 'FAILED' },
+          description: `拦截单 ${existing.interceptNo} 标记拦截失败`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
       return updated;
     });
   }

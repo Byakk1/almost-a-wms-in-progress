@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -422,7 +422,7 @@ export class ProductsService {
     if (!file) throw new BadRequestException('请上传 Excel 文件');
     if (!customerId) throw new BadRequestException('customerId 不能为空');
 
-    const rawItems = this.parseTemplateXlsx(file.buffer);
+    const rawItems = await this.parseTemplateXlsx(file.buffer);
     const validItems: CreateProductDto[] = [];
     const validationErrors: string[] = [];
 
@@ -450,34 +450,62 @@ export class ProductsService {
     };
   }
 
-  /** Parse 海外仓商品库上传模板V2.xlsx into typed CreateProductDto rows. */
-  private parseTemplateXlsx(buffer: Buffer): CreateProductDto[] {
-    const wb = XLSX.read(buffer, { type: 'buffer' });
-    const sheetName = wb.SheetNames.find((n) => n.includes('上传') || n.includes('模板')) ?? wb.SheetNames[0];
-    const ws = wb.Sheets[sheetName];
-    const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
-    if (rows.length < 2) return [];
-    if (rows.length > 2001) {
+  /** Parse 海外仓商品库上传模板V2.xlsx into typed CreateProductDto rows using ExcelJS. */
+  private async parseTemplateXlsx(buffer: Buffer): Promise<CreateProductDto[]> {
+    const wb = new ExcelJS.Workbook();
+    try {
+      await wb.xlsx.load(buffer as any);
+    } catch {
+      throw new BadRequestException('无法解析 Excel 文件，请上传有效的 .xlsx 模板文件');
+    }
+    const ws =
+      wb.worksheets.find((s) => s.name.includes('上传') || s.name.includes('模板')) ??
+      wb.worksheets[0];
+    if (!ws || ws.rowCount < 2) return [];
+    if (ws.rowCount > 2001) {
       throw new BadRequestException('单次 Excel 导入最多支持 2000 行商品数据');
     }
 
-    const headers = (rows[0] as string[]).map((h) =>
-      String(h ?? '')
-        .replace(/^\*/, '')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    );
+    const unwrapCell = (val: ExcelJS.CellValue): any => {
+      if (val === null || val === undefined) return null;
+      if (typeof val === 'object') {
+        if (val instanceof Date) return val.toISOString();
+        if ('result' in val && val.result !== undefined) return val.result;
+        if ('text' in val && typeof val.text === 'string') return val.text;
+        if ('richText' in val && Array.isArray((val as any).richText)) {
+          return (val as any).richText.map((r: any) => r.text ?? '').join('');
+        }
+      }
+      return val;
+    };
+
+    const headerRow = ws.getRow(1);
+    const colCount = Math.max(headerRow.cellCount, ws.columnCount);
+    const headers: string[] = [];
+    for (let c = 1; c <= colCount; c++) {
+      const raw = unwrapCell(headerRow.getCell(c).value);
+      headers.push(
+        String(raw ?? '')
+          .replace(/^\*/, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      );
+    }
 
     const result: CreateProductDto[] = [];
-    for (let r = 1; r < rows.length; r++) {
-      const row = rows[r];
-      if (!row || row.every((v) => v === null || v === undefined || v === '')) continue;
+    for (let r = 2; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const values: any[] = [];
+      for (let c = 1; c <= headers.length; c++) {
+        values.push(unwrapCell(row.getCell(c).value));
+      }
+      if (values.every((v) => v === null || v === undefined || v === '')) continue;
 
       const item: any = { battery: {} };
       headers.forEach((header, idx) => {
         const target = EXCEL_HEADER_MAP[header];
         if (!target) return;
-        const raw = row[idx];
+        const raw = values[idx];
         if (raw === null || raw === undefined || raw === '') return;
 
         const [head, sub] = target.split('.');

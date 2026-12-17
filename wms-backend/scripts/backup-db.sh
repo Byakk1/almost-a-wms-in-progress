@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Cherry WMS — logical backup of the shared Postgres (pg_dump custom format).
 #
-# Why this exists: the deployment DB is a self-hosted Supabase with NO managed
-# PITR and, until 2026-10-30, no backup of any kind. It holds the only copy of the
-# imported commercial rate cards (8k items / 15k zones) and customer data.
+# Why this exists: self-hosted Postgres deployments often lack managed PITR,
+# so regular logical dumps are the primary recovery path.
 #
-# Usage:   bash scripts/backup-db.sh                 # dump to E:/wms-backups
+# Usage:   bash scripts/backup-db.sh                 # dump to ./backups
 #          BACKUP_DIR=/path OFFSITE_DIR=/other/path bash scripts/backup-db.sh
 # Restore: see docs/runbooks/backup-and-restore.md
 #
@@ -15,9 +14,9 @@ SECONDS=0
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 env_file="$here/../.env"
-backup_dir="${BACKUP_DIR:-/e/wms-backups}"
+backup_dir="${BACKUP_DIR:-$here/../backups}"
 offsite_dir="${OFFSITE_DIR:-}"
-pg_dump_bin="${PG_DUMP:-/d/Postgres/bin/pg_dump.exe}"
+pg_dump_bin="${PG_DUMP:-$(command -v pg_dump || echo pg_dump)}"
 keep_days="${KEEP_DAYS:-30}"
 
 on_err() {

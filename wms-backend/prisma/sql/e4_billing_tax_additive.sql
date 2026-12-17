@@ -5,8 +5,8 @@
 --
 -- Same policy as box_additive.sql / rate_card_additive.sql: hand-applied additive
 -- DDL only, idempotent (re-run = no-op), no `prisma migrate`, no `db push`, no
--- ALTER TYPE, no DROP. A backup was taken immediately before applying this file
--- (scripts/backup-db.sh → E:\wms-backups).
+-- ALTER TYPE, no DROP. Always take a logical backup (scripts/backup-db.sh)
+-- immediately before applying additive DDL on a live database.
 --
 -- Mirrors the schema.prisma additions: models TaxRate + Surcharge, and nullable
 -- columns on CustomerBill / BillItem. Follows Prisma's DDL naming conventions so a

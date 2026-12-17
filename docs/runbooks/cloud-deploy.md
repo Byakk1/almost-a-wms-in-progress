@@ -1,6 +1,6 @@
 # Cherry WMS 云端部署手册（阿里云轻量应用服务器 / ECS + Docker + Caddy）
 
-本文档用于将 Cherry WMS（NestJS 后端 + React/Vite 前端）部署到与现有**阿里云托管 Supabase**（`spb-phh4o9xhcu7o4tyg.supabase.opentrust.net`）同地域的 Linux 云服务器，支持：
+本文档用于将 Cherry WMS（NestJS 后端 + React/Vite 前端）部署到与托管 PostgreSQL / Supabase（例如 `db.your-postgres-host.example.com`）同地域的 Linux 云服务器，支持：
 - **先部署构建就绪、暂不启动运行**（`bash deploy/deploy.sh build`）
 - **双模式入口无缝切换**：无域名时临时走 `:80` IP 验收，备好域名后仅改一行 `SITE_ADDRESS=wms.yourdomain.com` 即自动签发 Let's Encrypt HTTPS。
 
@@ -39,8 +39,8 @@ cp deploy/.env.example deploy/.env
 编辑 `wms-backend/.env`，核对以下必填项：
 
 ```env
-# 阿里云托管 Supabase 生产库连接串（必须启用 SSL；生产机不要设置 DATABASE_URL_TEST）
-DATABASE_URL="postgresql://<USER>:<PASSWORD>@spb-phh4o9xhcu7o4tyg.supabase.opentrust.net:5432/postgres?sslmode=require"
+# 托管 PostgreSQL / Supabase 生产库连接串（必须启用 SSL；生产机不要设置 DATABASE_URL_TEST）
+DATABASE_URL="postgresql://<USER>:<PASSWORD>@<DB_HOST>:5432/postgres?sslmode=require"
 
 # 生产独立生成两个互不相同的 64 位随机密钥（不要复用开发机密钥）：
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
@@ -115,4 +115,4 @@ bash deploy/deploy.sh down
 
 1. **每日数据库备份（高优先级）**：阿里云托管 Supabase 无托管 PITR，正式跑真实客户单后请按 [backup-and-restore.md](./backup-and-restore.md) 在服务器配置每日 `pg_dump` + 异地同步。
 2. **每日仓租快照**：启用仓租月结功能前，再接入外部 Cron 每日调用 `take-storage-snapshot.ts` 与 `--check-gaps --days=7` 监控（或在单实例下将 `SNAPSHOT_JOB` 改为 `on`）。
-3. **澳新 4 仓结构化地址**：生产库 `AUMEL4`、`AUSYN1`、`AUSYN3`、`NZAKL1` 当前地址非 `CC/REGION/City` 格式，开启澳新本土自动计税前请补齐结构化地址前缀（例如 `AU/VIC/Melbourne//...`）。
+3. **多区域仓库结构化地址**：确保生产库中所有需要本土自动计税的仓库（如加拿大/澳新示例仓）均采用 `CC/REGION/City` 结构化地址前缀（例如 `CA/ON/Toronto`、`AU/VIC/Melbourne`）。

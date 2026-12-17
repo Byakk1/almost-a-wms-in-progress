@@ -166,13 +166,22 @@ export class ReplenishmentService {
   }
 
   /** Atomically execute a replenishment transfer from STORAGE bin to PICK bin. */
-  async execute(id: string, body: ExecuteReplenishmentDto, actor?: { sub?: string }) {
+  async execute(idOrNo: string, body: ExecuteReplenishmentDto, actor?: { sub?: string }) {
+    const ref = idOrNo.trim();
     return this.prisma.$transaction(async (tx) => {
-      const task = await tx.replenishmentTask.findUnique({
-        where: { id },
-        include: { fromLocation: true, toLocation: true, product: true },
+      const repInclude = { fromLocation: true, toLocation: true, product: true };
+      let task = await tx.replenishmentTask.findUnique({
+        where: { id: ref },
+        include: repInclude,
       });
+      if (!task && typeof tx.replenishmentTask.findFirst === 'function') {
+        task = await tx.replenishmentTask.findFirst({
+          where: { taskNo: ref },
+          include: repInclude,
+        });
+      }
       if (!task) throw new NotFoundException('补货任务不存在');
+      const id = task.id;
       assertWarehouseAccess(task.warehouseId);
       assertTransition(task.status, 'COMPLETED', REPLENISHMENT_TRANSITIONS, '补货任务');
 

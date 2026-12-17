@@ -419,6 +419,36 @@ check('backend-build-entrypoint-parity', () => {
   );
 });
 
+// ── Rule 23: Public-repo hygiene (LICENSE present, no internal hosts/local paths) ─
+check('public-repo-hygiene', () => {
+  assert(fs.existsSync(path.join(ROOT, 'LICENSE')), 'Root LICENSE file must exist');
+  const pkgBackend = JSON.parse(read('wms-backend/package.json'));
+  assert(
+    pkgBackend.license && pkgBackend.license !== 'UNLICENSED',
+    'wms-backend/package.json must declare an open-source license',
+  );
+  const files = [
+    ...walkFiles('docs', ['.md']),
+    ...walkFiles('wms-backend/prisma', ['.sql', '.ts']),
+    ...walkFiles('wms-backend/scripts', ['.sh', '.cmd', '.ts']),
+    ...walkFiles('wms-backend/src', ['.ts']),
+    ...walkFiles('wms-frontend/src', ['.ts', '.tsx']),
+  ];
+  const forbidden = [
+    { re: /supabase\.opentrust\.net/i, label: 'internal Supabase hostname' },
+    { re: /E:\\Antigravity folder|E:\/Antigravity folder/i, label: 'developer local workstation path' },
+    { re: /E:\\wms-backups|\/e\/wms-backups/i, label: 'developer local backup path' },
+  ];
+  for (const rel of files) {
+    const content = read(rel);
+    for (const rule of forbidden) {
+      if (rule.re.test(content)) {
+        throw new Error(`${rel}: contains forbidden ${rule.label}`);
+      }
+    }
+  }
+});
+
 if (failures.length > 0) {
   console.error(`POLICY CHECK FAILED (${failures.length} failure(s) across ${checksRun} checks):`);
   for (const f of failures) console.error(`  ✗ ${f}`);

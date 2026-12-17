@@ -7,7 +7,7 @@ describe('WarehousesService', () => {
       warehouse: {
         findUnique: jest.fn().mockResolvedValue({
           id: 'wh-1',
-          code: 'CAYYZ2',
+          code: 'WH-CA-TOR',
           name: 'Toronto',
           isActive: true,
         }),
@@ -35,7 +35,7 @@ describe('WarehousesService', () => {
 
     await expect(
       svc.create(
-        { code: 'cayyz2', name: 'Duplicate Hub' },
+        { code: 'wh-ca-tor', name: 'Duplicate Hub' },
         { sub: 'u-1', email: 'admin@test.invalid', role: 'SUPER_ADMIN', warehouseId: null },
       ),
     ).rejects.toThrow(ConflictException);

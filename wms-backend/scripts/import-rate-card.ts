@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { RateCardsService } from '../src/rate-cards/rate-cards.service';
 import { OperationLogService } from '../src/common/operation-log.service';
@@ -168,15 +168,51 @@ export function sheetEffectiveDate(rows: any[][], fallback: string): string {
   return fallback;
 }
 
-export const grid = (wb: XLSX.WorkBook, name: string): any[][] =>
-  XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, blankrows: false, defval: '' });
+export async function loadWorkbook(file: string): Promise<ExcelJS.Workbook> {
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(file);
+  return wb;
+}
+
+export const grid = (wb: ExcelJS.Workbook, name: string): any[][] => {
+  const ws = wb.getWorksheet(name);
+  if (!ws) return [];
+  const rows: any[][] = [];
+  for (let r = 1; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    const colCount = Math.max(row.cellCount, ws.columnCount);
+    const arr: any[] = [];
+    let hasValue = false;
+    for (let c = 1; c <= colCount; c++) {
+      const v = row.getCell(c).value as any;
+      let cell: any = '';
+      if (v !== null && v !== undefined) {
+        if (typeof v === 'object' && !(v instanceof Date)) {
+          if ('result' in v && v.result !== undefined) cell = v.result;
+          else if ('text' in v && typeof v.text === 'string') cell = v.text;
+          else if ('richText' in v && Array.isArray(v.richText)) {
+            cell = v.richText.map((p: any) => p.text ?? '').join('');
+          } else {
+            cell = v;
+          }
+        } else {
+          cell = v;
+        }
+      }
+      if (cell !== '' && cell !== null && cell !== undefined) hasValue = true;
+      arr.push(cell);
+    }
+    if (hasValue) rows.push(arr);
+  }
+  return rows;
+};
 
 // ─── sheet parsers ────────────────────────────────────────────────────
 // One per sheet, deliberately explicit: every sheet has a different shape and a
 // generic engine would only hide that.
 
 /** 一件代发仓租 — day bands run across the COLUMNS of a single data row. */
-function parseDropshipStorage(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseDropshipStorage(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, '一件代发仓租');
   const header = rows.find((r) => r.some((c) => parseBand(c) && /day|天/i.test(S(c))));
   const data = header ? rows[rows.indexOf(header) + 1] : undefined;
@@ -199,7 +235,7 @@ function parseDropshipStorage(wb: XLSX.WorkBook, fallback: string): Parsed {
 }
 
 /** FBA移仓退货报价 → 仓租费（FBA转运）: day bands run down the ROWS. */
-function parseFbaStorage(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseFbaStorage(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, 'FBA移仓退货报价');
   const bands: Array<{ band: any; price: Price }> = [];
   for (const r of rows) {
@@ -223,7 +259,7 @@ function parseFbaStorage(wb: XLSX.WorkBook, fallback: string): Parsed {
 }
 
 /** 增值服务费 — flat named services; 服务类型 is a merged group label. */
-function parseVas(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseVas(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, '增值服务费');
   const h = rows.findIndex((r) => r.some((c) => S(c) === '收费项目') && r.some((c) => /计费单位/.test(S(c))));
   if (h < 0) throw new Error('增值服务费：找不到表头');
@@ -262,7 +298,7 @@ function parseVas(wb: XLSX.WorkBook, fallback: string): Parsed {
 }
 
 /** 退货回仓服务 — weight bands across the COLUMNS, one data row. */
-function parseReturns(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseReturns(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, '退货回仓服务');
   const header = rows.find((r) => r.filter((c) => parseBand(c)).length >= 3);
   const data = header ? rows[rows.indexOf(header) + 1] : undefined;
@@ -315,7 +351,7 @@ function parseUnloading(rows: any[][], prefix: string): RateCardItemDto[] {
  * (cols B–D) and OUTBOUND (cols E–G) weight tiers sitting SIDE BY SIDE on the
  * same rows.
  */
-function parseDropshipHandling(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseDropshipHandling(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, '一件代发订单处理费');
   const items = parseUnloading(rows, 'DS');
 
@@ -371,7 +407,7 @@ function bandsIn(section: any[][], bandCol: number, priceCol: number) {
  *                               so it is imported as flat per-pallet items
  *   自提订单特殊处理费           flat items
  */
-function parseFbaHandling(wb: XLSX.WorkBook, fallback: string): Parsed {
+function parseFbaHandling(wb: ExcelJS.Workbook, fallback: string): Parsed {
   const rows = grid(wb, 'FBA转运库内费用');
   const items = parseUnloading(rows, 'FBA');
 
@@ -433,7 +469,7 @@ async function main() {
     process.exit(2);
   }
 
-  const wb = XLSX.readFile(file);
+  const wb = await loadWorkbook(file);
   const cover = grid(wb, '目录');
   const fallbackDate = sheetEffectiveDate(cover, new Date().toISOString());
   console.log(`${TAG} 封面报价生效期: ${fallbackDate.slice(0, 10)}`);

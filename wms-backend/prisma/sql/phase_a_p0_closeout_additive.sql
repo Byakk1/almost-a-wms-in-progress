@@ -22,11 +22,11 @@ ON CONFLICT ("category", "code") DO UPDATE SET
 ALTER TABLE "Warehouse" ADD COLUMN IF NOT EXISTS "timezone" TEXT NOT NULL DEFAULT 'UTC';
 
 UPDATE "Warehouse" SET "timezone" = CASE
-  WHEN code LIKE 'CAYYZ%' THEN 'America/Toronto'
-  WHEN code LIKE 'CAVAN%' THEN 'America/Vancouver'
-  WHEN code LIKE 'AUMEL%' THEN 'Australia/Melbourne'
-  WHEN code LIKE 'AUSYN%' THEN 'Australia/Sydney'
-  WHEN code LIKE 'NZAKL%' THEN 'Pacific/Auckland'
+  WHEN code LIKE 'WH-CA-TOR%' THEN 'America/Toronto'
+  WHEN code LIKE 'WH-CA-VAN%' THEN 'America/Vancouver'
+  WHEN code LIKE 'WH-AU-MEL%' THEN 'Australia/Melbourne'
+  WHEN code LIKE 'WH-AU-SYD%' THEN 'Australia/Sydney'
+  WHEN code LIKE 'WH-NZ-AKL%' THEN 'Pacific/Auckland'
   ELSE "timezone"
 END;
 

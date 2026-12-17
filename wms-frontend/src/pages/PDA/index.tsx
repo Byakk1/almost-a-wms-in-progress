@@ -21,7 +21,7 @@ const PdaWorkbench: React.FC = () => {
   const handleSubmit = async () => {
     setFeedback(null);
     if (!targetId.trim()) {
-      message.warning(tr('Please scan order or task ID first', '请先扫描任务 / 订单 ID'));
+      message.warning(tr('Please scan order no or task no first', '请先扫描出库单号 / 任务号'));
       return;
     }
     setSubmitting(true);
@@ -31,7 +31,7 @@ const PdaWorkbench: React.FC = () => {
           message.warning(tr('Both bin barcode and SKU are required for picking', '拣货必须扫描库位条码与商品 SKU'));
           return;
         }
-        const res: any = await request.post(`/outbound-orders/${targetId.trim()}/pick`, {
+        const res: any = await request.post(`/outbound-orders/${encodeURIComponent(targetId.trim())}/pick`, {
           sku: sku.trim(),
           qty,
           locationCode: locationCode.trim(),
@@ -48,7 +48,7 @@ const PdaWorkbench: React.FC = () => {
           message.warning(tr('Please scan destination bin barcode', '请扫描目标库位条码'));
           return;
         }
-        await request.put(`/putaway-tasks/${targetId.trim()}/putaway`, {
+        await request.put(`/putaway-tasks/${encodeURIComponent(targetId.trim())}/putaway`, {
           locationId: locationCode.trim(),
           qty,
         });
@@ -59,7 +59,7 @@ const PdaWorkbench: React.FC = () => {
         setFeedback({ type: 'success', text: txt });
         message.success(txt);
       } else {
-        await request.post(`/replenishment/${targetId.trim()}/execute`, { movedQty: qty });
+        await request.post(`/replenishment/${encodeURIComponent(targetId.trim())}/execute`, { movedQty: qty });
         const txt = tr(
           `Replenishment complete: Task ${targetId.trim()} x ${qty}`,
           `补货完成：任务 ${targetId.trim()} × ${qty}`
@@ -107,15 +107,21 @@ const PdaWorkbench: React.FC = () => {
             <div>
               <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
                 {mode === 'PICK'
-                  ? tr('Outbound Order ID', '出库单 ID')
+                  ? tr('Outbound Order No (or ID)', '出库单号（或 ID）')
                   : mode === 'PUTAWAY'
-                    ? tr('Putaway Task ID', '上架任务 ID')
-                    : tr('Replenishment Task ID', '补货任务 ID')}
+                    ? tr('Putaway Task No (or ID)', '上架任务号（或 ID）')
+                    : tr('Replenishment Task No (or ID)', '补货任务号（或 ID）')}
               </label>
               <Input
                 size="large"
                 prefix={<ScanOutlined />}
-                placeholder={tr('Scan or enter order / task ID', '扫描或输入单据 / 任务 ID')}
+                placeholder={
+                  mode === 'PICK'
+                    ? tr('Scan order no, e.g. OUT-261217-0001', '扫描出库单号，如 OUT-261217-0001')
+                    : mode === 'PUTAWAY'
+                      ? tr('Scan putaway task no, e.g. PT-261217-0001', '扫描上架任务号，如 PT-261217-0001')
+                      : tr('Scan replenishment task no, e.g. RP-261217-0001', '扫描补货任务号，如 RP-261217-0001')
+                }
                 value={targetId}
                 onChange={(e) => setTargetId(e.target.value)}
                 allowClear

@@ -4,9 +4,8 @@
 -- (Prisma 7 reads the datasource URL from prisma.config.ts; there is no --schema flag.)
 --
 -- This project runs on hand-applied additive DDL, NOT `prisma migrate` — the
--- migrations history is stale (2 dirs vs 27 models) and `migrate dev` would offer
--- to reset the database, which has no known backup (self-hosted Supabase at
--- supabase.opentrust.net, not Supabase Cloud, so no managed PITR to fall back on).
+-- migrations history is intentionally managed via additive SQL files because
+-- self-hosted Postgres instances often lack managed PITR.
 -- Keep this file idempotent so a re-run is a no-op rather than an error.
 --
 -- Mirrors `model Box` in schema.prisma; follows Prisma's own DDL naming

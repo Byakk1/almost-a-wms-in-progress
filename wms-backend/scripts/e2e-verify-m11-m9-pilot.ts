@@ -25,14 +25,11 @@ const TAG = 'M11-PILOT-E2E';
 const DOMAIN = 'm11-pilot-e2e.invalid';
 const WH_CODES = ['WH-M11-CA', 'WH-M11-VAN', 'WH-M11-AU', 'WH-M11-NZ'] as const;
 const EXPECTED_REAL_WAREHOUSES = [
-  'AUMEL4',
-  'AUSYN1',
-  'AUSYN3',
-  'CAVAN1',
-  'CAVAN3',
-  'CAYYZ2',
-  'CAYYZ7',
-  'NZAKL1',
+  'WH-AU-MEL',
+  'WH-AU-SYD',
+  'WH-CA-TOR',
+  'WH-CA-VAN',
+  'WH-NZ-AKL',
 ];
 
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;

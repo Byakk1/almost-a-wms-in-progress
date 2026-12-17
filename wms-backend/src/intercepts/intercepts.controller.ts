@@ -58,6 +58,16 @@ export class InterceptsController {
     return ok(await this.svc.complete(id, body ?? {}, req.user));
   }
 
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post(':id/fail')
+  async fail(
+    @Param('id') id: string,
+    @Body() body: CancelInterceptDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.fail(id, body ?? {}, req.user));
+  }
+
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post(':id/cancel')
   async cancel(

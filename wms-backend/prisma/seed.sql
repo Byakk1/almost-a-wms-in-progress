@@ -1,31 +1,9 @@
--- Seed for Auth / Customers / Products (idempotent)
+-- Baseline seed for Customers & Products (idempotent).
+-- NOTE: Initial SUPER_ADMIN creation is handled safely at API startup via
+-- BOOTSTRAP_ADMIN_EMAIL / BOOTSTRAP_ADMIN_PASSWORD (only when zero SUPER_ADMIN
+-- accounts exist; never overwrites an existing administrator's password).
 
--- 1) Admin user
--- passwordHash is a bcrypt digest (cost 10) of the initial bootstrap password.
--- The initial value is documented only in the private deployment runbook, never
--- here: this repository is public, and a password named in it would be a working
--- credential for any deployment that seeded from this file and never rotated.
--- Must NOT be stored in cleartext: AuthService compares with bcrypt.compare and
--- has no plaintext fallback, so a literal password here would simply fail to log in.
--- To rotate: node -e "console.log(require('bcrypt').hashSync('<new>',10))"
-INSERT INTO "User" ("id", "email", "passwordHash", "name", "role", "warehouseId", "createdAt", "updatedAt")
-VALUES (
-  'seed_user_admin',
-  'admin@convex-wms.local',
-  '$2b$10$PvwHUWg5cgRUQ/InRhnVq.zTD.J1NOyPWYKdhzqeNlSEKxAn7kCQW',
-  'System Admin',
-  'SUPER_ADMIN'::"Role",
-  NULL,
-  NOW(),
-  NOW()
-)
-ON CONFLICT ("email") DO UPDATE SET
-  "passwordHash" = EXCLUDED."passwordHash",
-  "name" = EXCLUDED."name",
-  "role" = EXCLUDED."role",
-  "updatedAt" = NOW();
-
--- 2) Customers
+-- 1) Customers
 INSERT INTO "Customer" (
   "id", "code", "name", "contactName", "phone", "email",
   "settlementType", "creditLimit", "balance", "status", "createdAt", "updatedAt"
@@ -37,7 +15,7 @@ VALUES
   'Shenzhen Alpha Trading',
   'Alice',
   '13800000001',
-  'alice@alpha.com',
+  'alice@alpha.example.com',
   'credit',
   50000,
   12000,
@@ -51,7 +29,7 @@ VALUES
   'Guangzhou Beta E-commerce',
   'Bob',
   '13800000002',
-  'bob@beta.com',
+  'bob@beta.example.com',
   'prepaid',
   20000,
   5000,
@@ -70,9 +48,11 @@ ON CONFLICT ("code") DO UPDATE SET
   "status" = EXCLUDED."status",
   "updatedAt" = NOW();
 
--- 3) Products
+-- 2) Products
 INSERT INTO "Product" (
-  "id", "sku", "name", "customerId", "unit", "createdAt", "updatedAt"
+  "id", "sku", "name", "customerId", "unit",
+  "weight", "weightUnit", "length", "width", "height", "dimensionUnit",
+  "createdAt", "updatedAt"
 )
 VALUES
 (
@@ -81,6 +61,7 @@ VALUES
   'Wireless Mouse',
   (SELECT "id" FROM "Customer" WHERE "code" = 'CUST001'),
   'pcs',
+  0.350, 'kg', 15.0, 10.0, 6.0, 'cm',
   NOW(),
   NOW()
 ),
@@ -90,6 +71,7 @@ VALUES
   'USB-C Cable',
   (SELECT "id" FROM "Customer" WHERE "code" = 'CUST002'),
   'pcs',
+  0.150, 'kg', 12.0, 8.0, 3.0, 'cm',
   NOW(),
   NOW()
 )
@@ -97,4 +79,8 @@ ON CONFLICT ("sku") DO UPDATE SET
   "name" = EXCLUDED."name",
   "customerId" = EXCLUDED."customerId",
   "unit" = EXCLUDED."unit",
+  "weight" = COALESCE("Product"."weight", EXCLUDED."weight"),
+  "length" = COALESCE("Product"."length", EXCLUDED."length"),
+  "width" = COALESCE("Product"."width", EXCLUDED."width"),
+  "height" = COALESCE("Product"."height", EXCLUDED."height"),
   "updatedAt" = NOW();

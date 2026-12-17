@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { PrismaService } from '../src/prisma/prisma.service';
 
 /**
@@ -20,7 +20,7 @@ import { PrismaService } from '../src/prisma/prisma.service';
  * currency (费用 "1.04CAD" → fee 1.04, currency dropped). 账单信息 sheet is out of scope.
  */
 
-const FILE = process.argv.find((a) => /\.xlsx$/i.test(a)) || 'C:/Users/Administrator/Desktop/fulfillment_20260608.xlsx';
+const FILE = process.argv.find((a) => /\.xlsx$/i.test(a));
 const COMMIT = process.argv.includes('--commit');
 
 // "orders" sheet column indices
@@ -38,10 +38,26 @@ const num = (v: any): number | undefined => { const t = String(v ?? '').trim(); 
 const yes = (v: any): boolean => s(v) === '是';
 
 async function main() {
-  const wb = XLSX.readFile(FILE);
-  const sheet = wb.Sheets['orders'];
+  if (!FILE) {
+    throw new Error('请提供 .xlsx 文件路径：npx ts-node scripts/import-fulfillment-xlsx.ts <path.xlsx> [--commit]');
+  }
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(FILE);
+  const sheet = wb.getWorksheet('orders');
   if (!sheet) throw new Error('找不到 "orders" 工作表');
-  const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+  const rows: any[][] = [];
+  for (let r = 1; r <= sheet.rowCount; r++) {
+    const row = sheet.getRow(r);
+    const arr: any[] = [];
+    for (let c = 1; c <= sheet.columnCount; c++) {
+      const v = row.getCell(c).value as any;
+      if (v === null || v === undefined) arr.push('');
+      else if (typeof v === 'object' && 'result' in v) arr.push(v.result ?? '');
+      else if (typeof v === 'object' && 'text' in v) arr.push(v.text ?? '');
+      else arr.push(v);
+    }
+    rows.push(arr);
+  }
   const all = rows.slice(1);
   const body = all.filter((r) => s(r[C.orderNo]) && s(r[C.sku]) && num(r[C.qty]) !== undefined);
   const dropped = all.length - body.length;

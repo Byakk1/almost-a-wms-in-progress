@@ -186,7 +186,7 @@ export const DOCK_APPOINTMENT_TRANSITIONS: TransitionMap<string> = {
 // ─── Phase 1: Order Intercept & Secondary Sort State Machines ────────
 
 export const ORDER_INTERCEPT_TRANSITIONS: TransitionMap<string> = {
-  REQUESTED:          ['LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING', 'COMPLETED', 'CANCELLED'],
+  REQUESTED:          ['LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING', 'COMPLETED', 'FAILED', 'CANCELLED'],
   LOGISTICS_NOTIFIED: ['WAREHOUSE_HOLDING', 'COMPLETED', 'FAILED', 'CANCELLED'],
   WAREHOUSE_HOLDING:  ['COMPLETED', 'FAILED', 'CANCELLED'],
   COMPLETED:          [],  // terminal

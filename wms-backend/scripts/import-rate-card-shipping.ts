@@ -1,11 +1,11 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import * as XLSX from 'xlsx';
+import type ExcelJS from 'exceljs';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { RateCardsService } from '../src/rate-cards/rate-cards.service';
 import { OperationLogService } from '../src/common/operation-log.service';
 import { RateCardItemDto, ShippingZoneDto } from '../src/rate-cards/dto/create-rate-card.dto';
-import { S, grid, parsePrice, round3, sheetEffectiveDate } from './import-rate-card';
+import { S, grid, loadWorkbook, parsePrice, round3, sheetEffectiveDate } from './import-rate-card';
 
 // Rate card importer — Group B (the SHIPPING sheets).
 //
@@ -215,7 +215,7 @@ export function parseZones(rows: any[][], spec: CarrierSpec) {
 }
 
 /** CPC Return Service — no zones, only an upper bound per row. */
-function parseCpcReturn(wb: XLSX.WorkBook, fallback: string) {
+function parseCpcReturn(wb: ExcelJS.Workbook, fallback: string) {
   const rows = grid(wb, '加拿大 CPC Return Service');
   const h = rows.findIndex((r) => r.some((c) => /Weight\s*Up\s*To/i.test(S(c))));
   if (h < 0) throw new Error('CPC Return：找不到表头');
@@ -270,7 +270,7 @@ async function main() {
     process.exit(2);
   }
 
-  const wb = XLSX.readFile(file);
+  const wb = await loadWorkbook(file);
   const fallback = sheetEffectiveDate(grid(wb, '目录'), new Date().toISOString());
   console.log(`${TAG} 模式: ${commit ? '写入数据库 (--commit)' : '试运行 DRY RUN（不写任何数据）'}\n`);
 

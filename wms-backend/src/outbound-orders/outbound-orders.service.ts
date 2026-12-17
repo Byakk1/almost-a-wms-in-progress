@@ -8,6 +8,8 @@ import { InventoryTransactionService } from '../common/inventory-transaction.ser
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
+import { releaseLocationIfEmpty } from '../common/location-status.util';
+import { releaseOrderAllocations } from '../common/return-to-stock.util';
 import { SerialsService } from '../serials/serials.service';
 import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
 import { LogisticsRulesService } from '../logistics/logistics-rules.service';
@@ -33,6 +35,7 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 /** Same roles as POST /outbound-orders/:id/cancel. */
 const ORDER_CANCEL_ROLES = ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'];
+const ACTIVE_INTERCEPT_STATUSES = ['REQUESTED', 'LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING'];
 
 @Injectable()
 export class OutboundOrdersService {
@@ -619,10 +622,27 @@ export class OutboundOrdersService {
     });
   }
 
+  private async assertNoActiveIntercept(db: any, outboundOrderId: string) {
+    if (typeof db?.orderIntercept?.findFirst !== 'function') return;
+    const active = await db.orderIntercept.findFirst({
+      where: {
+        outboundOrderId,
+        status: { in: ACTIVE_INTERCEPT_STATUSES },
+      },
+      select: { id: true, interceptNo: true, status: true },
+    });
+    if (active) {
+      throw new BadRequestException(
+        `出库单存在进行中的拦截单 ${active.interceptNo}（${active.status}），禁止继续作业或发货`,
+      );
+    }
+  }
+
   // ─── Action: Start Picking (开始拣货) ───────────────────────────────
 
   async startPicking(id: string) {
     const order = await this.findOrThrow(id);
+    await this.assertNoActiveIntercept(this.prisma, id);
     assertTransition(order.status, 'PICKING', OUTBOUND_TRANSITIONS, '出库单');
 
     const updated = await this.prisma.outboundOrder.update({
@@ -654,21 +674,31 @@ export class OutboundOrdersService {
    * OutboundOrdersService.pack: match by SKU, accumulate server-side, refuse to
    * exceed the required quantity.
    */
-  async pick(id: string, body: PickOutboundItemDto) {
+  async pick(idOrNo: string, body: PickOutboundItemDto) {
+    const ref = idOrNo.trim();
     return this.prisma.$transaction(async (tx) => {
-      const order = await tx.outboundOrder.findUnique({
-        where: { id },
-        include: {
-          items: {
-            include: {
-              product: true,
-              allocations: { include: { inventory: { include: { location: { select: { code: true } } } } } },
-            },
+      const pickInclude = {
+        items: {
+          include: {
+            product: true,
+            allocations: { include: { inventory: { include: { location: { select: { code: true } } } } } },
           },
         },
+      };
+      let order = await tx.outboundOrder.findUnique({
+        where: { id: ref },
+        include: pickInclude,
       });
+      if (!order && typeof tx.outboundOrder.findFirst === 'function') {
+        order = await tx.outboundOrder.findFirst({
+          where: { orderNo: ref },
+          include: pickInclude,
+        });
+      }
       if (!order) throw new NotFoundException('出库单不存在');
+      const id = order.id;
       assertWarehouseAccess(order.warehouseId);
+      await this.assertNoActiveIntercept(tx, id);
 
       // Picking is only meaningful once the order is actually being picked; any other
       // status means the picker's screen is out of date.
@@ -751,6 +781,7 @@ export class OutboundOrdersService {
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
+      await this.assertNoActiveIntercept(tx, id);
       assertTransition(order.status, 'PICKED', OUTBOUND_TRANSITIONS, '出库单');
 
       // Verify all items have been picked
@@ -778,6 +809,7 @@ export class OutboundOrdersService {
 
   async startPacking(id: string) {
     const order = await this.findOrThrow(id);
+    await this.assertNoActiveIntercept(this.prisma, id);
     assertTransition(order.status, 'PACKING', OUTBOUND_TRANSITIONS, '出库单');
 
     const updated = await this.prisma.outboundOrder.update({
@@ -810,6 +842,7 @@ export class OutboundOrdersService {
 
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
+      await this.assertNoActiveIntercept(tx, id);
 
       if (order.status !== 'PACKING') {
         throw new StaleStateException(
@@ -939,6 +972,7 @@ export class OutboundOrdersService {
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
+      await this.assertNoActiveIntercept(tx, id);
       assertTransition(order.status, 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
 
       const allPacked = order.items.every((i) => i.packedQty >= i.requiredQty);
@@ -1148,6 +1182,7 @@ export class OutboundOrdersService {
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
+      await this.assertNoActiveIntercept(tx, id);
       assertTransition(order.status, 'SHIPPED', OUTBOUND_TRANSITIONS, '出库单');
 
       const carrier = bodyCarrier ?? order.carrier;
@@ -1209,6 +1244,7 @@ export class OutboundOrdersService {
             },
             tx,
           );
+          await releaseLocationIfEmpty(tx, postInv.locationId);
         }
         const shippedQty = item.packedQty > 0 ? item.packedQty : item.requiredQty;
         await tx.outboundItem.update({
@@ -1278,7 +1314,10 @@ export class OutboundOrdersService {
 
   // ─── Action: Mark Exception ─────────────────────────────────────────
 
-  async markException(id: string, body: { type: string; reason?: string }) {
+  async markException(
+    id: string,
+    body: { type: string; reason?: string; locationCode?: string; inventoryId?: string },
+  ) {
     // exceptionNo is generated inside the transaction, so a unique-constraint clash
     // is only recoverable by re-running the whole transaction.
     const MAX_TRIES = 5;
@@ -1309,8 +1348,47 @@ export class OutboundOrdersService {
             );
           }
 
+          // Collect allocated inventory rows BEFORE releasing allocations if this is a SHORT_PICK,
+          // so we can freeze the suspect bin(s) and trigger a SPOT cycle count.
+          const isShortPick = stage === 'PRE_SHIP' && body.type?.trim().toUpperCase() === 'SHORT_PICK';
+          const shortPickInventoryIds = new Set<string>();
+          if (isShortPick) {
+            const itemsWithAllocs = await tx.outboundItem.findMany({
+              where: { outboundOrderId: id },
+              include: {
+                allocations: {
+                  include: {
+                    inventory: { include: { location: { select: { code: true } } } },
+                  },
+                },
+              },
+            });
+            const targetLoc = body.locationCode?.trim().toUpperCase();
+            const targetInvId = body.inventoryId?.trim();
+            for (const item of itemsWithAllocs) {
+              const isUnpicked = (item.pickedQty ?? 0) < item.requiredQty;
+              for (const alloc of item.allocations ?? []) {
+                if (targetInvId) {
+                  if (alloc.inventoryId === targetInvId) shortPickInventoryIds.add(alloc.inventoryId);
+                } else if (targetLoc) {
+                  const locCode = alloc.inventory?.location?.code?.toUpperCase();
+                  if (locCode === targetLoc) shortPickInventoryIds.add(alloc.inventoryId);
+                } else if (isUnpicked || item.pickedQty === 0) {
+                  shortPickInventoryIds.add(alloc.inventoryId);
+                }
+              }
+            }
+          }
+
+          let releaseRes = {
+            unfrozenQty: 0,
+            returnToStockQty: 0,
+            createdPutawayTasks: [] as Array<{ id: string; taskNo: string; productId: string; qty: number }>,
+            voidedBoxes: 0,
+          };
           if (stage === 'PRE_SHIP') {
-            // Remove any wave membership (updating orderCount) & release reservations back to available stock.
+            // Remove any wave membership (updating orderCount) & release reservations
+            // (unpicked unfreezes in place; picked/packed creates RETURN_TO_STOCK putaway tasks).
             const memberships = await tx.waveOrder.findMany({ where: { outboundOrderId: id } });
             if (memberships.length) {
               await tx.waveOrder.deleteMany({ where: { outboundOrderId: id } });
@@ -1319,7 +1397,7 @@ export class OutboundOrdersService {
                 data: { orderCount: { decrement: 1 } },
               });
             }
-            await this.releaseAllocations(tx, order);
+            releaseRes = await this.releaseAllocations(tx, order);
           }
 
           // Per-day sequential exceptionNo from the highest existing number for
@@ -1343,19 +1421,111 @@ export class OutboundOrdersService {
             },
           });
 
+          // P1 #2: On SHORT_PICK, freeze suspect bin inventory so retry allocates from another bin,
+          // and auto-create a SPOT StockCount so the short bin is reconciled before unfreezing.
+          const frozenInventoryIds = [...shortPickInventoryIds];
+          let triggeredStockCountNo: string | null = null;
+          if (isShortPick && frozenInventoryIds.length > 0) {
+            await tx.inventory.updateMany({
+              where: { id: { in: frozenInventoryIds } },
+              data: { inventoryStatus: 'FROZEN' },
+            });
+
+            if (typeof tx.stockCount?.create === 'function') {
+              const frozenRows = await tx.inventory.findMany({
+                where: { id: { in: frozenInventoryIds } },
+                select: {
+                  id: true,
+                  locationId: true,
+                  productId: true,
+                  customerId: true,
+                  batchNo: true,
+                  totalQty: true,
+                },
+              });
+              if (frozenRows.length > 0) {
+                if (typeof tx.$executeRaw === 'function') {
+                  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('stock_count_no'))`;
+                }
+                const scPrefix = dailyPrefix('SC');
+                const lastSc = await tx.stockCount.findFirst({
+                  where: { countNo: { startsWith: scPrefix } },
+                  orderBy: { countNo: 'desc' },
+                  select: { countNo: true },
+                });
+                const countNo = nextDocNo(scPrefix, lastSc?.countNo ?? null);
+                const createdSc = await tx.stockCount.create({
+                  data: {
+                    countNo,
+                    warehouseId: order.warehouseId,
+                    type: 'SPOT',
+                    blind: true,
+                    isOpening: false,
+                    status: 'DRAFT',
+                    scopeNote: `短拣异常自动触发：${order.orderNo} / ${exceptionNo}`,
+                    remark: body.reason?.trim() || '短拣冻结库位抽盘',
+                    lines: {
+                      create: frozenRows.map((inv) => ({
+                        inventoryId: inv.id,
+                        locationId: inv.locationId,
+                        productId: inv.productId,
+                        customerId: inv.customerId,
+                        batchNo: inv.batchNo ?? null,
+                        snapshotQty: inv.totalQty,
+                        status: 'PENDING',
+                      })),
+                    },
+                  },
+                });
+                triggeredStockCountNo = createdSc.countNo;
+                await this.opLog.log(
+                  {
+                    entityType: 'STOCK_COUNT',
+                    entityId: createdSc.id,
+                    action: 'CREATE',
+                    afterData: {
+                      countNo: createdSc.countNo,
+                      type: 'SPOT',
+                      triggerExceptionNo: exceptionNo,
+                      orderNo: order.orderNo,
+                      frozenInventoryIds,
+                    },
+                    description: `短拣异常 ${exceptionNo} 自动冻结库位库存并生成抽盘单 ${createdSc.countNo}`,
+                  },
+                  tx,
+                );
+              }
+            }
+          }
+
           const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id } });
 
           await this.opLog.log(
             {
               entityType: 'OUTBOUND_ORDER', entityId: id, action: 'EXCEPTION',
               beforeData: { status: order.status },
-              afterData: { status: 'EXCEPTION', stage, exceptionNo, type: body.type, reason: body.reason ?? null },
+              afterData: {
+                status: 'EXCEPTION',
+                stage,
+                exceptionNo,
+                type: body.type,
+                reason: body.reason ?? null,
+                frozenInventoryIds,
+                triggeredStockCountNo,
+                returnToStockQty: releaseRes.returnToStockQty,
+                createdPutawayTasks: releaseRes.createdPutawayTasks.map((t) => t.taskNo),
+              },
               description: `出库单 ${order.orderNo} 标记${stage === 'POST_SHIP' ? '发运后' : ''}异常 ${exceptionNo}（${body.type}${body.reason ? `：${body.reason}` : ''}）`,
             },
             tx,
           );
 
-          return updated;
+          return {
+            ...updated,
+            frozenInventoryIds,
+            triggeredStockCountNo,
+            createdPutawayTasks: releaseRes.createdPutawayTasks,
+          };
         });
       } catch (e) {
         if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;
@@ -1808,48 +1978,16 @@ export class OutboundOrdersService {
    */
   private async releaseAllocations(
     tx: any,
-    order: { id: string; orderNo: string },
+    order: { id: string; orderNo: string; warehouseId: string; status: string },
   ) {
-    const items = await tx.outboundItem.findMany({
-      where: { outboundOrderId: order.id },
-      include: { allocations: true },
+    return releaseOrderAllocations(tx, this.invTx, this.opLog, {
+      order,
+      refType: 'OUTBOUND_ORDER',
+      refId: order.id,
+      refNo: order.orderNo,
+      unfreezeReason: `释放预留(available) 出库单 ${order.orderNo}`,
+      returnReason: `已下架订单释放待回库上架 出库单 ${order.orderNo}`,
     });
-
-    for (const item of items) {
-      for (const alloc of item.allocations) {
-        const released = await tx.inventory.updateMany({
-          where: { id: alloc.inventoryId, frozenQty: { gte: alloc.qty } },
-          data: {
-            frozenQty: { decrement: alloc.qty },
-            availableQty: { increment: alloc.qty },
-          },
-        });
-        if (released.count > 0) {
-          const postInv = await tx.inventory.findUniqueOrThrow({ where: { id: alloc.inventoryId } });
-
-          await this.invTx.record(
-            {
-              warehouseId: postInv.warehouseId,
-              customerId: postInv.customerId,
-              productId: postInv.productId,
-              locationId: postInv.locationId,
-              batchNo: postInv.batchNo ?? undefined,
-              type: 'UNFREEZE',
-              qtyBefore: postInv.availableQty - alloc.qty,
-              qtyChange: alloc.qty,
-              qtyAfter: postInv.availableQty,
-              refType: 'OUTBOUND_ORDER',
-              refId: order.id,
-              refNo: order.orderNo,
-              reason: `释放预留(available) 出库单 ${order.orderNo}`,
-            },
-            tx,
-          );
-        }
-
-        await tx.outboundAllocation.delete({ where: { id: alloc.id } });
-      }
-    }
   }
 
   // ─── Phase 1: Weight Update, Label Upload, Bulk Signout, Pack-by-SKU, Platform Batches ───
@@ -2120,20 +2258,29 @@ export class OutboundOrdersService {
       );
     });
 
-    return singleSkuOrders.map((o) => ({
-      orderId: o.id,
-      orderNo: o.orderNo,
-      status: o.status,
-      customerName: o.customer?.name ?? '',
-      carrier: o.carrier,
-      trackingNo: o.trackingNo,
-      sku: o.items[0].product.sku,
-      barcode: o.items[0].product.barcode,
-      productName: o.items[0].product.name,
-      requiredQty: o.items[0].requiredQty,
-      packedQty: o.items[0].packedQty,
-      unitWeightKg: Number(o.items[0].product.weight ?? 0.5),
-    }));
+    return singleSkuOrders.map((o) => {
+      const rawWeight = o.items[0].product.weight;
+      const parsedWeight =
+        rawWeight !== null && rawWeight !== undefined ? Number(rawWeight) : null;
+      const unitWeightKg =
+        parsedWeight !== null && Number.isFinite(parsedWeight) && parsedWeight > 0
+          ? parsedWeight
+          : null;
+      return {
+        orderId: o.id,
+        orderNo: o.orderNo,
+        status: o.status,
+        customerName: o.customer?.name ?? '',
+        carrier: o.carrier,
+        trackingNo: o.trackingNo,
+        sku: o.items[0].product.sku,
+        barcode: o.items[0].product.barcode,
+        productName: o.items[0].product.name,
+        requiredQty: o.items[0].requiredQty,
+        packedQty: o.items[0].packedQty,
+        unitWeightKg,
+      };
+    });
   }
 
   async packBySkuScan(dto: PackBySkuScanDto, actor?: Actor) {
@@ -2144,30 +2291,163 @@ export class OutboundOrdersService {
     }
 
     const target = queue[0];
-    if (target.status === 'PICKED') {
-      await this.startPacking(target.orderId);
+
+    // Never fabricate a fallback weight (0.5kg / 0.1kg) — billing depends on actual weight.
+    const explicitWeight =
+      dto.weightKg !== undefined && dto.weightKg !== null ? Number(dto.weightKg) : null;
+    if (explicitWeight !== null && (!Number.isFinite(explicitWeight) || explicitWeight <= 0)) {
+      throw new BadRequestException('包裹实重（weightKg）必须大于 0');
+    }
+    const resolvedWeight =
+      explicitWeight !== null
+        ? round3(explicitWeight)
+        : target.unitWeightKg !== null
+          ? round3(target.unitWeightKg * target.requiredQty)
+          : null;
+    if (resolvedWeight === null || !Number.isFinite(resolvedWeight) || resolvedWeight <= 0) {
+      throw new BadRequestException(
+        `SKU ${target.sku} 未维护有效单件重量，请称重并录入实际重量（weightKg）后再打包`,
+      );
     }
 
-    const remaining = Math.max(0, target.requiredQty - target.packedQty);
-    if (remaining > 0) {
-      await this.pack(target.orderId, { sku: target.sku, qty: remaining });
+    // Execute PICKED/PACKING -> PACKED + box creation atomically in one transaction so a failure
+    // never leaves the order half-packed.
+    let completed: any;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        completed = await this.prisma.$transaction(async (tx) => {
+          const order = await tx.outboundOrder.findUnique({
+            where: { id: target.orderId },
+            include: { items: { include: { product: true } } },
+          });
+          if (!order) throw new NotFoundException('出库单不存在');
+          assertWarehouseAccess(order.warehouseId);
+          await this.assertNoActiveIntercept(tx, order.id);
+
+          if (order.status === 'PICKED') {
+            assertTransition(order.status, 'PACKING', OUTBOUND_TRANSITIONS, '出库单');
+            assertTransition('PACKING', 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
+          } else {
+            assertTransition(order.status, 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
+          }
+
+          if (order.items.length !== 1) {
+            throw new BadRequestException('按 SKU 极速打包仅支持单品订单');
+          }
+          const item = order.items[0];
+          if (item.product?.hasSerialNumber) {
+            throw new BadRequestException(
+              `商品 ${item.product.sku} 开启了序列号强控，请使用标准打包台逐件扫码绑定序列号`,
+            );
+          }
+
+          const now = new Date();
+          const claimed = await tx.outboundOrder.updateMany({
+            where: { id: order.id, status: { in: ['PICKED', 'PACKING'] } },
+            data: {
+              status: 'PACKED',
+              packingStartedAt: order.packingStartedAt ?? now,
+              packedAt: now,
+              multiPackage: false,
+              packageActualWeight: resolvedWeight,
+              packageBillingWeight: null,
+              packageLength: null,
+              packageWidth: null,
+              packageHeight: null,
+            },
+          });
+          if (claimed.count === 0) {
+            throw new StaleStateException('出库单当前状态已变更，无法极速打包。请刷新页面。');
+          }
+
+          await tx.outboundItem.update({
+            where: { id: item.id },
+            data: { packedQty: item.requiredQty },
+          });
+
+          const staleBoxes = await tx.box.findMany({
+            where: { outboundOrderId: order.id, status: { not: 'SIGNED_OUT' } },
+          });
+          if (staleBoxes.length > 0) {
+            await tx.box.deleteMany({
+              where: { id: { in: staleBoxes.map((b) => b.id) } },
+            });
+          }
+
+          const prefix = dailyPrefix('BOX');
+          const last = await tx.box.findFirst({
+            where: { boxNo: { startsWith: prefix } },
+            orderBy: { boxNo: 'desc' },
+            select: { boxNo: true },
+          });
+          const boxNo = nextDocNo(prefix, last?.boxNo ?? null);
+          const destination =
+            [order.recipientCountry, order.recipientProvince].filter(Boolean).join('/') || null;
+          const box = await tx.box.create({
+            data: {
+              boxNo,
+              outboundOrderId: order.id,
+              pieces: item.requiredQty,
+              actualWeight: resolvedWeight,
+              volWeight: null,
+              chargeWeight: resolvedWeight,
+              status: 'MEASURED',
+              measuredAt: now,
+              destination,
+              courier: order.carrier,
+            },
+          });
+
+          await this.opLog.log(
+            {
+              entityType: 'BOX',
+              entityId: box.id,
+              action: 'CREATE',
+              beforeData: {},
+              afterData: {
+                boxNo: box.boxNo,
+                status: 'MEASURED',
+                actualWeight: resolvedWeight,
+                chargeWeight: resolvedWeight,
+              },
+              description: `箱子 ${box.boxNo} 创建于出库单 ${order.orderNo} 极速打包完成`,
+              operatorId: actor?.sub,
+            },
+            tx,
+          );
+
+          await this.opLog.log(
+            {
+              entityType: 'OUTBOUND_ORDER',
+              entityId: order.id,
+              action: 'PACK_BY_SKU',
+              beforeData: { status: order.status },
+              afterData: {
+                status: 'PACKED',
+                sku: target.sku,
+                qty: item.requiredQty,
+                actualWeight: resolvedWeight,
+                boxNo: box.boxNo,
+              },
+              description: `按SKU极速打包完成 ${order.orderNo}（${target.sku} × ${item.requiredQty}，实重 ${resolvedWeight} kg）`,
+              operatorId: actor?.sub,
+            },
+            tx,
+          );
+
+          const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
+          return {
+            ...updated,
+            boxNo: box.boxNo,
+            boxNos: [box.boxNo],
+            boxes: [box],
+          };
+        });
+        break;
+      } catch (e) {
+        if (!isUniqueViolation(e) || attempt >= 5) throw e;
+      }
     }
-
-    const fallbackWeight = Number(
-      (dto.weightKg ?? Math.max(0.1, target.unitWeightKg * target.requiredQty)).toFixed(3),
-    );
-    const completed = await this.completePacking(target.orderId, {
-      actualWeightKg: fallbackWeight,
-    });
-
-    await this.opLog.log({
-      entityType: 'OUTBOUND_ORDER',
-      entityId: target.orderId,
-      action: 'PACK_BY_SKU',
-      afterData: { sku: target.sku, qty: target.requiredQty, actualWeight: fallbackWeight },
-      description: `按SKU极速打包完成 ${target.orderNo}（${target.sku} × ${target.requiredQty}）`,
-      operatorId: actor?.sub,
-    });
 
     return {
       orderId: target.orderId,

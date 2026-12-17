@@ -1,11 +1,22 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS builder
+FROM node:22-alpine AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci
 
+FROM deps AS bootstrap
+COPY prisma ./prisma
+COPY prisma.config.ts tsconfig.json tsconfig.build.json nest-cli.json ./
+COPY scripts ./scripts
+
+ARG DATABASE_URL="postgresql://placeholder:placeholder@127.0.0.1:5432/placeholder"
+ENV DATABASE_URL=${DATABASE_URL}
+
+RUN npx prisma generate
+
+FROM deps AS builder
 COPY prisma ./prisma
 COPY prisma.config.ts tsconfig.json tsconfig.build.json nest-cli.json ./
 COPY src ./src

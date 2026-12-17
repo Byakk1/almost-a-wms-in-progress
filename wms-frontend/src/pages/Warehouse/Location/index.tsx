@@ -632,7 +632,7 @@ const LocationMap: React.FC = () => {
             label={tr('Warehouse Code', '仓库编码')}
             rules={[{ required: true, message: tr('Code is required', '请输入仓库编码') }]}
           >
-            <Input disabled={Boolean(editingWh)} placeholder="e.g. CAYYZ9" />
+            <Input disabled={Boolean(editingWh)} placeholder="e.g. WH-CA-TOR" />
           </Form.Item>
           <Form.Item
             name="name"

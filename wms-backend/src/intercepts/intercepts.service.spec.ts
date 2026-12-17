@@ -4,35 +4,53 @@ import { StaleStateException } from '../common/stale-state.exception';
 
 describe('InterceptsService', () => {
   const makeMocks = () => {
+    const inv = {
+      id: 'inv-1',
+      warehouseId: 'wh-1',
+      customerId: 'cust-1',
+      productId: 'prod-1',
+      locationId: 'loc-1',
+      batchNo: 'B1',
+      availableQty: 7,
+      frozenQty: 3,
+      totalQty: 10,
+    };
     const tx: any = {
-      outboundOrder: { update: jest.fn().mockResolvedValue({}) },
+      outboundOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       waveOrder: { findMany: jest.fn().mockResolvedValue([]), deleteMany: jest.fn() },
       wave: { updateMany: jest.fn() },
-      outboundAllocation: {
+      outboundItem: {
         findMany: jest.fn().mockResolvedValue([
-          { id: 'alloc-1', inventoryId: 'inv-1', qty: 3, outboundItem: { productId: 'prod-1' } },
+          {
+            id: 'oi-1',
+            productId: 'prod-1',
+            requiredQty: 3,
+            pickedQty: 0,
+            allocations: [{ id: 'alloc-1', inventoryId: 'inv-1', qty: 3 }],
+          },
         ]),
-        deleteMany: jest.fn(),
+      },
+      outboundAllocation: {
+        delete: jest.fn().mockResolvedValue({}),
       },
       inventory: {
-        findUnique: jest.fn().mockResolvedValue({
-          id: 'inv-1',
-          warehouseId: 'wh-1',
-          customerId: 'cust-1',
-          locationId: 'loc-1',
-          batchNo: 'B1',
-          availableQty: 7,
-          frozenQty: 3,
+        updateMany: jest.fn().mockImplementation(async ({ data }) => {
+          if (data.frozenQty?.decrement) inv.frozenQty -= data.frozenQty.decrement;
+          if (data.availableQty?.increment) inv.availableQty += data.availableQty.increment;
+          return { count: 1 };
         }),
-        update: jest.fn().mockResolvedValue({}),
+        findUniqueOrThrow: jest.fn().mockImplementation(async () => ({ ...inv })),
       },
+      box: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       orderIntercept: {
-        update: jest.fn().mockResolvedValue({
+        findUnique: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockImplementation(async ({ data }) => ({
           id: 'ic-1',
           status: 'COMPLETED',
-          restocked: true,
+          restocked: data.restocked,
           outboundOrder: { id: 'ord-1', orderNo: 'OUT-1', status: 'CANCELLED', trackingNo: null },
-        }),
+        })),
       },
     };
     const prisma: any = {
@@ -43,7 +61,7 @@ describe('InterceptsService', () => {
     const opLog: any = { log: jest.fn().mockResolvedValue(undefined) };
     const invTx: any = { record: jest.fn().mockResolvedValue(undefined) };
     const svc = new InterceptsService(prisma, opLog, invTx);
-    return { svc, prisma, tx, opLog, invTx };
+    return { svc, prisma, tx, opLog, invTx, inv };
   };
 
   it('rejects duplicate active intercept on the same order with 409 Conflict', async () => {
@@ -75,28 +93,31 @@ describe('InterceptsService', () => {
     await expect(svc.markHolding('ic-1')).rejects.toThrow(StaleStateException);
   });
 
-  it('releases frozen inventory allocations and cancels pre-ship order on complete()', async () => {
-    const { svc, prisma, tx, invTx } = makeMocks();
-    prisma.orderIntercept.findUnique.mockResolvedValue({
+  it('releases frozen inventory allocations in place and cancels unpicked pre-ship order on complete()', async () => {
+    const { svc, tx, invTx, inv } = makeMocks();
+    tx.orderIntercept.findUnique.mockResolvedValue({
       id: 'ic-1',
       interceptNo: 'IC-261211-0001',
       warehouseId: 'wh-1',
+      interceptType: 'WAREHOUSE_ONLY',
       status: 'WAREHOUSE_HOLDING',
       outboundOrder: {
         id: 'ord-1',
         orderNo: 'OUT-1',
         warehouseId: 'wh-1',
-        status: 'PACKED',
+        status: 'ALLOCATED',
         trackingNo: 'TRK-1',
         shippedAt: null,
       },
     });
 
     const res = await svc.complete('ic-1', { scannedCode: 'OUT-1' });
-    expect(tx.inventory.update).toHaveBeenCalledWith({
-      where: { id: 'inv-1' },
+    expect(tx.inventory.updateMany).toHaveBeenCalledWith({
+      where: { id: 'inv-1', frozenQty: { gte: 3 } },
       data: { frozenQty: { decrement: 3 }, availableQty: { increment: 3 } },
     });
+    expect(inv.availableQty).toBe(10);
+    expect(inv.frozenQty).toBe(0);
     expect(invTx.record).toHaveBeenCalledWith(
       expect.objectContaining({
         warehouseId: 'wh-1',
@@ -108,9 +129,9 @@ describe('InterceptsService', () => {
       }),
       tx,
     );
-    expect(tx.outboundOrder.update).toHaveBeenCalledWith(
+    expect(tx.outboundOrder.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'ord-1' },
+        where: expect.objectContaining({ id: 'ord-1', shippedAt: null }),
         data: expect.objectContaining({ status: 'CANCELLED' }),
       }),
     );
@@ -118,11 +139,12 @@ describe('InterceptsService', () => {
   });
 
   it('rejects mismatched barcode scan on complete()', async () => {
-    const { svc, prisma } = makeMocks();
-    prisma.orderIntercept.findUnique.mockResolvedValue({
+    const { svc, tx } = makeMocks();
+    tx.orderIntercept.findUnique.mockResolvedValue({
       id: 'ic-1',
       interceptNo: 'IC-261211-0001',
       warehouseId: 'wh-1',
+      interceptType: 'WAREHOUSE_ONLY',
       status: 'WAREHOUSE_HOLDING',
       outboundOrder: {
         id: 'ord-1',

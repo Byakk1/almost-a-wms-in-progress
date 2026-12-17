@@ -22,7 +22,9 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const BACKEND_DIR = path.join(ROOT, 'wms-backend');
+const BACKEND_DIR = process.env.WMS_BACKEND_DIR
+  ? path.resolve(process.env.WMS_BACKEND_DIR)
+  : path.join(ROOT, 'wms-backend');
 
 const backendRequire = createRequire(path.join(BACKEND_DIR, 'package.json'));
 const dotenv = backendRequire('dotenv');
@@ -34,17 +36,20 @@ dotenv.config({ path: path.join(BACKEND_DIR, '.env') });
 function parseArgs(argv) {
   let explicitUrl = '';
   let allowProd = false;
+  let withDemo = false;
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--allow-prod') {
       allowProd = true;
+    } else if (a === '--with-demo') {
+      withDemo = true;
     } else if (a === '--url' && argv[i + 1]) {
       explicitUrl = argv[++i];
     } else if (a.startsWith('--url=')) {
       explicitUrl = a.slice('--url='.length);
     }
   }
-  return { explicitUrl: explicitUrl.trim(), allowProd };
+  return { explicitUrl: explicitUrl.trim(), allowProd, withDemo };
 }
 
 function redactUrl(raw) {
@@ -80,7 +85,7 @@ async function runSqlFile(client, filePath, label) {
 }
 
 async function main() {
-  const { explicitUrl, allowProd } = parseArgs(process.argv);
+  const { explicitUrl, allowProd, withDemo } = parseArgs(process.argv);
   const prodUrl = process.env.DATABASE_URL?.trim() || '';
   const testUrl = process.env.DATABASE_URL_TEST?.trim() || '';
   const targetUrl = explicitUrl || (allowProd ? prodUrl : testUrl);
@@ -134,9 +139,13 @@ async function main() {
     console.log('\n[2/6] Applying core seed.sql...');
     await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed.sql'), 'prisma/seed.sql');
 
-    // Step 3: Baseline 8 pilot warehouses
-    console.log('\n[3/6] Applying baseline pilot warehouses (seed-warehouses.sql)...');
+    // Step 3: Baseline sample warehouses (+ optional local demo bins & synthetic rate cards)
+    console.log('\n[3/6] Applying baseline sample warehouses (seed-warehouses.sql)...');
     await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-warehouses.sql'), 'prisma/seed-warehouses.sql');
+    if (withDemo) {
+      console.log('  [+] Applying local demo dataset (seed-demo.sql)...');
+      await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-demo.sql'), 'prisma/seed-demo.sql');
+    }
 
     // Step 4: Replay all additive SQL files in deterministic alphabetical order
     console.log('\n[4/6] Replaying all additive SQL files in prisma/sql/...');

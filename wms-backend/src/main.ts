@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
+import { AuthService } from './auth/auth.service';
 import { jwtRefreshSecret, jwtSecret } from './common/secrets';
 import { StorageSnapshotService } from './storage/storage-snapshot.service';
 
@@ -66,6 +67,9 @@ async function bootstrap() {
     const doc = SwaggerModule.createDocument(app, swaggerConfig);
     SwaggerModule.setup('api/docs', app, doc);
   }
+
+  // Initialize the first SUPER_ADMIN from BOOTSTRAP_ADMIN_EMAIL / PASSWORD if the DB has none.
+  await app.get(AuthService).ensureBootstrapAdmin();
 
   // Bind to loopback unless explicitly told otherwise. Nest's default is every
   // interface, which on a publicly-addressed host exposes the API (and the

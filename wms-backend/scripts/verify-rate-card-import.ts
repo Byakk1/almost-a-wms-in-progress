@@ -1,10 +1,9 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import * as XLSX from 'xlsx';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { RateCardsService } from '../src/rate-cards/rate-cards.service';
 import { OperationLogService } from '../src/common/operation-log.service';
-import { grid } from './import-rate-card';
+import { grid, loadWorkbook } from './import-rate-card';
 import { CARRIERS, parseMatrix, parseZones } from './import-rate-card-shipping';
 
 // Post-import verification for the SHIPPING cards.
@@ -33,7 +32,7 @@ async function main() {
     process.exit(2);
   }
 
-  const wb = XLSX.readFile(file);
+  const wb = await loadWorkbook(file);
   const prisma = new PrismaService();
   await prisma.$connect();
   const svc = new RateCardsService(prisma, new OperationLogService(prisma));

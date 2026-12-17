@@ -15,6 +15,7 @@ import {
   resolveScopedWarehouseForWrite,
   scopedWarehouseId,
 } from '../common/warehouse-scope';
+import { releaseLocationIfEmpty } from '../common/location-status.util';
 import {
   ApproveStockCountDto,
   CreateStockCountDto,
@@ -741,6 +742,9 @@ export class StockCountsService {
             tx,
           );
           adjustedLines++;
+          if (varianceQty < 0) {
+            await releaseLocationIfEmpty(tx, line.locationId);
+          }
         } else if (count.isOpening && finalQty > 0) {
           const priorTxCount = await tx.inventoryTransaction.count({
             where: {
@@ -771,6 +775,14 @@ export class StockCountsService {
             );
             openingLines++;
           }
+        }
+
+        // Unfreeze inventory rows that were frozen by short-pick exception once counted & approved.
+        if (typeof tx.inventory?.updateMany === 'function') {
+          await tx.inventory.updateMany({
+            where: { id: line.inventoryId, inventoryStatus: 'FROZEN' },
+            data: { inventoryStatus: 'QUALIFIED' },
+          });
         }
       }
 
