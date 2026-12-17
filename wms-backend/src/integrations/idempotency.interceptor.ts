@@ -6,7 +6,7 @@ import {
   Injectable,
   NestInterceptor,
 } from '@nestjs/common';
-import { Observable, from, of, switchMap, tap } from 'rxjs';
+import { Observable, concatMap, from, of, switchMap } from 'rxjs';
 import { PrismaService } from '../prisma/prisma.service';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH']);
@@ -68,26 +68,36 @@ export class IdempotencyInterceptor implements NestInterceptor {
         }
 
         return next.handle().pipe(
-          tap((body) => {
+          concatMap((body) => {
             const statusCode = res.statusCode ?? 200;
             const responseBody = JSON.stringify(body ?? null);
             const expiresAt = new Date(Date.now() + TTL_MS);
-            void this.prisma.idempotencyRecord
-              .upsert({
-                where: {
-                  idempotencyKey_actorScope_method_path: {
+            return from(
+              this.prisma.idempotencyRecord
+                .upsert({
+                  where: {
+                    idempotencyKey_actorScope_method_path: {
+                      idempotencyKey,
+                      actorScope,
+                      method,
+                      path,
+                    },
+                  },
+                  update: { requestHash, statusCode, responseBody, expiresAt },
+                  create: {
                     idempotencyKey,
                     actorScope,
                     method,
                     path,
+                    requestHash,
+                    statusCode,
+                    responseBody,
+                    expiresAt,
                   },
-                },
-                update: { requestHash, statusCode, responseBody, expiresAt },
-                create: { idempotencyKey, actorScope, method, path, requestHash, statusCode, responseBody, expiresAt },
-              })
-              .catch(() => {
-                // Non-fatal cache write failure on race
-              });
+                })
+                .catch(() => undefined)
+                .then(() => body),
+            );
           }),
         );
       }),

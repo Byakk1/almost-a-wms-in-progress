@@ -12,7 +12,14 @@ import {
   assembleCharges, SurchargeDef, TaxRateDef, ActualCost, SurchargeCalcType,
 } from '../billing-charges/charge-calculator';
 import { ActualDto, ConfirmationCode, ListBillsQueryDto } from './dto/bill.dto';
-import { addDays, isoDay, STORAGE_ITEM_CODE, StorageType, utcDay } from '../storage/storage-types';
+import {
+  addDays,
+  isoDay,
+  localDayUtc,
+  resolveSnapshotTimezone,
+  STORAGE_ITEM_CODE,
+  StorageType,
+} from '../storage/storage-types';
 
 /**
  * Monthly customer billing.
@@ -1263,8 +1270,11 @@ export class BillsService {
       const amount = round2(Number(mc.amount ?? 0));
       if (amount === 0) continue;
       includedManualChargeIds.push(mc.id);
-      if (mc.taxable && mc.warehouse?.address) {
-        const mcDest = parseWarehouseAddress(mc.warehouse.address);
+      if (mc.taxable) {
+        const mcDest = parseWarehouseAddress(mc.warehouse?.address);
+        if (!mcDest.countryCode || !mcDest.jurisdiction) {
+          bump(`应税手工费 ${mc.chargeNo ?? mc.id} 缺少仓库结构化地址，无法自动计税，需人工核定`);
+        }
         await fold({
           freight: null,
           handling: { feeType: 'MANUAL_RECEIVABLE', amount, card: '手工应收台账' },
@@ -1281,7 +1291,11 @@ export class BillsService {
             unit: 'charge',
             unitPrice: round4(amount),
             description: mc.description || LABEL.MANUAL_RECEIVABLE,
-            meta: { chargeType: mc.chargeType ?? null, taxable: true },
+            meta: {
+              chargeType: mc.chargeType ?? null,
+              taxable: true,
+              unresolvedWarehouseTax: !mcDest.countryCode || !mcDest.jurisdiction,
+            },
           },
         });
       } else {
@@ -1475,7 +1489,12 @@ export class BillsService {
    * so a missed snapshot does not hold up the bill of someone it cannot affect.
    */
   private async storageCharges(
-    customerId: string, from: Date, to: Date, atIso: string, bump: (reason: string) => void,
+    customerId: string,
+    from: Date,
+    to: Date,
+    atIso: string,
+    bump: (reason: string) => void,
+    now: Date = new Date(),
   ) {
     const out = {
       groups: [] as Array<{
@@ -1525,7 +1544,10 @@ export class BillsService {
       where: { snapshotDate: { gte: coveredFrom, lt: to } }, select: { snapshotDate: true },
     });
     const taken = new Set(runs.map((r) => isoDay(r.snapshotDate)));
-    const today = utcDay(new Date());
+    // Use the same SNAPSHOT_TIMEZONE local calendar day as StorageSnapshotService.take()
+    // so late-evening billing in negative-UTC zones (e.g. America/Toronto) does not
+    // misclassify the local current day as a missed historical gapDay.
+    const today = localDayUtc(now, resolveSnapshotTimezone());
     for (let d = coveredFrom; d < to; d = addDays(d, 1)) {
       if (taken.has(isoDay(d))) continue;
       (d >= today ? out.pendingDays : out.gapDays).push(isoDay(d));

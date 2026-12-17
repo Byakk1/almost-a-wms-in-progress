@@ -14,6 +14,27 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const utcDay = (d: Date) =>
   new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 
+/** Resolve the IANA timezone used for daily storage snapshot date boundaries. */
+export const resolveSnapshotTimezone = (): string =>
+  (process.env.SNAPSHOT_TIMEZONE ?? process.env.BILLING_TIMEZONE ?? 'UTC').trim() || 'UTC';
+
+/** Midnight UTC representing the local calendar day of `now` in `timeZone`. */
+export function localDayUtc(now: Date, timeZone: string): Date {
+  const tz = timeZone?.trim() || 'UTC';
+  if (tz.toUpperCase() === 'UTC') return utcDay(now);
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .formatToParts(now)
+      .map((p) => [p.type, p.value]),
+  );
+  return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)));
+}
+
 export const addDays = (d: Date, n: number) => new Date(d.getTime() + n * DAY_MS);
 
 export const dayDiff = (later: Date, earlier: Date) =>

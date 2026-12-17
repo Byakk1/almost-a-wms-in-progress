@@ -1,0 +1,218 @@
+import { ConflictException } from '@nestjs/common';
+import { lastValueFrom, of } from 'rxjs';
+import { BillsService } from './bills.service';
+import { IdempotencyInterceptor } from '../integrations/idempotency.interceptor';
+
+describe('Billing Timezone, ManualCharge Tax & IdempotencyInterceptor Regressions', () => {
+  const origEnv = { ...process.env };
+  afterEach(() => {
+    process.env = { ...origEnv };
+  });
+
+  // ─── 1. Storage gapDays uses SNAPSHOT_TIMEZONE local day (not UTC) ─────────
+  describe('BillsService.storageCharges() — SNAPSHOT_TIMEZONE parity', () => {
+    it('classifies local current day as pendingDays (not gapDays) when UTC has crossed midnight in America/Toronto', async () => {
+      process.env.SNAPSHOT_TIMEZONE = 'America/Toronto';
+      // 2026-12-17 02:00 UTC == 2026-12-16 21:00 EST (Toronto local day is still 2026-12-16)
+      const torontoLateEvening = new Date('2026-12-17T02:00:00.000Z');
+
+      const prisma: any = {
+        inventorySnapshotRun: {
+          findFirst: jest.fn(async ({ orderBy }) =>
+            orderBy?.snapshotDate === 'asc'
+              ? { snapshotDate: new Date('2026-12-15T00:00:00.000Z') }
+              : null,
+          ),
+          findMany: jest.fn(async () => [
+            { snapshotDate: new Date('2026-12-15T00:00:00.000Z') },
+          ]),
+        },
+        inventoryDailySnapshot: {
+          findMany: jest.fn(async () => [
+            {
+              snapshotDate: new Date('2026-12-15T00:00:00.000Z'),
+              warehouseId: 'wh-tor',
+              storageType: 'DROPSHIP',
+              volumeCbm: 1,
+              ageDays: 5,
+            },
+          ]),
+          count: jest.fn(async () => 0),
+        },
+        inventoryTransaction: { count: jest.fn(async () => 0) },
+        warehouse: {
+          findMany: jest.fn(async () => [
+            { id: 'wh-tor', code: 'WH-CA-TOR', address: 'CA/ON/Toronto' },
+          ]),
+        },
+      };
+      const rateCards: any = {
+        quote: jest.fn(async () => ({
+          rangeStart: 0,
+          rangeEnd: 30,
+          quoteOnRequest: false,
+          unitPrice: 1.0,
+          rateCardName: 'Demo Storage',
+        })),
+      };
+      const svc = new BillsService(prisma, rateCards, { log: jest.fn() } as any);
+
+      const res = await (svc as any).storageCharges(
+        'cust-1',
+        new Date('2026-12-01T00:00:00.000Z'),
+        new Date('2027-01-01T00:00:00.000Z'),
+        '2026-12-31T23:59:59.999Z',
+        jest.fn(),
+        torontoLateEvening,
+      );
+
+      expect(res.gapDays).toEqual([]);
+      expect(res.pendingDays).toContain('2026-12-16');
+      expect(res.pendingDays).toContain('2026-12-17');
+    });
+  });
+
+  // ─── 2. Taxable ManualCharge without warehouse address must NOT silently become tax-exempt ─
+  describe('BillsService.preview() — ManualCharge taxable guard', () => {
+    const makeBillPrisma = (manualCharges: any[]) => ({
+      customer: {
+        findUnique: jest.fn(async () => ({ id: 'cust-1', code: 'CUST001', name: 'Alpha' })),
+      },
+      outboundOrder: { findMany: jest.fn(async () => []) },
+      receivingOrder: { findMany: jest.fn(async () => []) },
+      returnOrder: { findMany: jest.fn(async () => []) },
+      packagingConsumption: { findMany: jest.fn(async () => []) },
+      fbaChargeRecord: { findMany: jest.fn(async () => []) },
+      manualCharge: { findMany: jest.fn(async () => manualCharges) },
+      surcharge: { findMany: jest.fn(async () => []) },
+      taxRate: { findMany: jest.fn(async () => []) },
+      dictionary: { findMany: jest.fn(async () => []) },
+      rateCard: { findFirst: jest.fn(async () => ({ currency: 'CAD' })) },
+      inventorySnapshotRun: {
+        findFirst: jest.fn(async () => null),
+        findMany: jest.fn(async () => []),
+      },
+      inventoryDailySnapshot: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
+      inventoryTransaction: { count: jest.fn(async () => 0) },
+    });
+
+    it('flags provisional TAX_REVIEW_ACCEPTED + warning when taxable ManualCharge lacks warehouse address', async () => {
+      const prisma: any = makeBillPrisma([
+        {
+          id: 'mc-1',
+          chargeNo: 'MC-261217-0001',
+          chargeDate: new Date('2026-12-10T12:00:00.000Z'),
+          amount: 100,
+          taxable: true,
+          chargeType: 'RELABEL',
+          description: 'Emergency relabeling',
+          warehouse: null,
+        },
+      ]);
+      const svc = new BillsService(prisma, {} as any, { log: jest.fn() } as any);
+
+      const preview = await (svc as any).compute('cust-1', '2026-12', [], []);
+
+      expect(preview.isProvisional).toBe(true);
+      expect(preview.pendingConfirmations).toContain('TAX_REVIEW_ACCEPTED');
+      expect(preview.warnings.some((w: string) => w.includes('MC-261217-0001') && w.includes('缺少仓库结构化地址'))).toBe(true);
+      expect(preview.lines.some((i: any) => i.description?.includes('免税'))).toBe(false);
+    });
+
+    it('still bills genuinely tax-exempt ManualCharge (taxable=false) cleanly without unresolved tax review', async () => {
+      const prisma: any = makeBillPrisma([
+        {
+          id: 'mc-2',
+          chargeNo: 'MC-261217-0002',
+          chargeDate: new Date('2026-12-10T12:00:00.000Z'),
+          amount: 50,
+          taxable: false,
+          chargeType: 'CREDIT_MEMO',
+          description: 'Duty reimbursement',
+          warehouse: null,
+        },
+      ]);
+      const svc = new BillsService(prisma, {} as any, { log: jest.fn() } as any);
+
+      const preview = await (svc as any).compute('cust-1', '2026-12', [], []);
+
+      expect(preview.isProvisional).toBe(false);
+      expect(preview.pendingConfirmations).not.toContain('TAX_REVIEW_ACCEPTED');
+      expect(preview.lines.some((i: any) => i.description?.includes('手工应收台账（免税）'))).toBe(true);
+    });
+  });
+
+  // ─── 3. IdempotencyInterceptor awaits persistence, replays exact match, rejects mismatched payload ─
+  describe('IdempotencyInterceptor — replay, conflict & persistence ordering', () => {
+    const makeCtx = (req: any, res: any): any => ({
+      getType: () => 'http',
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => res,
+      }),
+    });
+
+    it('awaits upsert before resolving, replays cached response on exact retry, and rejects payload mismatch with 409', async () => {
+      const store = new Map<string, any>();
+      const keyOf = (k: any) =>
+        `${k.idempotencyKey}|${k.actorScope}|${k.method}|${k.path}`;
+
+      const prisma: any = {
+        idempotencyRecord: {
+          findUnique: jest.fn(async ({ where }) =>
+            store.get(keyOf(where.idempotencyKey_actorScope_method_path)) ?? null,
+          ),
+          upsert: jest.fn(async ({ where, create }) => {
+            // Simulate realistic async DB write latency to verify concatMap awaits completion
+            await new Promise((r) => setTimeout(r, 15));
+            const k = keyOf(where.idempotencyKey_actorScope_method_path);
+            store.set(k, create);
+            return create;
+          }),
+        },
+      };
+
+      const interceptor = new IdempotencyInterceptor(prisma);
+      const handlerFn = jest.fn(() => of({ ok: true, id: 'ord-123' }));
+
+      const headers1: Record<string, string> = {};
+      const res1 = {
+        statusCode: 201,
+        setHeader: jest.fn((k: string, v: string) => { headers1[k] = v; }),
+        status: jest.fn(),
+      };
+      const req1 = {
+        method: 'POST',
+        originalUrl: '/api/v1/outbound-orders?foo=1',
+        headers: { 'idempotency-key': 'idem-key-001' },
+        user: { sub: 'user-1' },
+        body: { sku: 'SKU-1', qty: 2 },
+      };
+
+      const first = await lastValueFrom(interceptor.intercept(makeCtx(req1, res1), { handle: handlerFn }));
+      expect(first).toEqual({ ok: true, id: 'ord-123' });
+      expect(handlerFn).toHaveBeenCalledTimes(1);
+      // Record MUST already be persisted by the time first response resolves
+      expect(store.size).toBe(1);
+
+      // Immediate retry with identical key + body replays without calling handler again
+      const headers2: Record<string, string> = {};
+      const res2 = {
+        statusCode: 200,
+        setHeader: jest.fn((k: string, v: string) => { headers2[k] = v; }),
+        status: jest.fn(),
+      };
+      const second = await lastValueFrom(interceptor.intercept(makeCtx(req1, res2), { handle: handlerFn }));
+      expect(second).toEqual({ ok: true, id: 'ord-123' });
+      expect(handlerFn).toHaveBeenCalledTimes(1);
+      expect(headers2['X-Idempotent-Replay']).toBe('true');
+      expect(res2.status).toHaveBeenCalledWith(201);
+
+      // Same key with DIFFERENT payload throws 409 Conflict
+      const reqConflict = { ...req1, body: { sku: 'SKU-1', qty: 99 } };
+      await expect(
+        lastValueFrom(interceptor.intercept(makeCtx(reqConflict, res2), { handle: handlerFn })),
+      ).rejects.toThrow(ConflictException);
+    });
+  });
+});

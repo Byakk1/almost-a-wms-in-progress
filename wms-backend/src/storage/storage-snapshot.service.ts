@@ -2,23 +2,14 @@ import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { isUniqueViolation } from '../common/doc-no';
-import { addDays, dayDiff, isoDay, unitVolumeCbm, utcDay } from './storage-types';
-
-function localDayUtc(now: Date, timeZone: string): Date {
-  const tz = timeZone?.trim() || 'UTC';
-  if (tz.toUpperCase() === 'UTC') return utcDay(now);
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    })
-      .formatToParts(now)
-      .map((p) => [p.type, p.value]),
-  );
-  return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)));
-}
+import {
+  addDays,
+  dayDiff,
+  isoDay,
+  localDayUtc,
+  resolveSnapshotTimezone,
+  unitVolumeCbm,
+} from './storage-types';
 
 /**
  * Daily stock snapshot: what each customer held, and how old it was, on each day.
@@ -45,7 +36,7 @@ export class StorageSnapshotService {
 
   /** Snapshot the day `now` falls on. Returns taken=false when that day exists. */
   async take(now: Date = new Date()) {
-    const tz = (process.env.SNAPSHOT_TIMEZONE ?? process.env.BILLING_TIMEZONE ?? 'UTC').trim() || 'UTC';
+    const tz = resolveSnapshotTimezone();
     const snapshotDate = localDayUtc(now, tz);
     const done = await this.prisma.inventorySnapshotRun.findUnique({ where: { snapshotDate } });
     if (done) return { snapshotDate: isoDay(snapshotDate), taken: false, rowCount: done.rowCount };
@@ -118,8 +109,7 @@ export class StorageSnapshotService {
    */
   async checkGaps(lookbackDays = 7, now: Date = new Date()) {
     const daysCount = Math.min(90, Math.max(1, Math.trunc(lookbackDays) || 7));
-    const timeZone =
-      (process.env.SNAPSHOT_TIMEZONE ?? process.env.BILLING_TIMEZONE ?? 'UTC').trim() || 'UTC';
+    const timeZone = resolveSnapshotTimezone();
     const today = localDayUtc(now, timeZone);
     const from = addDays(today, -(daysCount - 1));
     const toExclusive = addDays(today, 1);
