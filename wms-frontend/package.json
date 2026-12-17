@@ -21,7 +21,7 @@
     "@tailwindcss/postcss": "^4.2.1",
     "antd": "^5.29.3",
     "autoprefixer": "^10.4.27",
-    "axios": "^1.13.6",
+    "axios": "^1.22.0",
     "echarts": "^6.0.0",
     "echarts-for-react": "^3.0.6",
     "postcss": "^8.5.6",
