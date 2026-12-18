@@ -52,16 +52,21 @@ preflight() {
     exit 1
   }
 
-  local db_url jwt_s jwt_r test_db
+  local db_url jwt_s jwt_r cred_key test_db
   db_url="$(read_env_val "$BACKEND_ENV" "DATABASE_URL")"
   jwt_s="$(read_env_val "$BACKEND_ENV" "JWT_SECRET")"
   jwt_r="$(read_env_val "$BACKEND_ENV" "JWT_REFRESH_SECRET")"
+  cred_key="$(read_env_val "$BACKEND_ENV" "CREDENTIALS_ENCRYPTION_KEY")"
   test_db="$(read_env_val "$BACKEND_ENV" "DATABASE_URL_TEST")"
 
   [ -n "$db_url" ] || { echo "[FAIL] DATABASE_URL is empty in $BACKEND_ENV." >&2; exit 1; }
   [ "${#jwt_s}" -ge 32 ] || { echo "[FAIL] JWT_SECRET must be >= 32 characters." >&2; exit 1; }
   [ "${#jwt_r}" -ge 32 ] || { echo "[FAIL] JWT_REFRESH_SECRET must be >= 32 characters." >&2; exit 1; }
   [ "$jwt_s" != "$jwt_r" ] || { echo "[FAIL] JWT_SECRET and JWT_REFRESH_SECRET must be distinct." >&2; exit 1; }
+
+  if [ "${#cred_key}" -lt 32 ]; then
+    echo "[WARN] CREDENTIALS_ENCRYPTION_KEY is missing or < 32 chars in $BACKEND_ENV — required before saving live Shippo/EasyPost/Shopify credentials."
+  fi
 
   if [ -n "$test_db" ]; then
     echo "[WARN] DATABASE_URL_TEST is set in $BACKEND_ENV — remove it on production servers to avoid accidental E2E runs."

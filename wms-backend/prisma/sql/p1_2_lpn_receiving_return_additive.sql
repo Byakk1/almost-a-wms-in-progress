@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS "LpnContainer" (
   "dispatchedAt" TIMESTAMP(3),
   "remark" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "LpnContainer_pkey" PRIMARY KEY ("id")
 );
 

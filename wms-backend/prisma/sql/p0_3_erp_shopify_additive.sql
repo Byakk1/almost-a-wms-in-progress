@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS "ErpIntegrationApp" (
   "lastError" TEXT,
   "status" TEXT NOT NULL DEFAULT 'ACTIVE',
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "ErpIntegrationApp_pkey" PRIMARY KEY ("id")
 );
 
@@ -57,11 +57,11 @@ CREATE TABLE IF NOT EXISTS "ChannelSkuMapping" (
   "productId" TEXT NOT NULL,
   "bundleMultiplier" INTEGER NOT NULL DEFAULT 1,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "ChannelSkuMapping_pkey" PRIMARY KEY ("id")
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS "ChannelSkuMapping_customerId_platform_externalSkuCode_productId_key"
+CREATE UNIQUE INDEX IF NOT EXISTS "ChannelSkuMapping_customerId_platform_externalSkuCode_produ_key"
   ON "ChannelSkuMapping" ("customerId", "platform", "externalSkuCode", "productId");
 CREATE INDEX IF NOT EXISTS "ChannelSkuMapping_customerId_externalSkuCode_idx"
   ON "ChannelSkuMapping" ("customerId", "externalSkuCode");

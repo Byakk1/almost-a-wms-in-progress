@@ -308,6 +308,9 @@ export class BillsService {
                 data: { freezeReleasedAt: new Date() },
               });
               if (releaseTotal > 0) {
+                if (typeof (tx as any).$executeRaw === 'function') {
+                  await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${customerId} FOR UPDATE`;
+                }
                 const custRow = await tx.customer.findUnique({
                   where: { id: customerId },
                   select: { frozenBalance: true },

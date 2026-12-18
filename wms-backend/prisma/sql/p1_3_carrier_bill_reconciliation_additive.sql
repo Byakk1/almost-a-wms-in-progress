@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS "CarrierBillImport" (
   "closedAt"             TIMESTAMP(3),
   "remark"               TEXT,
   "createdAt"            TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "updatedAt"            TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+  "updatedAt"            TIMESTAMP(3) NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS "CarrierBillImport_carrier_billingPeriod_idx"
@@ -35,7 +35,7 @@ CREATE INDEX IF NOT EXISTS "CarrierBillImport_status_createdAt_idx"
 
 CREATE TABLE IF NOT EXISTS "CarrierBillLine" (
   "id"                     TEXT PRIMARY KEY,
-  "importId"               TEXT NOT NULL REFERENCES "CarrierBillImport"("id") ON DELETE CASCADE,
+  "importId"               TEXT NOT NULL REFERENCES "CarrierBillImport"("id") ON DELETE CASCADE ON UPDATE CASCADE,
   "rowNo"                  INTEGER NOT NULL DEFAULT 1,
   "trackingNo"             TEXT NOT NULL,
   "outboundOrderId"        TEXT,

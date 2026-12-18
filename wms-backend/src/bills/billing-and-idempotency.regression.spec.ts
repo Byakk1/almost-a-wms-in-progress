@@ -1,7 +1,8 @@
 import { ConflictException } from '@nestjs/common';
-import { lastValueFrom, of } from 'rxjs';
+import { delay, lastValueFrom, of, throwError } from 'rxjs';
 import { BillsService } from './bills.service';
 import { IdempotencyInterceptor } from '../integrations/idempotency.interceptor';
+import { releaseOrderFundsHoldInTx } from '../common/wallet-hold.util';
 
 describe('Billing Timezone, ManualCharge Tax & IdempotencyInterceptor Regressions', () => {
   const origEnv = { ...process.env };
@@ -213,6 +214,130 @@ describe('Billing Timezone, ManualCharge Tax & IdempotencyInterceptor Regression
       await expect(
         lastValueFrom(interceptor.intercept(makeCtx(reqConflict, res2), { handle: handlerFn })),
       ).rejects.toThrow(ConflictException);
+    });
+
+    it('blocks overlapping concurrent requests with same Idempotency-Key via atomic in-flight lock and releases lock on handler error', async () => {
+      const store = new Map<string, any>();
+      const keyOf = (k: any) =>
+        `${k.idempotencyKey}|${k.actorScope}|${k.method}|${k.path}`;
+
+      const prisma: any = {
+        idempotencyRecord: {
+          create: jest.fn(async ({ data }) => {
+            const k = keyOf(data);
+            if (store.has(k)) {
+              const err: any = new Error('Unique constraint failed');
+              err.code = 'P2002';
+              throw err;
+            }
+            store.set(k, { ...data });
+            return data;
+          }),
+          findUnique: jest.fn(async ({ where }) =>
+            store.get(keyOf(where.idempotencyKey_actorScope_method_path)) ?? null,
+          ),
+          upsert: jest.fn(async ({ where, create, update }) => {
+            const k = keyOf(where.idempotencyKey_actorScope_method_path);
+            const merged = store.has(k) ? { ...store.get(k), ...update } : { ...create };
+            store.set(k, merged);
+            return merged;
+          }),
+          deleteMany: jest.fn(async ({ where }) => {
+            const k = keyOf(where);
+            const cur = store.get(k);
+            if (cur && cur.statusCode === where.statusCode && cur.responseBody === where.responseBody) {
+              store.delete(k);
+              return { count: 1 };
+            }
+            return { count: 0 };
+          }),
+        },
+      };
+
+      const interceptor = new IdempotencyInterceptor(prisma);
+      const req = {
+        method: 'POST',
+        originalUrl: '/api/v1/outbound-orders/ord-1/pick',
+        headers: { 'idempotency-key': 'pda-offline-key-001' },
+        user: { sub: 'op-1' },
+        body: { sku: 'SKU-A', qty: 1 },
+      };
+      const mkRes = () => ({ statusCode: 200, setHeader: jest.fn(), status: jest.fn() });
+
+      // Fire 2 overlapping concurrent requests while handler takes 30ms
+      const slowHandler = jest.fn(() => of({ picked: true }).pipe(delay(30)));
+      const p1 = lastValueFrom(interceptor.intercept(makeCtx(req, mkRes()), { handle: slowHandler }));
+      const p2 = lastValueFrom(interceptor.intercept(makeCtx(req, mkRes()), { handle: slowHandler }));
+
+      await expect(p2).rejects.toThrow(ConflictException);
+      const firstResult = await p1;
+      expect(firstResult).toEqual({ picked: true });
+      expect(slowHandler).toHaveBeenCalledTimes(1);
+
+      // Once completed, retry replays cached response cleanly
+      const replayRes = mkRes();
+      const thirdResult = await lastValueFrom(interceptor.intercept(makeCtx(req, replayRes), { handle: slowHandler }));
+      expect(thirdResult).toEqual({ picked: true });
+      expect(slowHandler).toHaveBeenCalledTimes(1);
+      expect(replayRes.setHeader).toHaveBeenCalledWith('X-Idempotent-Replay', 'true');
+
+      // When handler fails transiently, in-flight lock is released so next retry succeeds
+      const reqFail = { ...req, headers: { 'idempotency-key': 'pda-offline-key-002' } };
+      const failingHandler = jest.fn(() => throwError(() => new Error('Transient DB timeout')));
+      await expect(
+        lastValueFrom(interceptor.intercept(makeCtx(reqFail, mkRes()), { handle: failingHandler })),
+      ).rejects.toThrow('Transient DB timeout');
+      expect(store.has('pda-offline-key-002|op-1|POST|/api/v1/outbound-orders/ord-1/pick')).toBe(false);
+
+      const recoveryHandler = jest.fn(() => of({ recovered: true }));
+      const recovered = await lastValueFrom(
+        interceptor.intercept(makeCtx(reqFail, mkRes()), { handle: recoveryHandler }),
+      );
+      expect(recovered).toEqual({ recovered: true });
+      expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ─── 4. releaseOrderFundsHoldInTx locks Customer row FOR UPDATE before mutating frozenBalance ─
+  describe('releaseOrderFundsHoldInTx() — Customer row lock ordering', () => {
+    it('executes SELECT ... FOR UPDATE on Customer strictly before reading and updating frozenBalance', async () => {
+      const callOrder: string[] = [];
+      const tx: any = {
+        outboundOrder: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'ord-hold-1',
+            customerId: 'cust-hold-1',
+            estimatedFreezeAmount: 45.5,
+            freezeCurrency: 'CAD',
+            freezeReleasedAt: null,
+          }),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        $executeRaw: jest.fn(async () => {
+          callOrder.push('FOR_UPDATE');
+          return 1;
+        }),
+        customer: {
+          findUnique: jest.fn(async () => {
+            callOrder.push('FIND_CUSTOMER');
+            return { frozenBalance: 100 };
+          }),
+          update: jest.fn(async ({ data }: any) => {
+            callOrder.push(`UPDATE_FROZEN:${data.frozenBalance}`);
+            return { frozenBalance: data.frozenBalance };
+          }),
+        },
+      };
+      const opLog: any = { log: jest.fn().mockResolvedValue(undefined) };
+
+      const released = await releaseOrderFundsHoldInTx(tx, opLog, {
+        orderId: 'ord-hold-1',
+        orderNo: 'OUT-261218-0001',
+        reason: 'order cancelled',
+      });
+
+      expect(released).toBe(45.5);
+      expect(callOrder).toEqual(['FOR_UPDATE', 'FIND_CUSTOMER', 'UPDATE_FROZEN:54.5']);
     });
   });
 });

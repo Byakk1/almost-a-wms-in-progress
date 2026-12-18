@@ -42,10 +42,13 @@ cp deploy/.env.example deploy/.env
 # 托管 PostgreSQL / Supabase 生产库连接串（必须启用 SSL；生产机不要设置 DATABASE_URL_TEST）
 DATABASE_URL="postgresql://<USER>:<PASSWORD>@<DB_HOST>:5432/postgres?sslmode=require"
 
-# 生产独立生成两个互不相同的 64 位随机密钥（不要复用开发机密钥）：
+# 生产独立生成三个互不相同的 64 位随机密钥（不要复用开发机密钥）：
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 JWT_SECRET=<64-hex-chars-1>
 JWT_REFRESH_SECRET=<64-hex-chars-2>
+
+# 第三方凭据加密主密钥（AES-256-GCM，>= 32 字符；配置 Shippo / EasyPost / Shopify 实盘凭据前必填）：
+CREDENTIALS_ENCRYPTION_KEY=<64-hex-chars-3>
 
 # 正式开票前填写 GST/HST 税号（可选）
 # BILLING_TAX_REG_NO=123456789RT0001
@@ -116,3 +119,4 @@ bash deploy/deploy.sh down
 1. **每日数据库备份（高优先级）**：阿里云托管 Supabase 无托管 PITR，正式跑真实客户单后请按 [backup-and-restore.md](./backup-and-restore.md) 在服务器配置每日 `pg_dump` + 异地同步。
 2. **每日仓租快照**：启用仓租月结功能前，再接入外部 Cron 每日调用 `take-storage-snapshot.ts` 与 `--check-gaps --days=7` 监控（或在单实例下将 `SNAPSHOT_JOB` 改为 `on`）。
 3. **多区域仓库结构化地址**：确保生产库中所有需要本土自动计税的仓库（如加拿大/澳新示例仓）均采用 `CC/REGION/City` 结构化地址前缀（例如 `CA/ON/Toronto`、`AU/VIC/Melbourne`）。
+4. **增量数据库升级校验**：若升级已有生产库，请按序执行 `wms-backend/prisma/sql/p0_1_*.sql` 至 `p2_2_*.sql` 共 7 份幂等增量脚本；在干净测试库可直接运行 `node scripts/bootstrap-clean-db.mjs`（会自动回放全部 `prisma/sql/*.sql` 并执行 `check-schema-parity.ts` 零漂移校验）。

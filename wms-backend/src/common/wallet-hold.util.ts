@@ -47,6 +47,11 @@ export async function releaseOrderFundsHoldInTx(
 
   const custId = params.customerId ?? ord.customerId;
   if (custId) {
+    // Acquire row-level lock on Customer matching OutboundOrdersService.allocate()
+    // so concurrent allocate() / release() calls cannot overwrite frozenBalance (lost update).
+    if (typeof tx.$executeRaw === 'function') {
+      await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${custId} FOR UPDATE`;
+    }
     const cust = await tx.customer.findUnique({
       where: { id: custId },
       select: { frozenBalance: true },
