@@ -9,6 +9,9 @@ import { PrintingModule } from '../printing/printing.module';
 import { FinanceOpsModule } from '../finance-ops/finance-ops.module';
 import { OrgSystemModule } from '../org-system/org-system.module';
 import { ExportsModule } from '../exports/exports.module';
+import { IntegrationsModule } from '../integrations/integrations.module';
+import { ErpConnectorsModule } from '../erp-connectors/erp-connectors.module';
+import { VasModule } from '../vas/vas.module';
 
 @Module({
   imports: [
@@ -19,6 +22,9 @@ import { ExportsModule } from '../exports/exports.module';
     FinanceOpsModule,
     OrgSystemModule,
     ExportsModule,
+    IntegrationsModule,
+    ErpConnectorsModule,
+    VasModule,
   ],
   controllers: [PortalController],
   providers: [PortalService, CustomerPortalGuard],

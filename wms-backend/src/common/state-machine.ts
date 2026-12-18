@@ -43,7 +43,8 @@ export const RECEIVING_TRANSITIONS: TransitionMap<string> = {
 // ─── Outbound State Machine ─────────────────────────────────────────
 
 export const OUTBOUND_TRANSITIONS: TransitionMap<string> = {
-  PENDING:        ['ALLOCATED', 'CANCELLED', 'EXCEPTION'],
+  PENDING:        ['ON_HOLD_FUNDS', 'ALLOCATED', 'CANCELLED', 'EXCEPTION'],
+  ON_HOLD_FUNDS:  ['PENDING', 'ALLOCATED', 'CANCELLED'],
   ALLOCATED:      ['WAVE_ASSIGNED', 'PICKING', 'CANCELLED', 'EXCEPTION'],
   WAVE_ASSIGNED:  ['PICKING', 'ALLOCATED', 'CANCELLED', 'EXCEPTION'],  // ALLOCATED = un-assign on wave cancel
   PICKING:        ['PICKED', 'EXCEPTION'],
@@ -286,6 +287,34 @@ export const ANNOUNCEMENT_TRANSITIONS: TransitionMap<string> = {
   ARCHIVED:  ['DRAFT'],
 };
 
+// ─── P1-1: Value-Added Service (VAS) Work Order State Machine ────────
+
+export const VAS_WORK_ORDER_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:                  ['QUOTED_PENDING_CONFIRM', 'MATERIAL_FROZEN', 'CANCELLED'],
+  QUOTED_PENDING_CONFIRM: ['MATERIAL_FROZEN', 'CANCELLED'],
+  MATERIAL_FROZEN:        ['IN_PROGRESS', 'CANCELLED'],
+  IN_PROGRESS:            ['QC_REVIEW', 'CANCELLED'],
+  QC_REVIEW:              ['IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  COMPLETED:              [], // terminal
+  CANCELLED:              [], // terminal
+};
+
+// ─── P1-2: FBA LPN Container (Pallet / Transit Carton) State Machine ──
+
+export const LPN_CONTAINER_TRANSITIONS: TransitionMap<string> = {
+  IN_STORAGE: ['STAGED', 'DISPATCHED'],
+  STAGED:     ['IN_STORAGE', 'DISPATCHED'],
+  DISPATCHED: [], // terminal
+};
+
+// ─── P1-3: Carrier Bill Import Reconciliation State Machine ──────────
+
+export const CARRIER_BILL_IMPORT_TRANSITIONS: TransitionMap<string> = {
+  UPLOADED:   ['RECONCILED', 'CLOSED'],
+  RECONCILED: ['CLOSED'],
+  CLOSED:     [], // terminal
+};
+
 // ─── Status labels (operator-facing messages) ───────────────────────
 // Same wording as the status tags on the frontend list pages.
 
@@ -296,7 +325,7 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
     EXCEPTION: '异常', EXCEPTION_CLOSED: '异常已关闭',
   }],
   [OUTBOUND_TRANSITIONS, {
-    PENDING: '待分配', ALLOCATED: '已分配', WAVE_ASSIGNED: '已加波次', PICKING: '拣货中', PICKED: '拣货完成',
+    PENDING: '待分配', ON_HOLD_FUNDS: '欠费挂起', ALLOCATED: '已分配', WAVE_ASSIGNED: '已加波次', PICKING: '拣货中', PICKED: '拣货完成',
     PACKING: '打包中', PACKED: '已打包', SHIPPED: '已发货', SIGNED: '已签收', EXCEPTION: '异常', CANCELLED: '已取消',
   }],
   [WAVE_TRANSITIONS, { PENDING: '待发放', RELEASED: '已发放', COMPLETED: '已完成', CANCELLED: '已取消' }],
@@ -363,6 +392,25 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
   }],
   [ANNOUNCEMENT_TRANSITIONS, {
     DRAFT: '草稿', PUBLISHED: '已发布', ARCHIVED: '已归档',
+  }],
+  [VAS_WORK_ORDER_TRANSITIONS, {
+    DRAFT: '草稿',
+    QUOTED_PENDING_CONFIRM: '已报价待货主确认',
+    MATERIAL_FROZEN: '已锁库待作业',
+    IN_PROGRESS: '车间作业中',
+    QC_REVIEW: '待质检复核',
+    COMPLETED: '已完工入账',
+    CANCELLED: '已取消',
+  }],
+  [LPN_CONTAINER_TRANSITIONS, {
+    IN_STORAGE: '在库计租中',
+    STAGED: '已移至待发区',
+    DISPATCHED: '已签出离仓',
+  }],
+  [CARRIER_BILL_IMPORT_TRANSITIONS, {
+    UPLOADED: '已导入待核销',
+    RECONCILED: '已核销待关账',
+    CLOSED: '已核销关账',
   }],
 ]);
 

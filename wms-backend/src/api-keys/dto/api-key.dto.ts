@@ -6,6 +6,7 @@ export const ALLOWED_API_KEY_ROLES = [
   'OPERATOR',
   'CUSTOMER_SERVICE',
   'FINANCE',
+  'CUSTOMER',
 ] as const;
 
 export type AllowedApiKeyRole = (typeof ALLOWED_API_KEY_ROLES)[number];
@@ -17,13 +18,17 @@ export class CreateApiKeyDto {
   name!: string;
 
   @IsIn(ALLOWED_API_KEY_ROLES, {
-    message: '角色可选：SUPER_ADMIN / WAREHOUSE_ADMIN / OPERATOR / CUSTOMER_SERVICE / FINANCE',
+    message: '角色可选：SUPER_ADMIN / WAREHOUSE_ADMIN / OPERATOR / CUSTOMER_SERVICE / FINANCE / CUSTOMER',
   })
   role!: AllowedApiKeyRole;
 
   @IsOptional()
   @IsString()
   warehouseId?: string;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string;
 
   @IsOptional()
   @IsDateString({}, { message: '过期时间格式无效' })

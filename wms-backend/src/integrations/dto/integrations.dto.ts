@@ -19,6 +19,10 @@ export class CreateWebhookDto {
   @IsOptional()
   @IsString()
   warehouseId?: string;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string;
 }
 
 export class EnqueueOutboxDto {
@@ -40,6 +44,10 @@ export class EnqueueOutboxDto {
   @IsOptional()
   @IsString()
   warehouseId?: string;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string;
 
   @IsOptional()
   payload?: Record<string, unknown>;

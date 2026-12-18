@@ -21,6 +21,7 @@ type CustomerApiRow = {
   phone: string;
   level: 'NORMAL' | 'VIP' | 'VVIP';
   status: 'ACTIVE' | 'INACTIVE';
+  settlementType: string | null;
   billingCurrency: string;
   salesOwnerId: string | null;
   salesOwnerName: string | null;
@@ -28,6 +29,10 @@ type CustomerApiRow = {
   departmentName: string | null;
   creditLimit: number;
   balance: number;
+  frozenBalance: number;
+  availableFunds: number;
+  customDimDivisor: number | null;
+  enforcePrepaidHold: boolean;
   createdAt: string;
 };
 
@@ -96,8 +101,11 @@ export class CustomersService {
     contactName?: string;
     phone?: string;
     level?: 'NORMAL' | 'VIP' | 'VVIP';
+    settlementType?: string;
     creditLimit?: number;
     billingCurrency?: string;
+    customDimDivisor?: number | null;
+    enforcePrepaidHold?: boolean;
     salesOwnerId?: string;
     departmentId?: string;
   }) {
@@ -108,11 +116,18 @@ export class CustomersService {
           name: body.name,
           contactName: body.contactName ?? '',
           phone: body.phone ?? '',
+          settlementType: body.settlementType ?? 'prepaid',
           creditLimit: Number(body.creditLimit ?? 0),
           billingCurrency: (body.billingCurrency || 'CAD').trim().toUpperCase(),
+          customDimDivisor:
+            body.customDimDivisor !== undefined && body.customDimDivisor !== null && Number(body.customDimDivisor) > 0
+              ? Math.trunc(Number(body.customDimDivisor))
+              : null,
+          enforcePrepaidHold: body.enforcePrepaidHold ?? true,
           salesOwnerId: body.salesOwnerId || null,
           departmentId: body.departmentId || null,
           balance: 0,
+          frozenBalance: 0,
           status: 'ACTIVE',
         },
         include: {
@@ -158,8 +173,11 @@ export class CustomersService {
       contactName: string;
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
+      settlementType: string | null;
       creditLimit: number;
       billingCurrency: string;
+      customDimDivisor: number | null;
+      enforcePrepaidHold: boolean;
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,
@@ -176,8 +194,18 @@ export class CustomersService {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.contactName !== undefined ? { contactName: body.contactName } : {}),
           ...(body.phone !== undefined ? { phone: body.phone } : {}),
+          ...(body.settlementType !== undefined ? { settlementType: body.settlementType } : {}),
           ...(body.creditLimit !== undefined ? { creditLimit: Number(body.creditLimit) } : {}),
           ...(body.billingCurrency !== undefined ? { billingCurrency: body.billingCurrency.trim().toUpperCase() } : {}),
+          ...(body.customDimDivisor !== undefined
+            ? {
+                customDimDivisor:
+                  body.customDimDivisor !== null && Number(body.customDimDivisor) > 0
+                    ? Math.trunc(Number(body.customDimDivisor))
+                    : null,
+              }
+            : {}),
+          ...(body.enforcePrepaidHold !== undefined ? { enforcePrepaidHold: Boolean(body.enforcePrepaidHold) } : {}),
           ...(body.salesOwnerId !== undefined ? { salesOwnerId: body.salesOwnerId || null } : {}),
           ...(body.departmentId !== undefined ? { departmentId: body.departmentId || null } : {}),
         },
@@ -274,6 +302,7 @@ export class CustomersService {
       contactName: string | null;
       phone: string | null;
       status: CustomerStatus;
+      settlementType?: string | null;
       billingCurrency?: string | null;
       salesOwnerId?: string | null;
       salesOwner?: { id: string; name: string } | null;
@@ -281,10 +310,17 @@ export class CustomersService {
       department?: { id: string; name: string } | null;
       creditLimit: unknown;
       balance: unknown;
+      frozenBalance?: unknown;
+      customDimDivisor?: number | null;
+      enforcePrepaidHold?: boolean;
       createdAt: Date;
     },
     level?: 'NORMAL' | 'VIP' | 'VVIP',
   ): CustomerApiRow {
+    const balance = Number(row.balance ?? 0);
+    const frozenBalance = Number(row.frozenBalance ?? 0);
+    const creditLimit = Number(row.creditLimit ?? 0);
+    const availableFunds = Math.round((balance - frozenBalance + creditLimit + Number.EPSILON) * 100) / 100;
     return {
       id: row.id,
       customerCode: row.code,
@@ -293,13 +329,18 @@ export class CustomersService {
       phone: row.phone ?? '',
       level: level ?? 'NORMAL',
       status: row.status,
+      settlementType: row.settlementType ?? 'prepaid',
       billingCurrency: row.billingCurrency ?? 'CAD',
       salesOwnerId: row.salesOwnerId ?? null,
       salesOwnerName: row.salesOwner?.name ?? null,
       departmentId: row.departmentId ?? null,
       departmentName: row.department?.name ?? null,
-      creditLimit: Number(row.creditLimit),
-      balance: Number(row.balance),
+      creditLimit,
+      balance,
+      frozenBalance,
+      availableFunds,
+      customDimDivisor: row.customDimDivisor ?? null,
+      enforcePrepaidHold: row.enforcePrepaidHold ?? true,
       createdAt: this.formatDate(row.createdAt),
     };
   }

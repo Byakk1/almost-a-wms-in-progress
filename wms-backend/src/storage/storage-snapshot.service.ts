@@ -66,19 +66,51 @@ export class StorageSnapshotService {
           };
         });
         if (rows.length) await tx.inventoryDailySnapshot.createMany({ data: rows });
-        await tx.inventorySnapshotRun.update({ where: { snapshotDate }, data: { rowCount: rows.length } });
+
+        // P1-2: Also snapshot active FBA / transit LPN containers (pallets & transit cartons)
+        // so whole-pallet staging never sits rent-free in the warehouse.
+        let lpnRowCount = 0;
+        if ((tx as any).lpnContainer?.findMany && (tx as any).lpnDailySnapshot?.createMany) {
+          const containers = await (tx as any).lpnContainer.findMany({
+            where: { status: { in: ['IN_STORAGE', 'STAGED'] } },
+          });
+          const lpnRows = containers.map((c: any) => ({
+            snapshotDate,
+            lpnContainerId: c.id,
+            lpnCode: c.lpnCode,
+            containerType: c.containerType,
+            warehouseId: c.warehouseId,
+            customerId: c.customerId,
+            storageType: c.storageType || 'FBA',
+            volumeCbm: Number(c.volumeCbm ?? 0),
+            boxCount: Number(c.boxCount ?? 1),
+            ageDays: Math.max(1, dayDiff(snapshotDate, localDayUtc(c.inboundDate ?? c.createdAt, tz)) + 1),
+          }));
+          if (lpnRows.length) {
+            await (tx as any).lpnDailySnapshot.createMany({ data: lpnRows });
+            lpnRowCount = lpnRows.length;
+          }
+        }
+
+        const totalRows = rows.length + lpnRowCount;
+        await tx.inventorySnapshotRun.update({ where: { snapshotDate }, data: { rowCount: totalRows } });
         const dateStr = isoDay(snapshotDate);
         await this.opLog?.log(
           {
             entityType: 'STORAGE_SNAPSHOT',
             entityId: dateStr,
             action: 'TAKE',
-            afterData: { snapshotDate: dateStr, rowCount: rows.length },
-            description: `仓储库存日快照 ${dateStr}（${rows.length} 行）`,
+            afterData: { snapshotDate: dateStr, rowCount: totalRows, inventoryRowCount: rows.length, lpnRowCount },
+            description: `仓储库存日快照 ${dateStr}（散件 ${rows.length} 行，LPN 容器 ${lpnRowCount} 行）`,
           },
           tx,
         );
-        return { snapshotDate: dateStr, taken: true, rowCount: rows.length };
+        return {
+          snapshotDate: dateStr,
+          taken: true,
+          rowCount: totalRows,
+          ...(lpnRowCount > 0 ? { lpnRowCount } : {}),
+        };
       }, { timeout: 60000 });
     } catch (e) {
       if (!isUniqueViolation(e)) throw e;

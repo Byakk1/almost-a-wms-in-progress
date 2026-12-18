@@ -53,6 +53,7 @@ export const routePermissions: Record<string, Role[]> = {
   '/warehouse/inventory/check': OPS_CS, // stock-counts workbench (Phase B · P1-01)
   '/warehouse/inventory/transactions': OPS_CS, // audit inventory-transactions
   '/warehouse/replenishment': OPS_CS, // P2-06 replenishment
+  '/warehouse/vas': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'], // P1-1 VAS work orders
   '/warehouse/location': OPS, // locations.controller (list)
   // 中转
   '/transit/list': OPS_CS, // transit-orders.controller (list)
@@ -100,9 +101,11 @@ export const routePermissions: Record<string, Role[]> = {
   '/transit/pickups': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE'],
   '/logistics/rules': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
   '/logistics/geo': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/logistics/zone-simulator': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/settings/master-data': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE'],
-  // Phase 3 FBA Dedicated Line (M5.1-M5.4 + S12-S15)
+  // Phase 3 FBA Dedicated Line (M5.1-M5.4 + S12-S15) + P1-2 LPN Containers
   '/fba/orders': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
+  '/fba/containers': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
   '/fba/transfers': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
   '/fba/channels': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'],
   '/fba/fees': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE', 'FINANCE'],
@@ -116,6 +119,7 @@ export const routePermissions: Record<string, Role[]> = {
   '/finance/customer-pricing': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/finance/receipts': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/finance/ledger-credit': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
+  '/finance/carrier-reconcile': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/settings/departments': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'],
   '/settings/branding': ['SUPER_ADMIN'],
 };

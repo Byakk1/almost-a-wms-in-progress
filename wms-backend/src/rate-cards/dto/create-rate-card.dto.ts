@@ -1,9 +1,9 @@
 import { Type } from 'class-transformer';
 import {
-  IsArray, IsBoolean, IsDateString, IsIn, IsNotEmpty, IsNumber,
-  IsOptional, IsString, Min, ValidateNested,
+  IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsNumber,
+  IsOptional, IsString, Max, Min, ValidateNested,
 } from 'class-validator';
-import { CHARGE_UNITS, RATE_CARD_TYPES, TIER_BASES } from '../rate-card.constants';
+import { CHARGE_UNITS, RATE_CARD_ROLES, RATE_CARD_TYPES, TIER_BASES } from '../rate-card.constants';
 
 /**
  * One priced line. Two shapes share this DTO:
@@ -92,11 +92,29 @@ export class CreateRateCardDto {
   })
   type!: string;
 
+  @IsOptional()
+  @IsIn(RATE_CARD_ROLES as unknown as string[], {
+    message: `价卡角色无效，可选：${RATE_CARD_ROLES.join(' / ')}`,
+  })
+  cardRole?: string; // SELL (货主报价卡) | COST (物流商底价卡)
+
   @IsOptional() @IsString()
   carrier?: string; // SHIPPING only
 
   @IsOptional() @IsString()
   currency?: string;
+
+  @IsOptional()
+  @IsInt({ message: '体积重除数必须为正整数（dimDivisor）' })
+  @Min(100, { message: '体积重除数不能小于 100' })
+  @Max(100000, { message: '体积重除数不能大于 100000' })
+  dimDivisor?: number;
+
+  @IsOptional()
+  @IsNumber({}, { message: '免泡比阈值必须为数字（dimExemptionRatio）' })
+  @Min(1, { message: '免泡比阈值不得小于 1.0' })
+  @Max(20, { message: '免泡比阈值不得大于 20.0' })
+  dimExemptionRatio?: number;
 
   @IsOptional() @IsBoolean()
   isDefault?: boolean;

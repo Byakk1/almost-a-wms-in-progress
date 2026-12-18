@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Button,
   Descriptions,
   Divider,
   Drawer,
@@ -13,6 +14,7 @@ import {
   Space,
   Spin,
   Table,
+  Tag,
 } from 'antd';
 import request, { isStaleError } from '../../utils/request';
 import { canDoAction, useRole } from '../../router/permissions';
@@ -47,6 +49,7 @@ import {
 
 type OutboundStatus =
   | 'PENDING'
+  | 'ON_HOLD_FUNDS'
   | 'ALLOCATED'
   | 'WAVE_ASSIGNED'
   | 'PICKING'
@@ -69,6 +72,8 @@ interface OutboundOrderRow {
   carrier?: string | null;
   trackingNo?: string | null;
   fee?: string | null;
+  estimatedFreezeAmount?: string | number | null;
+  freezeCurrency?: string | null;
 }
 
 interface RowAction {
@@ -106,6 +111,10 @@ const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
     { key: 'allocate', en: 'Allocate', zh: '分配库存', endpoint: 'allocate', perm: 'outbound.allocate' },
     CANCEL,
     EXCEPTION,
+  ],
+  ON_HOLD_FUNDS: [
+    { key: 'release-hold', en: 'Verify & Release Hold', zh: '核验余额并释放', endpoint: 'release-hold', perm: 'outbound.allocate' },
+    CANCEL,
   ],
   ALLOCATED: [
     { key: 'start-picking', en: 'Start Picking', zh: '开始拣货', endpoint: 'start-picking', modal: 'pick', perm: 'outbound.pick' },
@@ -145,6 +154,7 @@ const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
 
 const STATUS_META: Record<OutboundStatus, { en: string; zh: string; tone: V4Tone }> = {
   PENDING: { en: 'Pending', zh: '待分配', tone: 'neutral' },
+  ON_HOLD_FUNDS: { en: 'Funds Hold', zh: '欠费挂起', tone: 'red' },
   ALLOCATED: { en: 'Allocated', zh: '已分配', tone: 'chart2' },
   WAVE_ASSIGNED: { en: 'Wave Assigned', zh: '已加波次', tone: 'chart2' },
   PICKING: { en: 'Picking', zh: '拣货中', tone: 'primary' },
@@ -227,6 +237,9 @@ const DETAIL_GROUPS: Array<{
       { key: 'transactionAmount', en: 'Order Amount', zh: '交易金额' },
       { key: 'transactionCurrency', en: 'Currency', zh: '交易币种' },
       { key: 'fee', en: 'Fulfillment Fee', zh: '费用' },
+      { key: 'estimatedFreezeAmount', en: 'Wallet Freeze', zh: '预估资金冻结' },
+      { key: 'freezeCurrency', en: 'Freeze Currency', zh: '冻结币种' },
+      { key: 'freezeReleasedAt', en: 'Freeze Released At', zh: '冻结释放时间' },
     ],
   },
   {
@@ -574,10 +587,10 @@ const BOARD_STAGES: Array<{
     key: 'pending',
     titleEn: 'Pending / Allocated',
     titleZh: '待分配 / 已分配',
-    subtitleEn: 'Awaiting allocation or wave release',
-    subtitleZh: '待分配库存或编入波次',
+    subtitleEn: 'Awaiting allocation, funds hold, or wave release',
+    subtitleZh: '待分配库存、欠费挂起或编入波次',
     tone: 'amber',
-    statuses: ['PENDING', 'ALLOCATED', 'WAVE_ASSIGNED'],
+    statuses: ['PENDING', 'ON_HOLD_FUNDS', 'ALLOCATED', 'WAVE_ASSIGNED'],
   },
   {
     key: 'picking',
@@ -687,13 +700,29 @@ const OutboundList: React.FC = () => {
     fetchOutbound(1, pageSize, { orderNo: '', customerName: '', status: '' }, viewMode);
   };
 
+  const [detailLabels, setDetailLabels] = useState<any[]>([]);
+  const [carrierAccounts, setCarrierAccounts] = useState<any[]>([]);
+  const [rateShopOpen, setRateShopOpen] = useState(false);
+  const [rateShopLoading, setRateShopLoading] = useState(false);
+  const [rateShopResult, setRateShopResult] = useState<any | null>(null);
+  const [selectedCarrierAccountId, setSelectedCarrierAccountId] = useState<string | undefined>(undefined);
+  const [buyingRateId, setBuyingRateId] = useState<string | null>(null);
+  const [voidingLabelId, setVoidingLabelId] = useState<string | null>(null);
+
   const openDetail = async (id: string) => {
     setDetailOpen(true);
     setDetailLoading(true);
     setDetailData(null);
+    setDetailLabels([]);
     try {
-      const res: any = await request.get(`/outbound-orders/${id}`);
+      const [res, lblRes, accRes]: any[] = await Promise.all([
+        request.get(`/outbound-orders/${id}`),
+        request.get(`/outbound-orders/${id}/labels`).catch(() => ({ data: [] })),
+        request.get('/carriers/accounts').catch(() => ({ data: [] })),
+      ]);
       setDetailData(res?.data ?? null);
+      setDetailLabels(Array.isArray(lblRes?.data) ? lblRes.data : []);
+      setCarrierAccounts(Array.isArray(accRes?.data) ? accRes.data : []);
     } catch {
       setDetailData(null);
     } finally {
@@ -701,10 +730,82 @@ const OutboundList: React.FC = () => {
     }
   };
 
+  const handleRateShop = async (orderId: string, accountId?: string) => {
+    setRateShopOpen(true);
+    setRateShopLoading(true);
+    setRateShopResult(null);
+    try {
+      const res: any = await request.post(`/carriers/orders/${orderId}/rate-shop`, {
+        carrierAccountId: accountId || undefined,
+      });
+      setRateShopResult(res?.data ?? null);
+    } catch {
+      // handled by interceptor
+    } finally {
+      setRateShopLoading(false);
+    }
+  };
+
+  const handleBuyRate = async (orderId: string, quote: any) => {
+    setBuyingRateId(quote.rateId);
+    try {
+      const res: any = await request.post(`/carriers/orders/${orderId}/buy-label`, {
+        carrierAccountId: rateShopResult?.carrierAccountId || selectedCarrierAccountId || undefined,
+        carrier: quote.carrier,
+        serviceLevel: quote.serviceLevel,
+        rateId: quote.rateId,
+        shipmentId: quote.shipmentId,
+        forceRegenerate: Boolean(detailData?.trackingNo),
+      });
+      message.success(
+        tr(
+          `Label purchased: ${res?.data?.trackingNo ?? ''} (${quote.carrier})`,
+          `面单购买成功：${res?.data?.trackingNo ?? ''}（${quote.carrier}）`,
+        ),
+      );
+      setRateShopOpen(false);
+      await openDetail(orderId);
+      reload();
+    } catch {
+      // handled by interceptor
+    } finally {
+      setBuyingRateId(null);
+    }
+  };
+
+  const handleVoidLabel = async (labelId: string, orderId: string) => {
+    setVoidingLabelId(labelId);
+    try {
+      const res: any = await request.post(`/carriers/labels/${labelId}/void`, {
+        reason: 'Manual void from outbound detail',
+      });
+      message.success(
+        tr(
+          `Label voided (${res?.data?.status ?? 'VOIDED'})`,
+          `面单作废成功（状态：${res?.data?.status ?? 'VOIDED'}）`,
+        ),
+      );
+      await openDetail(orderId);
+    } catch {
+      await openDetail(orderId);
+    } finally {
+      setVoidingLabelId(null);
+    }
+  };
+
   const runAction = async (id: string, endpoint: string) => {
     try {
-      await request.post(`/outbound-orders/${id}/${endpoint}`);
-      message.success(tr('Action completed', '操作成功'));
+      const res: any = await request.post(`/outbound-orders/${id}/${endpoint}`);
+      if (res?.data?.heldForFunds) {
+        message.warning(
+          tr(
+            `Insufficient funds (${res.data.availableFunds} < ${res.data.requiredAmount} ${res.data.currency ?? ''}) — order moved to Funds Hold`,
+            `可用资金不足（可用 ${res.data.availableFunds} < 预估 ${res.data.requiredAmount} ${res.data.currency ?? ''}），订单已自动挂起为「欠费挂起」`,
+          ),
+        );
+      } else {
+        message.success(tr('Action completed', '操作成功'));
+      }
       reload();
     } catch (err) {
       if (isStaleError(err)) reload();
@@ -1275,6 +1376,115 @@ const OutboundList: React.FC = () => {
             ))}
 
             <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="text-[13px] font-semibold text-v4-heading">
+                  {tr('Carrier Rate-Shop & Labels', '尾程比价与面单记录')}
+                </div>
+                {detailData.status !== 'CANCELLED' && (
+                  <Space size={8}>
+                    <Select
+                      size="small"
+                      allowClear
+                      style={{ width: 200 }}
+                      value={selectedCarrierAccountId}
+                      onChange={setSelectedCarrierAccountId}
+                      placeholder={tr('Auto carrier account', '自动选择打单账号')}
+                      options={carrierAccounts.map((a) => ({
+                        value: a.id,
+                        label: `${a.code} (${a.adapterType}${a.ownerType === 'CUSTOMER' ? '·BYOA' : ''})`,
+                      }))}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      onClick={() => void handleRateShop(detailData.id, selectedCarrierAccountId)}
+                    >
+                      {tr('Rate-Shop & Buy Label', '一键比价购单')}
+                    </Button>
+                  </Space>
+                )}
+              </div>
+              <Table
+                rowKey="id"
+                dataSource={detailLabels}
+                pagination={false}
+                size="small"
+                locale={{ emptyText: tr('No labels yet', '暂无面单记录') }}
+                columns={[
+                  {
+                    title: tr('Tracking / Service', '跟踪号 / 渠道'),
+                    render: (_: unknown, r: any) => (
+                      <div>
+                        <div className="v4-mono font-semibold">{r.trackingNo || r.fileName}</div>
+                        <div className="text-[11px] text-v4-muted">
+                          {r.carrier || '—'}{r.serviceLevel ? ` · ${r.serviceLevel}` : ''} · {r.format}
+                        </div>
+                      </div>
+                    ),
+                  },
+                  {
+                    title: tr('Source', '来源'),
+                    dataIndex: 'source',
+                    width: 105,
+                    render: (v: string) => <Tag color={v === 'CARRIER_API' ? 'purple' : 'default'}>{v}</Tag>,
+                  },
+                  {
+                    title: tr('Quoted Cost', '底价成本'),
+                    width: 105,
+                    render: (_: unknown, r: any) =>
+                      r.carrierQuotedCost != null ? (
+                        <span className="v4-mono">{Number(r.carrierQuotedCost).toFixed(2)} {r.costCurrency || ''}</span>
+                      ) : (
+                        '—'
+                      ),
+                  },
+                  {
+                    title: tr('Status', '状态'),
+                    dataIndex: 'status',
+                    width: 110,
+                    render: (v: string, r: any) => (
+                      <div>
+                        <Tag
+                          color={
+                            v === 'REFUNDED' || v === 'VOIDED'
+                              ? 'default'
+                              : v === 'VOID_FAILED'
+                                ? 'red'
+                                : v === 'VOID_REQUESTED'
+                                  ? 'gold'
+                                  : 'green'
+                          }
+                        >
+                          {v || 'ACTIVE'}
+                        </Tag>
+                        {r.voidError && <div className="text-[11px] text-rose-500">{r.voidError}</div>}
+                      </div>
+                    ),
+                  },
+                  {
+                    title: tr('Action', '操作'),
+                    width: 105,
+                    render: (_: unknown, r: any) =>
+                      r.source === 'CARRIER_API' &&
+                      r.externalShipmentId &&
+                      (r.status === 'ACTIVE' || r.status === 'VOID_FAILED' || !r.status) ? (
+                        <Popconfirm
+                          title={tr('Void this carrier label and request postage refund?', '确认向承运商作废该面单并申请邮资退款？')}
+                          onConfirm={() => void handleVoidLabel(r.id, detailData.id)}
+                        >
+                          <Button size="small" danger loading={voidingLabelId === r.id}>
+                            {r.status === 'VOID_FAILED' ? tr('Retry Void', '重试作废') : tr('Void', '作废')}
+                          </Button>
+                        </Popconfirm>
+                      ) : (
+                        '—'
+                      ),
+                  },
+                ]}
+              />
+            </div>
+
+            <div>
               <div className="text-[13px] font-semibold text-v4-heading mb-2">
                 {tr('Line Items', '商品明细')}
               </div>
@@ -1370,6 +1580,78 @@ const OutboundList: React.FC = () => {
 
       <CreateOrderModal open={createOpen} onClose={() => setCreateOpen(false)} onSuccess={reload} />
       <BulkImportModal open={importOpen} onClose={() => setImportOpen(false)} onSuccess={reload} />
+
+      <Modal
+        title={tr(
+          `Carrier Rate-Shop · ${detailData?.orderNo ?? ''}`,
+          `尾程实时比价 · ${detailData?.orderNo ?? ''}`,
+        )}
+        open={rateShopOpen}
+        onCancel={() => setRateShopOpen(false)}
+        footer={null}
+        width={680}
+      >
+        {rateShopLoading ? (
+          <div className="py-12 text-center">
+            <Spin />
+          </div>
+        ) : !rateShopResult ? (
+          <Empty description={tr('No rate quotes returned', '未获取到渠道报价')} />
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-[12px] text-v4-muted">
+              <Tag color="blue">{rateShopResult.adapter}</Tag>
+              <span>{tr('Account', '账号')}: <code className="v4-mono">{rateShopResult.carrierAccountCode}</code></span>
+              <Tag color={rateShopResult.ownerType === 'CUSTOMER' ? 'gold' : 'green'}>
+                {rateShopResult.ownerType === 'CUSTOMER'
+                  ? tr('BYOA Customer Account (No Freight Billed)', '货主自有账号（免收运费）')
+                  : tr('Warehouse Account', '仓主账号')}
+              </Tag>
+              <span>{tr('Parcels', '包裹数')}: {rateShopResult.parcelCount}</span>
+              <span>{tr('Customs Items', '申报品项')}: {rateShopResult.customsItemCount}</span>
+            </div>
+            <Table
+              rowKey="rateId"
+              size="small"
+              pagination={false}
+              dataSource={rateShopResult.quotes ?? []}
+              columns={[
+                { title: tr('Carrier', '承运商'), dataIndex: 'carrier', width: 110, render: (v: string) => <Tag color="purple">{v}</Tag> },
+                { title: tr('Service', '服务渠道'), dataIndex: 'serviceName' },
+                {
+                  title: tr('Est. Days', '预估时效'),
+                  dataIndex: 'estimatedDays',
+                  width: 95,
+                  render: (v: number | null) => (v != null ? `${v}d` : '—'),
+                },
+                {
+                  title: tr('Rate', '底价'),
+                  width: 115,
+                  render: (_: unknown, q: any) => (
+                    <span className="v4-mono font-semibold">
+                      {Number(q.amount).toFixed(2)} {q.currency}
+                    </span>
+                  ),
+                },
+                {
+                  title: tr('Action', '操作'),
+                  width: 115,
+                  render: (_: unknown, q: any) => (
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={buyingRateId === q.rateId}
+                      onClick={() => detailData && void handleBuyRate(detailData.id, q)}
+                    >
+                      {tr('Buy Label', '选此购单')}
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        )}
+      </Modal>
 
       {/* maskClosable off: a stray click must not close a scan session. */}
       <Modal

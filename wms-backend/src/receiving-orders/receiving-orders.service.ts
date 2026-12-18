@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { ReceivingOrderStatus } from '@prisma/client';
+import { ExceptionStatus, ReceivingOrderStatus } from '@prisma/client';
 import { assertTransition, RECEIVING_TRANSITIONS, statusLabel } from '../common/state-machine';
 import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
@@ -216,7 +216,10 @@ export class ReceivingOrdersService {
 
   // ─── Action: Receive / Scan (扫码收货) ──────────────────────────────
 
-  async receive(id: string, body: { sku: string; qty: number; locationId?: string; serialNos?: string[] }) {
+  async receive(
+    id: string,
+    body: { sku: string; qty: number; locationId?: string; serialNos?: string[]; allowOverReceipt?: boolean },
+  ) {
     const qty = Number(body.qty);
     if (!Number.isInteger(qty) || qty < 1) {
       throw new BadRequestException('收货数量必须为正整数');
@@ -261,17 +264,57 @@ export class ReceivingOrdersService {
         }
       }
 
-      // Atomic bounded increment prevents concurrent over-receipt under READ COMMITTED.
-      const itemClaimed = await tx.receivingItem.updateMany({
-        where: { id: item.id, receivedQty: { lte: item.expectedQty - qty } },
-        data: { receivedQty: { increment: qty } },
-      });
-      if (itemClaimed.count === 0) {
-        const latestItem = await tx.receivingItem.findUnique({ where: { id: item.id } });
-        const curReceived = latestItem?.receivedQty ?? item.receivedQty;
-        throw new BadRequestException(
-          `收货数量超出预期：已收 ${curReceived}，本次 ${qty}，预期 ${item.expectedQty}`,
-        );
+      let normalQty = qty;
+      let overQty = 0;
+
+      if (body.allowOverReceipt) {
+        // P1-2: Flexible over-receipt quarantine mode — never reject an ocean container at the dock.
+        // Expected units fill receivedQty; excess units split into overReceivedQty for quarantine putaway.
+        const latestItem = (await tx.receivingItem.findUnique({ where: { id: item.id } })) ?? item;
+        const remainingExpected = Math.max(0, latestItem.expectedQty - latestItem.receivedQty);
+        normalQty = Math.min(qty, remainingExpected);
+        overQty = qty - normalQty;
+
+        if (overQty > 0) {
+          await tx.receivingItem.update({
+            where: { id: item.id },
+            data: {
+              ...(normalQty > 0 ? { receivedQty: { increment: normalQty } } : {}),
+              overReceivedQty: { increment: overQty },
+            },
+          });
+        } else {
+          const itemClaimed = await tx.receivingItem.updateMany({
+            where: { id: item.id, receivedQty: { lte: item.expectedQty - qty } },
+            data: { receivedQty: { increment: qty } },
+          });
+          if (itemClaimed.count === 0) {
+            const refreshed = (await tx.receivingItem.findUnique({ where: { id: item.id } })) ?? item;
+            const rem = Math.max(0, refreshed.expectedQty - refreshed.receivedQty);
+            normalQty = Math.min(qty, rem);
+            overQty = qty - normalQty;
+            await tx.receivingItem.update({
+              where: { id: item.id },
+              data: {
+                ...(normalQty > 0 ? { receivedQty: { increment: normalQty } } : {}),
+                ...(overQty > 0 ? { overReceivedQty: { increment: overQty } } : {}),
+              },
+            });
+          }
+        }
+      } else {
+        // Atomic bounded increment prevents concurrent over-receipt under READ COMMITTED.
+        const itemClaimed = await tx.receivingItem.updateMany({
+          where: { id: item.id, receivedQty: { lte: item.expectedQty - qty } },
+          data: { receivedQty: { increment: qty } },
+        });
+        if (itemClaimed.count === 0) {
+          const latestItem = await tx.receivingItem.findUnique({ where: { id: item.id } });
+          const curReceived = latestItem?.receivedQty ?? item.receivedQty;
+          throw new BadRequestException(
+            `收货数量超出预期：已收 ${curReceived}，本次 ${qty}，预期 ${item.expectedQty}`,
+          );
+        }
       }
 
       // Conditional status claim guarantees we never advance a receipt that was already completed concurrently.
@@ -299,8 +342,15 @@ export class ReceivingOrdersService {
       await this.opLog.log({
         entityType: 'RECEIVING_ORDER', entityId: id, action: 'RECEIVE',
         beforeData: { actualQuantity: prevActualQty, status: order.status },
-        afterData: { actualQuantity: updatedOrder.actualQuantity, status: 'RECEIVING' },
-        description: `收货单 ${order.receivingNo} 扫码收货 SKU:${body.sku} x${qty}`,
+        afterData: {
+          actualQuantity: updatedOrder.actualQuantity,
+          status: 'RECEIVING',
+          ...(overQty > 0 ? { overScannedQty: overQty, overReceivedQty: updatedItem.overReceivedQty ?? 0 } : {}),
+        },
+        description:
+          overQty > 0
+            ? `收货单 ${order.receivingNo} 柔性超收扫码 SKU:${body.sku} x${qty}（正常 ${normalQty}，超收暂存 ${overQty}）`
+            : `收货单 ${order.receivingNo} 扫码收货 SKU:${body.sku} x${qty}`,
       }, tx);
 
       return {
@@ -308,6 +358,8 @@ export class ReceivingOrdersService {
         scannedSku: body.sku,
         scannedQty: qty,
         newReceivedQty: updatedItem.receivedQty,
+        overReceivedQty: updatedItem.overReceivedQty ?? 0,
+        overScannedQty: overQty,
         orderActualQty: updatedOrder.actualQuantity,
         locationId: body.locationId,
       };
@@ -327,7 +379,14 @@ export class ReceivingOrdersService {
         return await this.prisma.$transaction(async (tx) => {
           const order = await tx.receivingOrder.findUnique({
             where: { id },
-            select: { id: true, receivingNo: true, warehouseId: true, status: true },
+            select: {
+              id: true,
+              receivingNo: true,
+              warehouseId: true,
+              customerId: true,
+              storageType: true,
+              status: true,
+            },
           });
           if (!order) throw new NotFoundException('收货单不存在');
           assertWarehouseAccess(order.warehouseId);
@@ -361,8 +420,70 @@ export class ReceivingOrdersService {
           });
           let lastNo = lastTask?.taskNo ?? null;
 
-          // Auto-generate putaway tasks for each received item
+          // Auto-generate putaway tasks for each received item (and quarantine tasks for flexible over-receipts)
           const putawayTasks: any[] = [];
+          const createdExceptionCases: Array<{
+            id: string;
+            caseNo: string;
+            type: string;
+            severity: string;
+            title: string;
+          }> = [];
+          const now = new Date();
+          const hasExceptionDelegate = typeof (tx as any).exceptionCase?.create === 'function';
+          let excPrefix: string | null = null;
+          let lastExcNo: string | null = null;
+
+          const createExceptionInTx = async (payload: {
+            type: string;
+            severity: string;
+            title: string;
+            description: string;
+            productId: string;
+          }) => {
+            if (!hasExceptionDelegate) return;
+            if (excPrefix === null) {
+              if (typeof (tx as any).$executeRaw === 'function') {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('exception_case_no'))`;
+              }
+              excPrefix = dailyPrefix('EXC', now);
+              const latestExc =
+                typeof (tx as any).exceptionCase?.findFirst === 'function'
+                  ? await tx.exceptionCase.findFirst({
+                      where: { caseNo: { startsWith: excPrefix } },
+                      orderBy: { caseNo: 'desc' },
+                      select: { caseNo: true },
+                    })
+                  : null;
+              lastExcNo = latestExc?.caseNo ?? null;
+            }
+            const caseNo = nextDocNo(excPrefix, lastExcNo);
+            lastExcNo = caseNo;
+            const created = await tx.exceptionCase.create({
+              data: {
+                caseNo,
+                entityType: 'RECEIVING_ORDER',
+                entityId: order.id,
+                entityNo: order.receivingNo,
+                type: payload.type,
+                severity: payload.severity,
+                title: payload.title,
+                description: payload.description,
+                status: ExceptionStatus.OPEN,
+                warehouseId: order.warehouseId,
+                customerId: order.customerId,
+                productId: payload.productId,
+              },
+            });
+            createdExceptionCases.push({
+              id: created.id,
+              caseNo: created.caseNo,
+              type: created.type,
+              severity: created.severity,
+              title: created.title,
+            });
+          };
+
           for (const item of items) {
             if (item.receivedQty > 0) {
               const taskNo = nextDocNo(prefix, lastNo, 3);
@@ -372,6 +493,8 @@ export class ReceivingOrdersService {
                 data: {
                   taskNo,
                   receivingOrderId: order.id,
+                  sourceType: 'RECEIVING',
+                  storageType: order.storageType ?? 'DROPSHIP',
                   productId: item.productId,
                   warehouseId: order.warehouseId,
                   qty: item.receivedQty,
@@ -380,23 +503,73 @@ export class ReceivingOrdersService {
               });
               putawayTasks.push(task);
             }
+
+            const overQty = Number((item as any).overReceivedQty ?? 0);
+            if (overQty > 0) {
+              const taskNo = nextDocNo(prefix, lastNo, 3);
+              lastNo = taskNo;
+
+              const quarantineTask = await tx.putawayTask.create({
+                data: {
+                  taskNo,
+                  receivingOrderId: order.id,
+                  sourceType: 'OVER_RECEIPT_QUARANTINE',
+                  storageType: order.storageType ?? 'DROPSHIP',
+                  productId: item.productId,
+                  warehouseId: order.warehouseId,
+                  qty: overQty,
+                  status: 'PENDING',
+                },
+              });
+              putawayTasks.push(quarantineTask);
+
+              await createExceptionInTx({
+                type: 'QUANTITY_MISMATCH',
+                severity: 'MEDIUM',
+                title: `收货柔性超收暂存 ${order.receivingNo}（${item.product?.sku ?? item.productId} +${overQty}）`,
+                description: `收货单 ${order.receivingNo} 预报 ${item.expectedQty}，正常实收 ${item.receivedQty}，柔性超收暂存 ${overQty} 件（已生成待检暂存上架任务 ${taskNo}），请通知货主确认补单或退运。`,
+                productId: item.productId,
+              });
+            }
+
+            if (item.receivedQty < item.expectedQty) {
+              const shortQty = item.expectedQty - item.receivedQty;
+              await createExceptionInTx({
+                type: 'MISSING_ITEM',
+                severity: 'HIGH',
+                title: `收货少收索赔 ${order.receivingNo}（${item.product?.sku ?? item.productId} -${shortQty}）`,
+                description: `收货单 ${order.receivingNo} 预报 ${item.expectedQty}，实收 ${item.receivedQty}，短缺 ${shortQty} 件。已自动立案供客服/货主向头程物流或供应商核查索赔。`,
+                productId: item.productId,
+              });
+            }
           }
 
           // Move to PUTAWAY_PENDING and stamp immutable completedAt for billing
           const updatedOrder = await tx.receivingOrder.update({
             where: { id },
-            data: { status: 'PUTAWAY_PENDING', completedAt: new Date() },
+            data: { status: 'PUTAWAY_PENDING', completedAt: now },
           });
 
           // Audit log
           await this.opLog.log({
             entityType: 'RECEIVING_ORDER', entityId: id, action: 'COMPLETE',
             beforeData: { status: order.status },
-            afterData: { status: 'PUTAWAY_PENDING', putawayTaskCount: putawayTasks.length },
-            description: `收货单 ${order.receivingNo} 完成收货，生成 ${putawayTasks.length} 个上架任务`,
+            afterData: {
+              status: 'PUTAWAY_PENDING',
+              putawayTaskCount: putawayTasks.length,
+              exceptionCaseCount: createdExceptionCases.length,
+            },
+            description:
+              createdExceptionCases.length > 0
+                ? `收货单 ${order.receivingNo} 完成收货，生成 ${putawayTasks.length} 个上架任务，并自动立案 ${createdExceptionCases.length} 个差异异常工单`
+                : `收货单 ${order.receivingNo} 完成收货，生成 ${putawayTasks.length} 个上架任务`,
           }, tx);
 
-          return { receivingOrder: updatedOrder, createdPutawayTasks: putawayTasks };
+          return {
+            receivingOrder: updatedOrder,
+            createdPutawayTasks: putawayTasks,
+            createdExceptionCases,
+          };
         });
       } catch (e) {
         if (isUniqueViolation(e) && attempt < MAX_TRIES) continue;

@@ -217,12 +217,15 @@ export class PutawayTasksService {
         );
         const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
         const storageType = task.receivingOrder?.storageType ?? task.storageType ?? 'DROPSHIP';
+        const isOverReceiptQuarantine = task.sourceType === 'OVER_RECEIPT_QUARANTINE';
+        const targetInventoryStatus = isOverReceiptQuarantine ? 'PENDING_CHECK' : 'QUALIFIED';
         const existing = await tx.inventory.findFirst({
           where: {
             warehouseId: task.warehouseId,
             productId: task.productId,
             locationId: location.id,
             storageType,
+            ...(isOverReceiptQuarantine ? { inventoryStatus: targetInventoryStatus } : {}),
             inboundDate: { gte: dayStart, lt: dayEnd },
           },
         });
@@ -233,10 +236,15 @@ export class PutawayTasksService {
           // above: an allocation or adjustment that commits in between must survive.
           stock = await tx.inventory.update({
             where: { id: existing.id },
-            data: {
-              availableQty: { increment: qty },
-              totalQty: { increment: qty },
-            },
+            data: isOverReceiptQuarantine
+              ? {
+                  frozenQty: { increment: qty },
+                  totalQty: { increment: qty },
+                }
+              : {
+                  availableQty: { increment: qty },
+                  totalQty: { increment: qty },
+                },
           });
         } else {
           const batchNo =
@@ -249,7 +257,8 @@ export class PutawayTasksService {
               productId: task.productId,
               locationId: location.id,
               batchNo,
-              availableQty: qty,
+              availableQty: isOverReceiptQuarantine ? 0 : qty,
+              ...(isOverReceiptQuarantine ? { frozenQty: qty, inventoryStatus: targetInventoryStatus } : {}),
               totalQty: qty,
               inboundDate: effectiveInboundDate,
               storageType,
@@ -258,11 +267,14 @@ export class PutawayTasksService {
         }
 
         const isReturnToStock = (task.sourceType ?? 'RECEIVING') === 'RETURN_TO_STOCK';
-        const sourceLabel = isReturnToStock
-          ? `回库上架 出库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`
-          : `上架入库 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`;
+        const sourceLabel = isOverReceiptQuarantine
+          ? `超收暂存上架 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`
+          : isReturnToStock
+            ? `回库上架 出库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`
+            : `上架入库 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`;
 
-        // qtyBefore/qtyAfter track availableQty, as the ADJUST and FREEZE rows do.
+        // qtyBefore/qtyAfter track availableQty (or frozenQty for quarantine putaway).
+        const trackedAfter = isOverReceiptQuarantine ? stock.frozenQty : stock.availableQty;
         await this.invTx.record(
           {
             warehouseId: stock.warehouseId,
@@ -271,9 +283,9 @@ export class PutawayTasksService {
             locationId: stock.locationId,
             batchNo: stock.batchNo ?? undefined,
             type: 'PUTAWAY',
-            qtyBefore: stock.availableQty - qty,
+            qtyBefore: trackedAfter - qty,
             qtyChange: qty,
-            qtyAfter: stock.availableQty,
+            qtyAfter: trackedAfter,
             refType: 'PUTAWAY_TASK',
             refId: task.id,
             refNo: task.taskNo,

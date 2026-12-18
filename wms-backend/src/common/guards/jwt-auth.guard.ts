@@ -40,7 +40,16 @@ export class JwtAuthGuard implements CanActivate {
       const keyHash = createHash('sha256').update(apiKeyToken).digest('hex');
       const key = await this.prisma.apiKey.findUnique({
         where: { keyHash },
-        select: { id: true, name: true, role: true, warehouseId: true, isActive: true, expiresAt: true, lastUsedAt: true },
+        select: {
+          id: true,
+          name: true,
+          role: true,
+          warehouseId: true,
+          customerId: true,
+          isActive: true,
+          expiresAt: true,
+          lastUsedAt: true,
+        },
       });
       if (!key || !key.isActive) {
         throw new UnauthorizedException('API Key 无效或已停用');
@@ -69,6 +78,7 @@ export class JwtAuthGuard implements CanActivate {
         email: `apikey:${key.name}`,
         role: key.role,
         warehouseId: key.warehouseId,
+        customerId: key.customerId ?? null,
         apiKeyId: key.id,
       };
       return true;

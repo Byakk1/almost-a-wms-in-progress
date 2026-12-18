@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../prisma/prisma.service';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
 import { assertWarehouseAccess } from '../common/warehouse-scope';
+import { computeChargeableWeight } from '../billing-charges/dim-weight';
 import { CalculateFeeDto } from './dto/calculate-fee.dto';
 
 /**
@@ -51,16 +52,35 @@ export class FeeService {
     }
     const { totalWeight, totalVolume } = await this.measure(body);
 
-    const chargeableWeight = Math.max(totalWeight, totalVolume / VOLUMETRIC_DIVISOR);
+    const atDate = body.at ? new Date(body.at) : new Date();
+    const dimPolicy =
+      typeof this.rateCards.resolveDimPolicy === 'function'
+        ? await this.rateCards.resolveDimPolicy({
+            customerId: body.customerId,
+            type: 'SHIPPING',
+            carrier: body.carrier,
+            at: atDate,
+          })
+        : { dimDivisor: VOLUMETRIC_DIVISOR, dimExemptionRatio: null };
+
+    const dim = computeChargeableWeight({
+      actualWeightKg: totalWeight,
+      volumeCm3: totalVolume,
+      dimDivisor: dimPolicy.dimDivisor,
+      dimExemptionRatio: dimPolicy.dimExemptionRatio,
+    });
+    const chargeableWeight = dim.chargeableWeightKg;
     const base = {
       shippingMode: body.shippingMode ?? 'EXPRESS',
       totalWeight: round2(totalWeight),
       totalVolume: round2(totalVolume),
-      volumetricWeight: round2(totalVolume / VOLUMETRIC_DIVISOR),
+      volumetricWeight: round2(dim.volumetricWeightKg),
       chargeableWeight: round2(chargeableWeight),
+      dimDivisor: dim.dimDivisor,
+      dimExempted: dim.dimExempted,
       // Which of the two won — the single most-asked question about any freight
       // quote, and the page should not have to re-derive it.
-      chargeableBasis: totalVolume / VOLUMETRIC_DIVISOR > totalWeight ? 'VOLUMETRIC' : 'ACTUAL',
+      chargeableBasis: dim.basis,
     };
 
     if (!body.destination) {
@@ -87,7 +107,6 @@ export class FeeService {
       const q = WEIGHT_SCALED.has(probe.chargeUnit) ? await ask(chargeableWeight) : probe;
 
       // Phase 4 (M6.3): Optional live FuelSurchargeRate lookup (non-breaking additive fields)
-      const atDate = body.at ? new Date(body.at) : new Date();
       const fuelRow =
         body.carrier && this.prisma.fuelSurchargeRate?.findFirst
           ? await this.prisma.fuelSurchargeRate.findFirst({

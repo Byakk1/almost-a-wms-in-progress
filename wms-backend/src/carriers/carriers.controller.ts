@@ -1,13 +1,82 @@
-import { Body, Controller, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CarriersService } from './carriers.service';
-import { GenerateLabelDto, ImportFuelActualsDto, TrackingWebhookDto } from './dto/carriers.dto';
+import {
+  BuyLabelDto,
+  CreateCarrierAccountDto,
+  GenerateLabelDto,
+  ImportFuelActualsDto,
+  RateShopDto,
+  TrackingWebhookDto,
+  UpdateCarrierAccountDto,
+  VoidLabelDto,
+} from './dto/carriers.dto';
 import type { Actor } from '../users/users.service';
 
 @Controller('carriers')
 export class CarriersController {
   constructor(private readonly svc: CarriersService) {}
+
+  // ─── P0-2: CarrierAccount Pool Management ──────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'FINANCE')
+  @Get('accounts')
+  async listAccounts(
+    @Query('adapterType') adapterType?: string,
+    @Query('ownerType') ownerType?: string,
+    @Query('customerId') customerId?: string,
+    @Query('includeInactive') includeInactive?: string,
+  ) {
+    return ok(
+      await this.svc.listAccounts({
+        adapterType,
+        ownerType,
+        customerId,
+        includeInactive: includeInactive === 'true',
+      }),
+    );
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('accounts')
+  async createAccount(@Body() body: CreateCarrierAccountDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.createAccount(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Put('accounts/:id')
+  async updateAccount(
+    @Param('id') id: string,
+    @Body() body: UpdateCarrierAccountDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.updateAccount(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Delete('accounts/:id')
+  async deleteAccount(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.deleteAccount(id, req.user));
+  }
+
+  // ─── P0-2: Rate-Shop, BuyLabel & VoidLabel ─────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('orders/:id/rate-shop')
+  async rateShop(@Param('id') id: string, @Body() body: RateShopDto) {
+    return ok(await this.svc.rateShop(id, body));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('orders/:id/buy-label')
+  async buyLabel(
+    @Param('id') id: string,
+    @Body() body: BuyLabelDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.buyLabel(id, body, req.user));
+  }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post('orders/:id/label')
@@ -18,6 +87,18 @@ export class CarriersController {
   ) {
     return ok(await this.svc.generateLabel(id, body, req.user));
   }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('labels/:labelId/void')
+  async voidLabel(
+    @Param('labelId') labelId: string,
+    @Body() body: VoidLabelDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.voidLabel(labelId, body, req.user));
+  }
+
+  // ─── Tracking, Fuel Import & Issue Sync ────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
   @Post('tracking-webhook')

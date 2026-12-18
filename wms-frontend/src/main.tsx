@@ -124,3 +124,12 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     <ThemedAppRoot />
   </React.StrictMode>
 );
+
+// P0-4: Register lightweight native PWA Service Worker for offline PDA shell resilience
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Non-fatal in non-HTTPS/restricted browser contexts
+    });
+  });
+}

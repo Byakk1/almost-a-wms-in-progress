@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Modal, Select } from 'antd';
+import { Form, Input, InputNumber, Modal, Select, Switch } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import request from '../../utils/request';
 import { useCan } from '../../router/permissions';
@@ -28,8 +28,14 @@ interface CustomerItem {
   address?: string;
   level: 'NORMAL' | 'VIP' | 'VVIP';
   status: 'ACTIVE' | 'INACTIVE';
+  settlementType?: string | null;
+  billingCurrency?: string;
   creditLimit: number;
   balance: number;
+  frozenBalance?: number;
+  availableFunds?: number;
+  customDimDivisor?: number | null;
+  enforcePrepaidHold?: boolean;
   createdAt: string;
 }
 
@@ -88,7 +94,14 @@ const CustomerList: React.FC = () => {
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ level: 'NORMAL', status: 'ACTIVE', creditLimit: 0 });
+    form.setFieldsValue({
+      level: 'NORMAL',
+      status: 'ACTIVE',
+      settlementType: 'prepaid',
+      billingCurrency: 'CAD',
+      creditLimit: 0,
+      enforcePrepaidHold: true,
+    });
     setModalOpen(true);
   };
 
@@ -379,7 +392,13 @@ const CustomerList: React.FC = () => {
                           : 'var(--status-green)',
                     }}
                   >
-                    {Number(selectedCustomer.balance ?? 0).toFixed(2)}
+                    {Number(selectedCustomer.balance ?? 0).toFixed(2)} {selectedCustomer.billingCurrency || 'CAD'}
+                  </span>
+                </div>
+                <div className="flex justify-between text-v4-muted">
+                  <span>{tr('Frozen Hold', '在途/未出账冻结')}</span>
+                  <span className="v4-mono font-semibold text-v4-amber">
+                    {Number(selectedCustomer.frozenBalance ?? 0).toFixed(2)}
                   </span>
                 </div>
                 <div className="flex justify-between text-v4-muted">
@@ -387,6 +406,37 @@ const CustomerList: React.FC = () => {
                   <span className="v4-mono font-semibold text-v4-ink">
                     {Number(selectedCustomer.creditLimit ?? 0).toFixed(2)}
                   </span>
+                </div>
+                <div className="flex justify-between text-v4-muted">
+                  <span>{tr('Available Funds', '可用发货资金')}</span>
+                  <span
+                    className="v4-mono font-bold"
+                    style={{
+                      color:
+                        Number(selectedCustomer.availableFunds ?? 0) < 0
+                          ? 'var(--status-red)'
+                          : 'var(--status-green)',
+                    }}
+                  >
+                    {Number(
+                      selectedCustomer.availableFunds ??
+                        selectedCustomer.balance - (selectedCustomer.frozenBalance ?? 0) + selectedCustomer.creditLimit
+                    ).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-v4-muted">
+                  <span>{tr('DIM Divisor', '专属体积重除数')}</span>
+                  <span className="v4-mono font-semibold text-v4-ink">
+                    {selectedCustomer.customDimDivisor ? `/${selectedCustomer.customDimDivisor}` : tr('Card Default', '跟随价卡')}
+                  </span>
+                </div>
+                <div className="flex justify-between text-v4-muted">
+                  <span>{tr('Prepaid Hold Gate', '欠费自动挂起')}</span>
+                  <V4StatusPill
+                    label={selectedCustomer.enforcePrepaidHold === false ? tr('Off', '已关闭') : tr('On', '已启用')}
+                    tone={selectedCustomer.enforcePrepaidHold === false ? 'neutral' : 'green'}
+                    showDot={false}
+                  />
                 </div>
               </div>
 
@@ -490,6 +540,30 @@ const CustomerList: React.FC = () => {
             </Form.Item>
             <Form.Item name="creditLimit" label={tr('Credit Limit', '信用额度')}>
               <InputNumber min={0} style={{ width: '100%' }} />
+            </Form.Item>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <Form.Item name="settlementType" label={tr('Settlement', '结算方式')}>
+              <Select
+                options={[
+                  { value: 'prepaid', label: tr('Prepaid', '预付费 (Prepaid)') },
+                  { value: 'credit', label: tr('Credit', '授信月结 (Credit)') },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item
+              name="customDimDivisor"
+              label={tr('Custom DIM Divisor', '专属体积重除数')}
+              tooltip={tr('Leave empty to use rate card default (5000)', '留空则沿用价卡默认除数')}
+            >
+              <InputNumber min={100} max={100000} precision={0} style={{ width: '100%' }} placeholder="5000 / 6000" />
+            </Form.Item>
+            <Form.Item
+              name="enforcePrepaidHold"
+              label={tr('Funds Hold Gate', '欠费自动挂起')}
+              valuePropName="checked"
+            >
+              <Switch />
             </Form.Item>
           </div>
         </Form>

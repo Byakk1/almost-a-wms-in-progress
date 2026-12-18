@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import {
   IsArray,
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -64,6 +65,10 @@ export class ReceiveScanDto {
   @IsArray()
   @IsString({ each: true })
   serialNos?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  allowOverReceipt?: boolean;
 }
 
 export class ReceivingExceptionDto {

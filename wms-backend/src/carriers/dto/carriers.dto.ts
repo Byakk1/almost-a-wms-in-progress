@@ -13,11 +13,200 @@ import {
 } from 'class-validator';
 import { CONFIRMATION_CODES, type ConfirmationCode } from '../../bills/dto/bill.dto';
 
+export const CARRIER_ADAPTER_TYPES = ['SANDBOX', 'SHIPPO', 'EASYPOST'] as const;
+export const CARRIER_OWNER_TYPES = ['WAREHOUSE', 'CUSTOMER'] as const;
+export const CARRIER_LABEL_FORMATS = ['ZPL', 'PDF'] as const;
+
+export class CreateCarrierAccountDto {
+  @IsString()
+  @IsNotEmpty({ message: '账号编码不能为空' })
+  @MaxLength(48)
+  code!: string;
+
+  @IsString()
+  @IsNotEmpty({ message: '账号名称不能为空' })
+  @MaxLength(100)
+  name!: string;
+
+  @IsIn(CARRIER_ADAPTER_TYPES, { message: '适配器类型可选：SANDBOX / SHIPPO / EASYPOST' })
+  adapterType!: (typeof CARRIER_ADAPTER_TYPES)[number];
+
+  @IsOptional()
+  @IsIn(CARRIER_OWNER_TYPES, { message: '归属模式可选：WAREHOUSE / CUSTOMER' })
+  ownerType?: (typeof CARRIER_OWNER_TYPES)[number];
+
+  @IsOptional()
+  @IsString()
+  warehouseId?: string;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  carrierCode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  apiToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  externalAccountId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  apiBaseUrl?: string;
+
+  @IsOptional()
+  @IsIn(CARRIER_LABEL_FORMATS, { message: '面单格式可选：ZPL / PDF' })
+  labelFormat?: (typeof CARRIER_LABEL_FORMATS)[number];
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+}
+
+export class UpdateCarrierAccountDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  name?: string;
+
+  @IsOptional()
+  @IsIn(CARRIER_ADAPTER_TYPES)
+  adapterType?: (typeof CARRIER_ADAPTER_TYPES)[number];
+
+  @IsOptional()
+  @IsIn(CARRIER_OWNER_TYPES)
+  ownerType?: (typeof CARRIER_OWNER_TYPES)[number];
+
+  @IsOptional()
+  @IsString()
+  warehouseId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  carrierCode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  apiToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  externalAccountId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  apiBaseUrl?: string | null;
+
+  @IsOptional()
+  @IsIn(CARRIER_LABEL_FORMATS)
+  labelFormat?: (typeof CARRIER_LABEL_FORMATS)[number];
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+}
+
+export class RateShopDto {
+  @IsOptional()
+  @IsString()
+  carrierAccountId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  carrier?: string;
+}
+
+export class BuyLabelDto {
+  @IsOptional()
+  @IsString()
+  carrierAccountId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  carrier?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  serviceLevel?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  rateId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  shipmentId?: string;
+
+  @IsOptional()
+  @IsIn(CARRIER_LABEL_FORMATS)
+  labelFormat?: (typeof CARRIER_LABEL_FORMATS)[number];
+
+  @IsOptional()
+  @IsBoolean()
+  forceRegenerate?: boolean;
+}
+
+export class VoidLabelDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  reason?: string;
+}
+
 export class GenerateLabelDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
   carrier?: string;
+
+  @IsOptional()
+  @IsString()
+  carrierAccountId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  serviceLevel?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  rateId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  shipmentId?: string;
+
+  @IsOptional()
+  @IsIn(CARRIER_LABEL_FORMATS)
+  labelFormat?: (typeof CARRIER_LABEL_FORMATS)[number];
 
   @IsOptional()
   @IsBoolean()

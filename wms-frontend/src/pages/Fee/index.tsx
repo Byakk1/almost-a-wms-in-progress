@@ -10,7 +10,8 @@ import {
   InputNumber,
   Select,
 } from 'antd';
-import { CalculatorOutlined, ReloadOutlined, TruckOutlined } from '@ant-design/icons';
+import { CalculatorOutlined, ReloadOutlined, RocketOutlined, TruckOutlined } from '@ant-design/icons';
+import { useNavigate } from 'react-router-dom';
 import request from '../../utils/request';
 import { useI18n } from '../../i18n';
 import {
@@ -49,6 +50,7 @@ interface FeeRow {
 
 const FeeCalculator: React.FC = () => {
   const { tr } = useI18n();
+  const navigate = useNavigate();
   const [form] = Form.useForm();
   const [carriers, setCarriers] = useState<CarrierOpt[]>([]);
   const [customers, setCustomers] = useState<CustomerOpt[]>([]);
@@ -138,11 +140,22 @@ const FeeCalculator: React.FC = () => {
           amount: result.estimatedFee,
           note: fromCard
             ? tr(
-                `Zone ${rc?.zone} · ${result.chargeableBasis === 'VOLUMETRIC' ? 'Volumetric weight' : 'Actual weight'}`,
-                `${rc?.zone} 区 · ${result.chargeableBasis === 'VOLUMETRIC' ? '按体积重' : '按实重'}`,
+                `Zone ${rc?.zone} · ${result.chargeableBasis === 'VOLUMETRIC' ? 'Volumetric' : 'Actual'} (DIM /${result.dimDivisor ?? 5000}${result.dimExempted ? ' · Exempt' : ''})`,
+                `${rc?.zone} 区 · ${result.chargeableBasis === 'VOLUMETRIC' ? '按体积重' : '按实重'}（DIM /${result.dimDivisor ?? 5000}${result.dimExempted ? ' · 免泡按实重' : ''}）`,
               )
             : tr('Fallback placeholder rate — do not quote externally', '占位费率，不可对外报价'),
         },
+        ...(Number(result.fuelSurchargeAmount ?? 0) > 0
+          ? [
+              {
+                item: tr('Fuel Surcharge', '燃油附加费'),
+                basis: `${result.fuelSurchargePct}%`,
+                unitPrice: null,
+                amount: Number(result.fuelSurchargeAmount),
+                note: tr('Live carrier FuelSurchargeRate', '按生效中的承运商燃油费率表自动计算'),
+              },
+            ]
+          : []),
       ]
     : [];
 
@@ -188,6 +201,16 @@ const FeeCalculator: React.FC = () => {
           'Calculate shipping rates from active rate cards: postcode → zone → weight tier',
           '按已启用的运费价卡计算：邮编 → 分区 → 重量档',
         )}
+        extra={
+          <button
+            type="button"
+            onClick={() => navigate('/logistics/zone-simulator')}
+            className="v4-btn-ghost"
+          >
+            <RocketOutlined />
+            <span>{tr('Multi-Node Zone Simulator', '多仓分仓省费试算')}</span>
+          </button>
+        }
       />
 
       <Alert

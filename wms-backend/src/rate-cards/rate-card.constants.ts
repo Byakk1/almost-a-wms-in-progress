@@ -11,6 +11,10 @@
 export const RATE_CARD_TYPES = ['STORAGE', 'FULFILLMENT', 'SHIPPING', 'EXTRA'] as const;
 export type RateCardType = (typeof RATE_CARD_TYPES)[number];
 
+// ─── Card role (P0-1: dual-track SELL vs COST cards) ────────────────
+export const RATE_CARD_ROLES = ['SELL', 'COST'] as const;
+export type RateCardRole = (typeof RATE_CARD_ROLES)[number];
+
 // ─── Card lifecycle ─────────────────────────────────────────────────
 
 export const RATE_CARD_STATUSES = ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'ACTIVE', 'ARCHIVED'] as const;

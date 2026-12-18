@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Spin, Table, Tag } from 'antd';
 import request from '../../utils/request';
-import { message } from '../../utils/feedback';
+import { message, modal } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
 import {
   V4Card,
@@ -27,7 +27,7 @@ interface PortalSummary {
 const CustomerPortal: React.FC = () => {
   const { tr } = useI18n();
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'claims' | 'finance' | 'ledger'>('inventory');
+  const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'claims' | 'finance' | 'ledger' | 'webhooks' | 'mappings' | 'vas'>('inventory');
   const [summary, setSummary] = useState<PortalSummary | null>(null);
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
@@ -38,6 +38,11 @@ const CustomerPortal: React.FC = () => {
   const [paymentNotices, setPaymentNotices] = useState<any[]>([]);
   const [creditApps, setCreditApps] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
+  const [webhooks, setWebhooks] = useState<any[]>([]);
+  const [outboxEvents, setOutboxEvents] = useState<any[]>([]);
+  const [mySkuMappings, setMySkuMappings] = useState<any[]>([]);
+  const [myErpApps, setMyErpApps] = useState<any[]>([]);
+  const [myVasOrders, setMyVasOrders] = useState<any[]>([]);
   const [products, setProducts] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
   const [selectedInventoryIds, setSelectedInventoryIds] = useState<string[]>([]);
@@ -57,16 +62,23 @@ const CustomerPortal: React.FC = () => {
   const [labelOrder, setLabelOrder] = useState<any | null>(null);
   const [payOpen, setPayOpen] = useState(false);
   const [creditOpen, setCreditOpen] = useState(false);
+  const [webhookOpen, setWebhookOpen] = useState(false);
+  const [revealedWhSecret, setRevealedWhSecret] = useState<string | null>(null);
+  const [skuMapOpen, setSkuMapOpen] = useState(false);
+  const [vasModalOpen, setVasModalOpen] = useState(false);
 
   const [inboundForm] = Form.useForm();
   const [outboundForm] = Form.useForm();
   const [labelForm] = Form.useForm();
   const [payForm] = Form.useForm();
   const [creditForm] = Form.useForm();
+  const [webhookForm] = Form.useForm();
+  const [skuMapForm] = Form.useForm();
+  const [vasForm] = Form.useForm();
 
   const loadAll = useCallback(async () => {
     try {
-      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh]: any[] = await Promise.all([
+      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh, whSubs, obEv, maps, apps, vasRes]: any[] = await Promise.all([
         request.get('/portal/summary'),
         request.get('/portal/announcements').catch(() => ({ data: { items: [] } })),
         request.get('/portal/inventory', { params: { pageSize: 50 } }),
@@ -79,6 +91,11 @@ const CustomerPortal: React.FC = () => {
         request.get('/portal/transactions').catch(() => ({ data: [] })),
         request.get('/portal/products').catch(() => ({ data: [] })),
         request.get('/portal/warehouses').catch(() => ({ data: [] })),
+        request.get('/portal/webhooks').catch(() => ({ data: [] })),
+        request.get('/portal/outbox', { params: { pageSize: 30 } }).catch(() => ({ data: [] })),
+        request.get('/portal/sku-mappings').catch(() => ({ data: [] })),
+        request.get('/portal/erp-apps').catch(() => ({ data: [] })),
+        request.get('/portal/vas-orders', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
       ]);
       setSummary(s?.data ?? null);
       setAnnouncements(Array.isArray(ann?.data?.items) ? ann.data.items : []);
@@ -92,6 +109,11 @@ const CustomerPortal: React.FC = () => {
       setTransactions(Array.isArray(tx?.data) ? tx.data : []);
       setProducts(Array.isArray(prod?.data) ? prod.data : []);
       setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
+      setWebhooks(Array.isArray(whSubs?.data) ? whSubs.data : []);
+      setOutboxEvents(Array.isArray(obEv?.data) ? obEv.data : []);
+      setMySkuMappings(Array.isArray(maps?.data) ? maps.data : []);
+      setMyErpApps(Array.isArray(apps?.data) ? apps.data : []);
+      setMyVasOrders(Array.isArray(vasRes?.data) ? vasRes.data : []);
       setSelectedInventoryIds([]);
       setSelectedOrderIds([]);
       setSelectedBillIds([]);
@@ -309,6 +331,9 @@ const CustomerPortal: React.FC = () => {
               { value: 'claims', label: `${tr('Unclaimed', '认领')} (${myClaims.length})` },
               { value: 'finance', label: `${tr('Remittances & Credit', '水单与额度')} (${paymentNotices.length + creditApps.length})` },
               { value: 'ledger', label: `${tr('Ledger', '账户流水')} (${transactions.length})` },
+              { value: 'webhooks', label: `${tr('Webhooks', 'Webhook 集成')} (${webhooks.length})` },
+              { value: 'mappings', label: `${tr('SKU & Stores', 'SKU 映射与店铺')} (${mySkuMappings.length})` },
+              { value: 'vas', label: `${tr('VAS Services', '增值工单 (VAS)')} (${myVasOrders.length})` },
             ]}
           />
         </div>
@@ -586,6 +611,237 @@ const CustomerPortal: React.FC = () => {
             />
           </div>
         )}
+
+        {tab === 'webhooks' && (
+          <div className="space-y-5">
+            {revealedWhSecret && (
+              <Alert
+                type="warning"
+                showIcon
+                closable
+                onClose={() => setRevealedWhSecret(null)}
+                message={tr('Webhook Signing Secret (shown once)', 'Webhook 签名密钥（仅显示一次，请立即保存）')}
+                description={<code className="v4-mono text-[12px]">{revealedWhSecret}</code>}
+              />
+            )}
+            <div className="flex items-center justify-between">
+              <h4 className="font-semibold">{tr('My Tenant Webhook Subscriptions', '我的租户隔离 Webhook 订阅')}</h4>
+              <Button
+                type="primary"
+                onClick={() => {
+                  webhookForm.resetFields();
+                  webhookForm.setFieldsValue({ events: 'ORDER_CREATED,ORDER_LABEL_GENERATED,ORDER_SHIPPED,ORDER_CANCELLED' });
+                  setWebhookOpen(true);
+                }}
+              >
+                {tr('New Webhook', '新建 Webhook')}
+              </Button>
+            </div>
+            <Table<any>
+              rowKey="id"
+              size="small"
+              pagination={false}
+              dataSource={webhooks}
+              columns={[
+                { title: tr('Name', '名称'), dataIndex: 'name', width: 160 },
+                { title: tr('Callback URL', '回调地址'), dataIndex: 'url', render: (v) => <span className="v4-mono text-[12px] break-all">{v}</span> },
+                { title: tr('Events', '订阅事件'), dataIndex: 'events', width: 220, render: (v) => <span className="v4-mono text-[12px]">{v}</span> },
+                { title: tr('Secret Prefix', '密钥前缀'), dataIndex: 'secret', width: 130, render: (v) => <span className="v4-mono text-[12px]">{v}</span> },
+                {
+                  title: tr('Action', '操作'),
+                  width: 90,
+                  render: (_, r) => (
+                    <Button
+                      size="small"
+                      danger
+                      onClick={() =>
+                        modal.confirm({
+                          title: tr(`Delete webhook "${r.name}"?`, `确认删除 Webhook「${r.name}」？`),
+                          okButtonProps: { danger: true },
+                          onOk: async () => {
+                            await request.delete(`/portal/webhooks/${r.id}`);
+                            message.success(tr('Webhook deleted', '已删除 Webhook'));
+                            await loadAll();
+                          },
+                        })
+                      }
+                    >
+                      {tr('Delete', '删除')}
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+            <div>
+              <h4 className="mb-2 font-semibold">{tr('Recent Outbox Delivery Log (My Events Only)', '我的订单事件投递记录')}</h4>
+              <Table<any>
+                rowKey="id"
+                size="small"
+                pagination={{ pageSize: 10 }}
+                dataSource={outboxEvents}
+                columns={[
+                  { title: tr('Event', '事件类型'), dataIndex: 'eventType', width: 185, render: (v) => <Tag color="blue">{v}</Tag> },
+                  { title: tr('Entity', '单据'), width: 180, render: (_, r) => <span className="v4-mono text-[12px]">{r.entityType}/{String(r.entityId).slice(0, 10)}</span> },
+                  {
+                    title: tr('Status', '投递状态'),
+                    dataIndex: 'status',
+                    width: 120,
+                    render: (v) => <Tag color={v === 'DELIVERED' ? 'green' : v === 'DEAD_LETTER' ? 'red' : 'gold'}>{v}</Tag>,
+                  },
+                  { title: tr('Attempts', '重试次数'), width: 90, render: (_, r) => `${r.attempts}/${r.maxAttempts}` },
+                  { title: tr('Last Error', '错误信息'), dataIndex: 'lastError', render: (v) => v || '—' },
+                  { title: tr('Time', '时间'), dataIndex: 'createdAt', width: 165, render: (v) => String(v).slice(0, 19).replace('T', ' ') },
+                ]}
+              />
+            </div>
+          </div>
+        )}
+
+        {tab === 'mappings' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between">
+              <h4 className="font-semibold">{tr('My Channel SKU & Bundle Split Mappings', '我的平台 SKU 别名与组合装拆单映射')}</h4>
+              <Button
+                type="primary"
+                onClick={() => {
+                  skuMapForm.resetFields();
+                  skuMapForm.setFieldsValue({ platform: 'ALL', bundleMultiplier: 1 });
+                  setSkuMapOpen(true);
+                }}
+              >
+                {tr('Add SKU / Bundle Mapping', '新增 SKU/组合装映射')}
+              </Button>
+            </div>
+            <Table<any>
+              rowKey="id"
+              size="small"
+              pagination={false}
+              dataSource={mySkuMappings}
+              columns={[
+                { title: tr('Platform', '平台'), dataIndex: 'platform', width: 115, render: (v) => <Tag>{v}</Tag> },
+                { title: tr('Storefront / Bundle SKU', '外部 SKU / 组合装编码'), dataIndex: 'externalSkuCode', render: (v) => <code className="v4-mono font-semibold">{v}</code> },
+                { title: tr('Warehouse Physical SKU', '仓内物理商品'), render: (_, r) => `${r.productSku} · ${r.productName || ''}` },
+                { title: tr('Multiplier', '拆单倍数'), dataIndex: 'bundleMultiplier', width: 100, render: (v) => <Tag color={v > 1 ? 'gold' : 'green'}>× {v}</Tag> },
+                {
+                  title: tr('Action', '操作'),
+                  width: 90,
+                  render: (_, r) => (
+                    <Button
+                      size="small"
+                      danger
+                      onClick={() =>
+                        modal.confirm({
+                          title: tr(`Delete mapping "${r.externalSkuCode}"?`, `确认删除映射「${r.externalSkuCode}」？`),
+                          okButtonProps: { danger: true },
+                          onOk: async () => {
+                            await request.delete(`/portal/sku-mappings/${r.id}`);
+                            message.success(tr('Mapping deleted', '映射已删除'));
+                            await loadAll();
+                          },
+                        })
+                      }
+                    >
+                      {tr('Delete', '删除')}
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+            <div>
+              <h4 className="mb-2 font-semibold">{tr('Connected Stores & ERP Apps', '已绑定的独立站 / ERP 连接器')}</h4>
+              <Table<any>
+                rowKey="id"
+                size="small"
+                pagination={false}
+                dataSource={myErpApps}
+                columns={[
+                  { title: tr('Platform', '平台'), dataIndex: 'platform', width: 120, render: (v) => <Tag color="blue">{v}</Tag> },
+                  { title: tr('Shop Domain / App ID', '店铺域名 / 应用标识'), dataIndex: 'shopDomainOrAppId', render: (v) => <span className="v4-mono text-[12px]">{v}</span> },
+                  { title: tr('Warehouse', '默认发货仓'), dataIndex: 'warehouseCode', width: 120 },
+                  { title: tr('Status', '状态'), dataIndex: 'status', width: 110, render: (v) => <Tag color={v === 'ACTIVE' ? 'green' : 'red'}>{v}</Tag> },
+                  { title: tr('Last Sync', '最近同步'), dataIndex: 'lastOrderSyncAt', width: 170, render: (v) => (v ? String(v).slice(0, 19).replace('T', ' ') : '—') },
+                ]}
+              />
+            </div>
+          </div>
+        )}
+
+        {tab === 'vas' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h4 className="font-semibold">{tr('My Value-Added Service (VAS) Work Orders', '我的增值服务工单（换标 / 翻新 / 组合拆装）')}</h4>
+              <Button
+                type="primary"
+                onClick={() => {
+                  vasForm.resetFields();
+                  vasForm.setFieldsValue({ vasType: 'FNSKU_RELABEL', fromInventoryStatus: 'QUALIFIED', plannedQty: 10 });
+                  setVasModalOpen(true);
+                }}
+              >
+                {tr('Request VAS Service', '自助提 VAS 工单')}
+              </Button>
+            </div>
+            <Table<any>
+              rowKey="id"
+              size="small"
+              dataSource={myVasOrders}
+              columns={[
+                { title: tr('VAS No.', '工单号'), dataIndex: 'vasNo', width: 160, render: (v) => <span className="v4-mono font-bold">{v}</span> },
+                { title: tr('Type', '服务类型'), dataIndex: 'vasType', width: 145, render: (v) => <Tag color="purple">{v}</Tag> },
+                { title: tr('Warehouse', '仓库'), width: 105, render: (_, r) => r.warehouse?.code || '—' },
+                {
+                  title: tr('Status', '状态'),
+                  dataIndex: 'status',
+                  width: 165,
+                  render: (v) => (
+                    <Tag color={v === 'COMPLETED' ? 'green' : v === 'QUOTED_PENDING_CONFIRM' ? 'gold' : v === 'CANCELLED' ? 'red' : 'blue'}>
+                      {v}
+                    </Tag>
+                  ),
+                },
+                {
+                  title: tr('Quote / Actual Fee', '报价 / 实收'),
+                  width: 150,
+                  render: (_, r) => `${r.quotedAmount != null ? `${Number(r.quotedAmount).toFixed(2)} / ` : ''}${Number(r.actualFeeAmount ?? 0).toFixed(2)} ${r.currency}`,
+                },
+                {
+                  title: tr('Action', '操作'),
+                  width: 190,
+                  render: (_, r) => (
+                    <Space size={4}>
+                      {r.status === 'QUOTED_PENDING_CONFIRM' && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          onClick={async () => {
+                            await request.post(`/portal/vas-orders/${r.id}/confirm-quote`);
+                            message.success(tr('Quote confirmed & materials frozen', '已确认报价并锁库备料'));
+                            await loadAll();
+                          }}
+                        >
+                          {tr('Approve Quote', '确认报价')}
+                        </Button>
+                      )}
+                      {['DRAFT', 'QUOTED_PENDING_CONFIRM'].includes(r.status) && (
+                        <Button
+                          size="small"
+                          danger
+                          onClick={async () => {
+                            await request.post(`/portal/vas-orders/${r.id}/cancel`, { reason: 'Customer cancelled in Portal' });
+                            message.success(tr('VAS order cancelled', '工单已取消'));
+                            await loadAll();
+                          }}
+                        >
+                          {tr('Cancel', '取消')}
+                        </Button>
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        )}
       </V4Card>
 
       {/* Self-service Inbound Forecast */}
@@ -679,6 +935,144 @@ const CustomerPortal: React.FC = () => {
           </Form.Item>
           <Form.Item name="reason" label={tr('Business Reason', '申请说明')} rules={[{ required: true }]}>
             <Input.TextArea rows={3} placeholder="Peak season volume growth" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service Tenant Webhook */}
+      <Modal
+        title={tr('New Tenant Webhook Subscription', '自助新建租户 Webhook 订阅')}
+        open={webhookOpen}
+        onCancel={() => setWebhookOpen(false)}
+        onOk={async () => {
+          const vals = await webhookForm.validateFields();
+          const res: any = await request.post('/portal/webhooks', vals);
+          setRevealedWhSecret(res?.data?.secret ?? null);
+          message.success(tr('Webhook created', 'Webhook 创建成功'));
+          setWebhookOpen(false);
+          await loadAll();
+        }}
+      >
+        <Form form={webhookForm} layout="vertical">
+          <Form.Item name="name" label={tr('Subscription Name', '订阅名称')} rules={[{ required: true }]}>
+            <Input placeholder={tr('e.g. Shopify / ERP Fulfillment Sync', '例如 ERP 订单与发货回传')} />
+          </Form.Item>
+          <Form.Item name="url" label={tr('HTTPS Callback URL', '回调 URL（公网地址）')} rules={[{ required: true }]}>
+            <Input placeholder="https://erp.example.com/webhooks/cherry-wms" />
+          </Form.Item>
+          <Form.Item name="events" label={tr('Events (comma-separated or *)', '订阅事件（逗号分隔或 *）')}>
+            <Input placeholder="ORDER_CREATED,ORDER_LABEL_GENERATED,ORDER_SHIPPED,ORDER_CANCELLED" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service SKU / Bundle Mapping */}
+      <Modal
+        title={tr('Add Channel SKU / Bundle Mapping', '自助新增平台 SKU / 组合装映射')}
+        open={skuMapOpen}
+        onCancel={() => setSkuMapOpen(false)}
+        onOk={async () => {
+          const vals = await skuMapForm.validateFields();
+          await request.post('/portal/sku-mappings', vals);
+          message.success(tr('Mapping added', 'SKU 映射已添加'));
+          setSkuMapOpen(false);
+          await loadAll();
+        }}
+      >
+        <Form form={skuMapForm} layout="vertical">
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="platform" label={tr('Platform', '平台')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'ALL', label: 'ALL（全平台）' },
+                  { value: 'SHOPIFY', label: 'SHOPIFY' },
+                  { value: 'AMAZON', label: 'AMAZON' },
+                  { value: 'TEMU', label: 'TEMU' },
+                  { value: 'LINGXING', label: 'LINGXING' },
+                  { value: 'DIANXIAOMI', label: 'DIANXIAOMI' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="bundleMultiplier" label={tr('Multiplier', '组合倍数（两件装填 2）')} rules={[{ required: true }]}>
+              <InputNumber min={1} className="w-full" />
+            </Form.Item>
+          </div>
+          <Form.Item name="externalSkuCode" label={tr('Storefront / Bundle SKU', '外部平台 SKU / 组合装编码')} rules={[{ required: true }]}>
+            <Input placeholder="COMBO-KIT-A" />
+          </Form.Item>
+          <Form.Item name="productId" label={tr('Physical Product', '仓内物理商品')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Self-service VAS Work Order Request */}
+      <Modal
+        title={tr('Request Value-Added Service (VAS)', '自助提交增值服务工单')}
+        open={vasModalOpen}
+        onCancel={() => setVasModalOpen(false)}
+        onOk={async () => {
+          const vals = await vasForm.validateFields();
+          await request.post('/portal/vas-orders', {
+            warehouseId: vals.warehouseId,
+            vasType: vals.vasType,
+            remark: vals.remark,
+            lines: [
+              {
+                direction: 'CONSUME_SOURCE',
+                productId: vals.sourceProductId,
+                fromInventoryStatus: vals.fromInventoryStatus || 'QUALIFIED',
+                plannedQty: vals.plannedQty,
+              },
+              {
+                direction: 'PRODUCE_TARGET',
+                productId: vals.targetProductId || vals.sourceProductId,
+                newFnsku: vals.newFnsku || undefined,
+                plannedQty: vals.plannedQty,
+              },
+            ],
+          });
+          message.success(tr('VAS work order submitted', '增值服务工单已提交，等待仓库报价或审核锁库'));
+          setVasModalOpen(false);
+          await loadAll();
+        }}
+      >
+        <Form form={vasForm} layout="vertical">
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="warehouseId" label={tr('Warehouse', '所在海外仓')} rules={[{ required: true }]}>
+              <Select options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))} />
+            </Form.Item>
+            <Form.Item name="vasType" label={tr('Service Type', '服务类型')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'FNSKU_RELABEL', label: tr('FNSKU Relabel', 'FNSKU 换标') },
+                  { value: 'RMA_REFURBISH', label: tr('RMA Refurbish', '退件翻新质检') },
+                  { value: 'KITTING', label: tr('Kitting', '组合装打包') },
+                  { value: 'DEKITTING', label: tr('Dekitting', '组合拆包') },
+                  { value: 'PHOTO_INSPECT', label: tr('Photo Inspect', '拍照清点') },
+                ]}
+              />
+            </Form.Item>
+          </div>
+          <Form.Item name="sourceProductId" label={tr('Source SKU', '原商品 SKU')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))} />
+          </Form.Item>
+          <Form.Item name="targetProductId" label={tr('Target SKU (leave blank if same SKU)', '目标新 SKU（同 SKU 换标/翻新可留空）')}>
+            <Select allowClear showSearch optionFilterProp="label" options={products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))} />
+          </Form.Item>
+          <div className="grid grid-cols-3 gap-3">
+            <Form.Item name="fromInventoryStatus" label={tr('Source Status', '源库存状态')}>
+              <Select options={[{ value: 'QUALIFIED', label: tr('Qualified', '合格品') }, { value: 'DAMAGED', label: tr('Damaged', '退件残品') }]} />
+            </Form.Item>
+            <Form.Item name="plannedQty" label={tr('Quantity', '作业数量')} rules={[{ required: true }]}>
+              <InputNumber min={1} className="w-full" />
+            </Form.Item>
+            <Form.Item name="newFnsku" label={tr('New FNSKU', '新 FNSKU')}>
+              <Input placeholder="X001ABC123" />
+            </Form.Item>
+          </div>
+          <Form.Item name="remark" label={tr('Instructions', '操作说明')}>
+            <Input.TextArea rows={2} placeholder={tr('Specify label placement or inspection criteria', '填写换标位置或翻新要求')} />
           </Form.Item>
         </Form>
       </Modal>

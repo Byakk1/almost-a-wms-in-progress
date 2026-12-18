@@ -10,6 +10,7 @@ import {
   Popconfirm,
   Select,
   Space,
+  Switch,
   Table,
 } from 'antd';
 import {
@@ -306,20 +307,33 @@ const ReturnManage: React.FC = () => {
     if (!completeTarget) return;
     completeForm.setFieldsValue({
       remark: completeTarget.remark ?? undefined,
+      requireDamagedPhoto: true,
       items: (completeTarget.items ?? [])
         .filter((it: any) => it.receivedQty > 0)
-        .map((it: any) => ({
-          itemId: it.id,
-          sku: it.product?.sku,
-          productName: it.product?.name,
-          receivedQty: it.receivedQty,
-          goodQty: it.goodQty || it.damagedQty || it.scrapQty ? it.goodQty : it.receivedQty,
-          damagedQty: it.damagedQty ?? 0,
-          scrapQty: it.scrapQty ?? 0,
-          goodLocationId: it.goodLocationId ?? undefined,
-          damagedLocationId: it.damagedLocationId ?? undefined,
-          gradeNote: it.gradeNote ?? undefined,
-        })),
+        .map((it: any) => {
+          let existingUrls: string[] = [];
+          if (typeof it.photoUrlsJson === 'string' && it.photoUrlsJson.trim()) {
+            try {
+              const parsed = JSON.parse(it.photoUrlsJson);
+              if (Array.isArray(parsed)) existingUrls = parsed.map(String);
+            } catch {
+              existingUrls = [];
+            }
+          }
+          return {
+            itemId: it.id,
+            sku: it.product?.sku,
+            productName: it.product?.name,
+            receivedQty: it.receivedQty,
+            goodQty: it.goodQty || it.damagedQty || it.scrapQty ? it.goodQty : it.receivedQty,
+            damagedQty: it.damagedQty ?? 0,
+            scrapQty: it.scrapQty ?? 0,
+            goodLocationId: it.goodLocationId ?? undefined,
+            damagedLocationId: it.damagedLocationId ?? undefined,
+            gradeNote: it.gradeNote ?? undefined,
+            photoUrlsText: existingUrls.join('\n'),
+          };
+        }),
     });
   }, [completeTarget, completeForm]);
 
@@ -357,10 +371,24 @@ const ReturnManage: React.FC = () => {
           );
           return;
         }
+        const photoUrls = String(it.photoUrlsText ?? '')
+          .split(/[\n,]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (vals.requireDamagedPhoto && Number(it.damagedQty) > 0 && photoUrls.length === 0) {
+          message.error(
+            tr(
+              `SKU ${it.sku} has damaged stock — at least 1 photo URL is required`,
+              `SKU ${it.sku} 存在残品，已开启残品强制留证，请至少填写 1 张破损照片链接`
+            )
+          );
+          return;
+        }
       }
       setCompleting(true);
       await request.post(`/returns/${completeTarget.id}/complete`, {
         remark: vals.remark || undefined,
+        requireDamagedPhoto: Boolean(vals.requireDamagedPhoto),
         items: (vals.items ?? []).map((it: any) => ({
           itemId: it.itemId,
           goodQty: Number(it.goodQty ?? 0),
@@ -369,6 +397,10 @@ const ReturnManage: React.FC = () => {
           goodLocationId: it.goodLocationId || undefined,
           damagedLocationId: it.damagedLocationId || undefined,
           gradeNote: it.gradeNote || undefined,
+          photoUrls: String(it.photoUrlsText ?? '')
+            .split(/[\n,]/)
+            .map((s: string) => s.trim())
+            .filter(Boolean),
         })),
       });
       message.success(
@@ -574,6 +606,37 @@ const ReturnManage: React.FC = () => {
     { key: 'scrapQty', title: tr('Scrap', '报废'), dataIndex: 'scrapQty', align: 'right', mono: true },
     { key: 'goodLoc', title: tr('Good Bin', '良品库位'), mono: true, render: (it) => it.goodLocation?.code || '—' },
     { key: 'damagedLoc', title: tr('Damaged Bin', '残品库位'), mono: true, render: (it) => it.damagedLocation?.code || '—' },
+    {
+      key: 'photos',
+      title: tr('Evidence Photos', '留证照片'),
+      render: (it) => {
+        let urls: string[] = [];
+        if (typeof it.photoUrlsJson === 'string' && it.photoUrlsJson.trim()) {
+          try {
+            const parsed = JSON.parse(it.photoUrlsJson);
+            if (Array.isArray(parsed)) urls = parsed.map(String);
+          } catch {
+            urls = [];
+          }
+        }
+        if (urls.length === 0) return <span className="text-v4-muted">—</span>;
+        return (
+          <Space size={4} wrap>
+            {urls.map((u, idx) => (
+              <a
+                key={`${u}-${idx}`}
+                href={u}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-v4-primary underline"
+              >
+                {tr(`Photo #${idx + 1}`, `照片#${idx + 1}`)}
+              </a>
+            ))}
+          </Space>
+        );
+      },
+    },
   ];
 
   return (
@@ -892,17 +955,33 @@ const ReturnManage: React.FC = () => {
         cancelText={tr('Cancel', '取消')}
         confirmLoading={completing}
         onCancel={() => setCompleteTarget(null)}
-        width={880}
+        width={1020}
         destroyOnHidden
       >
         <Form form={completeForm} layout="vertical">
+          <div className="mb-3 flex items-center justify-between rounded-[12px] bg-v4-elevated border border-v4-border px-3 py-2">
+            <div>
+              <div className="text-[12px] font-medium text-v4-heading">
+                {tr('Require Photo Evidence for Damaged Items', '残品强制拍照留证校验')}
+              </div>
+              <div className="text-[11px] text-v4-muted">
+                {tr(
+                  'Blocks QC completion if damagedQty > 0 without at least one photo URL (eliminates claim disputes)',
+                  '开启后，残品数量 > 0 时必须上传至少 1 条照片链接，杜绝货主扯皮争议',
+                )}
+              </div>
+            </div>
+            <Form.Item name="requireDamagedPhoto" valuePropName="checked" noStyle>
+              <Switch />
+            </Form.Item>
+          </div>
           <Form.List name="items">
             {(fields) => (
               <Table
                 rowKey="name"
                 pagination={false}
                 size="small"
-                scroll={{ x: 800 }}
+                scroll={{ x: 960 }}
                 dataSource={fields}
                 columns={[
                   {
@@ -981,6 +1060,19 @@ const ReturnManage: React.FC = () => {
                             value: l.id,
                             label: `${l.code} (${l.status})`,
                           }))}
+                        />
+                      </Form.Item>
+                    ),
+                  },
+                  {
+                    title: tr('Photo URLs (comma / newline)', '留证照片 URL（换行或逗号分隔）'),
+                    width: 210,
+                    render: (_: any, field: any) => (
+                      <Form.Item name={[field.name, 'photoUrlsText']} noStyle>
+                        <Input.TextArea
+                          rows={2}
+                          placeholder="https://cdn.example.com/dmg-1.jpg"
+                          style={{ width: 195 }}
                         />
                       </Form.Item>
                     ),

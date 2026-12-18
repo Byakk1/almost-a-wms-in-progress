@@ -118,6 +118,14 @@ export class OutboundOrdersController {
     return ok(await this.svc.allocate(id));
   }
 
+  // ─── Action: P0-1 欠费挂起释放并分配 ─────────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
+  @Post('outbound-orders/:id/release-hold')
+  async releaseFundsHold(@Param('id') id: string) {
+    return ok(await this.svc.releaseFundsHold(id));
+  }
+
   // ─── Action: 开始拣货 ───────────────────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')

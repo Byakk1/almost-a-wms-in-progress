@@ -1,0 +1,19 @@
+{
+  "name": "Cherry WMS · Industrial PDA",
+  "short_name": "Cherry PDA",
+  "description": "Offline-capable cross-border 3PL warehouse handheld scanner & wave picking workbench",
+  "start_url": "/pda",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F5EFEA",
+  "theme_color": "#122E8A",
+  "icons": [
+    {
+      "src": "/vite.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

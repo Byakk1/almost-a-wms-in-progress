@@ -3,12 +3,15 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { OutboundOrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
+import { CarriersService } from '../carriers/carriers.service';
 import { releaseOrderAllocations } from '../common/return-to-stock.util';
+import { releaseOrderFundsHoldInTx } from '../common/wallet-hold.util';
 import { dailyPrefix, nextDocNo } from '../common/doc-no';
 import {
   assertTransition,
@@ -31,6 +34,7 @@ import type { Actor } from '../users/users.service';
 const ACTIVE_INTERCEPT_STATUSES = ['REQUESTED', 'LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING'];
 const PRE_SHIP_STATUSES: OutboundOrderStatus[] = [
   'PENDING',
+  'ON_HOLD_FUNDS',
   'ALLOCATED',
   'WAVE_ASSIGNED',
   'PICKING',
@@ -46,6 +50,7 @@ export class InterceptsService {
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
     private readonly invTx: InventoryTransactionService,
+    @Optional() private readonly carriers?: CarriersService,
   ) {}
 
   async list(query: { status?: string; q?: string; page?: number; pageSize?: number }) {
@@ -255,7 +260,9 @@ export class InterceptsService {
   }
 
   async complete(id: string, dto: CompleteInterceptDto, actor?: Actor) {
-    return this.prisma.$transaction(async (tx) => {
+    let voidTarget: { orderId: string; interceptNo: string } | null = null;
+
+    const txResult = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.orderIntercept.findUnique({
         where: { id },
         include: { outboundOrder: true },
@@ -352,12 +359,35 @@ export class InterceptsService {
         returnToStockQty = releaseRes.returnToStockQty;
         createdPutawayTasks = releaseRes.createdPutawayTasks;
 
-        // Release any bound serial numbers back to IN_STOCK
+        // Release any bound serial numbers back to IN_STOCK & release wallet freeze
         if (tx.productSerial) {
           await tx.productSerial.updateMany({
             where: { outboundOrderId: order.id, status: 'BOUND_OUTBOUND' },
             data: { status: 'IN_STOCK', outboundOrderId: null },
           });
+        }
+        await releaseOrderFundsHoldInTx(tx, this.opLog, {
+          orderId: order.id,
+          orderNo: order.orderNo,
+          customerId: (order as any).customerId ?? null,
+          reason: `订单拦截核销 ${existing.interceptNo}`,
+          operatorId: actor?.sub ?? undefined,
+        });
+
+        // P0-2: Stage active CARRIER_API labels for post-commit best-effort void/refund (never hold DB lock across HTTP)
+        if ((tx as any).orderLabel?.updateMany) {
+          const staged = await (tx as any).orderLabel.updateMany({
+            where: {
+              outboundOrderId: order.id,
+              source: 'CARRIER_API',
+              externalShipmentId: { not: null },
+              status: 'ACTIVE',
+            },
+            data: { status: 'VOID_REQUESTED' },
+          });
+          if (staged.count > 0) {
+            voidTarget = { orderId: order.id, interceptNo: existing.interceptNo };
+          }
         }
       }
 
@@ -390,6 +420,19 @@ export class InterceptsService {
 
       return { ...updated, returnToStockQty, createdPutawayTasks };
     });
+
+    // P0-2: Best-effort carrier label void outside DB transaction so network failure never rolls back warehouse restock.
+    let voidedLabels: Array<{ labelId: string; trackingNo: string | null; status: string; error?: string }> = [];
+    if (voidTarget && this.carriers) {
+      const target = voidTarget as { orderId: string; interceptNo: string };
+      voidedLabels = await this.carriers.voidOrderLabels(
+        target.orderId,
+        `订单拦截自动作废 ${target.interceptNo}`,
+        { sub: actor?.sub },
+      );
+    }
+
+    return { ...txResult, voidedLabels };
   }
 
   async fail(id: string, dto: CancelInterceptDto, actor?: Actor) {

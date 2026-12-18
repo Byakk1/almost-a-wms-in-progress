@@ -38,8 +38,11 @@ export class CustomersController {
       contactName?: string;
       phone?: string;
       level?: 'NORMAL' | 'VIP' | 'VVIP';
+      settlementType?: string;
       creditLimit?: number;
       billingCurrency?: string;
+      customDimDivisor?: number | null;
+      enforcePrepaidHold?: boolean;
       salesOwnerId?: string;
       departmentId?: string;
     },
@@ -63,8 +66,11 @@ export class CustomersController {
       contactName: string;
       phone: string;
       level: 'NORMAL' | 'VIP' | 'VVIP';
+      settlementType: string | null;
       creditLimit: number;
       billingCurrency: string;
+      customDimDivisor: number | null;
+      enforcePrepaidHold: boolean;
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,

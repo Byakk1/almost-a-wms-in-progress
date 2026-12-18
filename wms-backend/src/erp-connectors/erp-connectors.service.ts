@@ -1,0 +1,1003 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { OperationLogService } from '../common/operation-log.service';
+import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
+import { IntegrationsService } from '../integrations/integrations.service';
+import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
+import { isUniqueViolation } from '../common/doc-no';
+import {
+  computeBundleAvailableQty,
+  resolveChannelSkuLines,
+  type IncomingChannelLine,
+} from './sku-resolver';
+import {
+  CreateChannelSkuMappingDto,
+  CreateErpAppDto,
+  ErpCreateOrderDto,
+  ErpCreateSkuDto,
+  ResolveSkuMappingsDto,
+  UpdateErpAppDto,
+} from './dto/erp-connectors.dto';
+import { ShopifyFulfillmentService } from './shopify-fulfillment.service';
+
+const SHOPIFY_API_VERSION = '2025-01';
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+const APP_SAFE_SELECT = {
+  id: true,
+  customerId: true,
+  customer: { select: { id: true, code: true, name: true } },
+  defaultWarehouseId: true,
+  defaultWarehouse: { select: { id: true, code: true, name: true } },
+  platform: true,
+  shopDomainOrAppId: true,
+  credentialHint: true,
+  webhookSecretHint: true,
+  syncOrdersEnabled: true,
+  syncStockEnabled: true,
+  lastOrderSyncAt: true,
+  lastStockSyncAt: true,
+  lastError: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
+export interface ShopifyOrderPayload {
+  id: number | string;
+  name?: string;
+  order_number?: number | string;
+  financial_status?: string;
+  currency?: string;
+  total_price?: string | number;
+  note?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  shipping_address?: {
+    name?: string;
+    first_name?: string;
+    last_name?: string;
+    company?: string;
+    phone?: string;
+    address1?: string;
+    address2?: string;
+    city?: string;
+    province?: string;
+    province_code?: string;
+    zip?: string;
+    country?: string;
+    country_code?: string;
+  } | null;
+  shipping_lines?: Array<{ title?: string; code?: string }>;
+  line_items?: Array<{
+    sku?: string | null;
+    name?: string;
+    quantity?: number;
+    price?: string | number;
+    fulfillable_quantity?: number;
+  }>;
+}
+
+@Injectable()
+export class ErpConnectorsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly opLog: OperationLogService,
+    private readonly outboundOrders: OutboundOrdersService,
+    private readonly integrations: IntegrationsService,
+    private readonly shopifyFulfillment: ShopifyFulfillmentService,
+  ) {}
+
+  private formatApp(row: any) {
+    return {
+      ...row,
+      customerCode: row.customer?.code ?? null,
+      customerName: row.customer?.name ?? null,
+      customer: undefined,
+      warehouseCode: row.defaultWarehouse?.code ?? null,
+      warehouseName: row.defaultWarehouse?.name ?? null,
+      defaultWarehouse: undefined,
+    };
+  }
+
+  private normalizeDomain(raw: string): string {
+    return raw.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  }
+
+  // ─── 1. ErpIntegrationApp CRUD ────────────────────────────────────────
+
+  async listApps(query?: { customerId?: string; platform?: string }) {
+    const where: Record<string, unknown> = {};
+    if (query?.customerId?.trim()) where.customerId = query.customerId.trim();
+    if (query?.platform?.trim()) where.platform = query.platform.trim().toUpperCase();
+
+    const rows = await this.prisma.erpIntegrationApp.findMany({
+      where,
+      select: APP_SAFE_SELECT,
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((r) => this.formatApp(r));
+  }
+
+  async createApp(dto: CreateErpAppDto, actor?: { sub?: string }, forcedCustomerId?: string) {
+    const customerId = forcedCustomerId?.trim() || dto.customerId?.trim();
+    if (!customerId) throw new BadRequestException('必须指定归属货主 customerId');
+
+    const [customer, warehouse] = await Promise.all([
+      this.prisma.customer.findUnique({ where: { id: customerId }, select: { id: true } }),
+      this.prisma.warehouse.findUnique({ where: { id: dto.defaultWarehouseId }, select: { id: true } }),
+    ]);
+    if (!customer) throw new NotFoundException('货主不存在');
+    if (!warehouse) throw new NotFoundException('默认履约仓库不存在');
+
+    const platform = dto.platform.toUpperCase();
+    const shopDomainOrAppId =
+      platform === 'SHOPIFY' ? this.normalizeDomain(dto.shopDomainOrAppId) : dto.shopDomainOrAppId.trim();
+
+    const encryptedCredentials = dto.credentials?.trim() ? encryptSecret(dto.credentials.trim()) : null;
+    const credentialHint = dto.credentials?.trim() ? maskSecretHint(dto.credentials.trim()) : null;
+    const webhookSecretEncrypted = dto.webhookSecret?.trim()
+      ? encryptSecret(dto.webhookSecret.trim())
+      : null;
+    const webhookSecretHint = dto.webhookSecret?.trim()
+      ? maskSecretHint(dto.webhookSecret.trim())
+      : null;
+
+    try {
+      const created = await this.prisma.erpIntegrationApp.create({
+        data: {
+          customerId,
+          defaultWarehouseId: dto.defaultWarehouseId,
+          platform,
+          shopDomainOrAppId,
+          encryptedCredentials,
+          credentialHint,
+          webhookSecretEncrypted,
+          webhookSecretHint,
+          syncOrdersEnabled: dto.syncOrdersEnabled ?? true,
+          syncStockEnabled: dto.syncStockEnabled ?? true,
+          status: 'ACTIVE',
+        },
+        select: APP_SAFE_SELECT,
+      });
+
+      await this.opLog.log({
+        entityType: 'ERP_INTEGRATION_APP',
+        entityId: created.id,
+        action: 'CREATE',
+        afterData: { customerId, platform, shopDomainOrAppId, defaultWarehouseId: dto.defaultWarehouseId },
+        description: `新增外部连接器 ${platform}（${shopDomainOrAppId}）`,
+        operatorId: actor?.sub,
+      });
+
+      return this.formatApp(created);
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`该货主已绑定相同的 ${platform} 应用（${shopDomainOrAppId}）`);
+      }
+      throw err;
+    }
+  }
+
+  async updateApp(
+    id: string,
+    dto: UpdateErpAppDto,
+    actor?: { sub?: string },
+    scopedCustomerId?: string,
+  ) {
+    const existing = await this.prisma.erpIntegrationApp.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('外部连接器不存在');
+    if (scopedCustomerId && existing.customerId !== scopedCustomerId) {
+      throw new NotFoundException('外部连接器不存在');
+    }
+
+    if (dto.defaultWarehouseId) {
+      const wh = await this.prisma.warehouse.findUnique({
+        where: { id: dto.defaultWarehouseId },
+        select: { id: true },
+      });
+      if (!wh) throw new NotFoundException('默认履约仓库不存在');
+    }
+
+    const updated = await this.prisma.erpIntegrationApp.update({
+      where: { id },
+      data: {
+        ...(dto.defaultWarehouseId !== undefined ? { defaultWarehouseId: dto.defaultWarehouseId } : {}),
+        ...(dto.credentials?.trim()
+          ? {
+              encryptedCredentials: encryptSecret(dto.credentials.trim()),
+              credentialHint: maskSecretHint(dto.credentials.trim()),
+              status: dto.status ?? 'ACTIVE',
+              lastError: null,
+            }
+          : {}),
+        ...(dto.webhookSecret?.trim()
+          ? {
+              webhookSecretEncrypted: encryptSecret(dto.webhookSecret.trim()),
+              webhookSecretHint: maskSecretHint(dto.webhookSecret.trim()),
+            }
+          : {}),
+        ...(dto.syncOrdersEnabled !== undefined ? { syncOrdersEnabled: dto.syncOrdersEnabled } : {}),
+        ...(dto.syncStockEnabled !== undefined ? { syncStockEnabled: dto.syncStockEnabled } : {}),
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+      },
+      select: APP_SAFE_SELECT,
+    });
+
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: id,
+      action: 'UPDATE',
+      afterData: { status: updated.status, syncOrdersEnabled: updated.syncOrdersEnabled },
+      description: `更新外部连接器 ${updated.platform}（${updated.shopDomainOrAppId}）`,
+      operatorId: actor?.sub,
+    });
+    return this.formatApp(updated);
+  }
+
+  async deleteApp(id: string, actor?: { sub?: string }, scopedCustomerId?: string) {
+    const existing = await this.prisma.erpIntegrationApp.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('外部连接器不存在');
+    if (scopedCustomerId && existing.customerId !== scopedCustomerId) {
+      throw new NotFoundException('外部连接器不存在');
+    }
+    await this.prisma.erpIntegrationApp.delete({ where: { id } });
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: id,
+      action: 'DELETE',
+      beforeData: { platform: existing.platform, shopDomainOrAppId: existing.shopDomainOrAppId },
+      description: `删除外部连接器 ${existing.platform}（${existing.shopDomainOrAppId}）`,
+      operatorId: actor?.sub,
+    });
+    return { deleted: true, id };
+  }
+
+  // ─── 2. ChannelSkuMapping CRUD & Bundle Resolver ──────────────────────
+
+  async listSkuMappings(query?: { customerId?: string; platform?: string; externalSkuCode?: string }) {
+    const where: Record<string, unknown> = {};
+    if (query?.customerId?.trim()) where.customerId = query.customerId.trim();
+    if (query?.platform?.trim()) where.platform = query.platform.trim().toUpperCase();
+    if (query?.externalSkuCode?.trim()) {
+      where.externalSkuCode = { contains: query.externalSkuCode.trim(), mode: 'insensitive' };
+    }
+    const rows = await this.prisma.channelSkuMapping.findMany({
+      where,
+      include: {
+        customer: { select: { id: true, code: true, name: true } },
+        product: { select: { id: true, sku: true, name: true, externalSkuId: true } },
+      },
+      orderBy: [{ externalSkuCode: 'asc' }, { createdAt: 'desc' }],
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      customerId: r.customerId,
+      customerCode: r.customer?.code ?? null,
+      customerName: r.customer?.name ?? null,
+      platform: r.platform,
+      externalSkuCode: r.externalSkuCode,
+      productId: r.productId,
+      productSku: r.product?.sku ?? null,
+      productName: r.product?.name ?? null,
+      bundleMultiplier: r.bundleMultiplier,
+      createdAt: r.createdAt,
+    }));
+  }
+
+  async createSkuMapping(
+    dto: CreateChannelSkuMappingDto,
+    actor?: { sub?: string },
+    forcedCustomerId?: string,
+  ) {
+    const customerId = forcedCustomerId?.trim() || dto.customerId?.trim();
+    if (!customerId) throw new BadRequestException('必须指定归属货主 customerId');
+
+    const product = await this.prisma.product.findUnique({
+      where: { id: dto.productId },
+      select: { id: true, sku: true, customerId: true },
+    });
+    if (!product) throw new NotFoundException('仓内物理商品不存在');
+    if (product.customerId !== customerId) {
+      throw new BadRequestException('物理商品归属货主与映射货主不一致，禁止跨货主映射');
+    }
+
+    const platform = (dto.platform || 'ALL').toUpperCase();
+    const externalSkuCode = dto.externalSkuCode.trim();
+    const bundleMultiplier = Math.max(1, Number(dto.bundleMultiplier ?? 1));
+
+    try {
+      const created = await this.prisma.channelSkuMapping.create({
+        data: {
+          customerId,
+          platform,
+          externalSkuCode,
+          productId: product.id,
+          bundleMultiplier,
+        },
+        include: {
+          product: { select: { id: true, sku: true, name: true } },
+        },
+      });
+      await this.opLog.log({
+        entityType: 'CHANNEL_SKU_MAPPING',
+        entityId: created.id,
+        action: 'CREATE',
+        afterData: {
+          customerId,
+          platform,
+          externalSkuCode,
+          productSku: product.sku,
+          bundleMultiplier,
+        },
+        description: `创建 SKU 映射 [${platform}] ${externalSkuCode} -> ${product.sku} × ${bundleMultiplier}`,
+        operatorId: actor?.sub,
+      });
+      return {
+        ...created,
+        productSku: created.product?.sku ?? null,
+        productName: created.product?.name ?? null,
+        product: undefined,
+      };
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`映射 [${platform}] ${externalSkuCode} -> ${product.sku} 已存在`);
+      }
+      throw err;
+    }
+  }
+
+  async deleteSkuMapping(id: string, actor?: { sub?: string }, scopedCustomerId?: string) {
+    const existing = await this.prisma.channelSkuMapping.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('SKU 映射记录不存在');
+    if (scopedCustomerId && existing.customerId !== scopedCustomerId) {
+      throw new NotFoundException('SKU 映射记录不存在');
+    }
+    await this.prisma.channelSkuMapping.delete({ where: { id } });
+    await this.opLog.log({
+      entityType: 'CHANNEL_SKU_MAPPING',
+      entityId: id,
+      action: 'DELETE',
+      beforeData: {
+        platform: existing.platform,
+        externalSkuCode: existing.externalSkuCode,
+        productId: existing.productId,
+      },
+      description: `删除 SKU 映射 ${existing.externalSkuCode}`,
+      operatorId: actor?.sub,
+    });
+    return { deleted: true, id };
+  }
+
+  async resolveSkusForCustomer(
+    customerId: string,
+    platform: string,
+    incoming: IncomingChannelLine[],
+  ) {
+    const plat = (platform || 'ALL').trim().toUpperCase();
+    const [mappings, products] = await Promise.all([
+      this.prisma.channelSkuMapping.findMany({
+        where: {
+          customerId,
+          platform: plat === 'ALL' ? 'ALL' : { in: [plat, 'ALL'] },
+        },
+        include: { product: { select: { id: true, sku: true } } },
+      }),
+      this.prisma.product.findMany({
+        where: { customerId },
+        select: { id: true, sku: true, externalSkuId: true },
+      }),
+    ]);
+
+    return resolveChannelSkuLines({
+      platform: plat,
+      incoming,
+      mappings: mappings.map((m) => ({
+        platform: m.platform,
+        externalSkuCode: m.externalSkuCode,
+        productId: m.productId,
+        productSku: m.product.sku,
+        bundleMultiplier: m.bundleMultiplier,
+      })),
+      directProducts: products,
+    });
+  }
+
+  async previewResolve(dto: ResolveSkuMappingsDto, forcedCustomerId?: string) {
+    const customerId = forcedCustomerId?.trim() || dto.customerId?.trim();
+    if (!customerId) throw new BadRequestException('必须指定 customerId');
+    return this.resolveSkusForCustomer(
+      customerId,
+      dto.platform || 'ALL',
+      dto.items.map((i) => ({ skuCode: i.skuCode, qty: i.qty })),
+    );
+  }
+
+  // ─── 3. Open ERP Compatibility Gateway (店小秘 / 领星 / 马帮 / 妙手) ──
+
+  async erpGetShippingMethods(customerId: string) {
+    const [warehouses, products] = await Promise.all([
+      this.prisma.warehouse.findMany({
+        where: { isActive: true },
+        select: { id: true, code: true, name: true, timezone: true },
+        orderBy: { code: 'asc' },
+      }),
+      this.prisma.logisticsProduct.findMany({
+        where: { isActive: true },
+        include: { provider: { select: { code: true, name: true } } },
+        orderBy: { code: 'asc' },
+      }),
+    ]);
+
+    return {
+      customerId,
+      warehouses,
+      shippingMethods: products.map((p) => ({
+        code: p.code,
+        name: p.name,
+        carrierCode: p.provider?.code ?? null,
+        carrierName: p.provider?.name ?? null,
+        countryScope: p.countryScope,
+        maxWeightKg: p.maxWeightKg != null ? Number(p.maxWeightKg) : null,
+        maxLengthCm: p.maxLengthCm != null ? Number(p.maxLengthCm) : null,
+      })),
+    };
+  }
+
+  async erpCreateSku(customerId: string, dto: ErpCreateSkuDto, actor?: { sub?: string }) {
+    const sku = dto.sku.trim();
+    const existing = await this.prisma.product.findUnique({ where: { sku } });
+    if (existing && existing.customerId !== customerId) {
+      throw new ConflictException(`SKU ${sku} 已被其他货主占用`);
+    }
+
+    const product = existing
+      ? await this.prisma.product.update({
+          where: { id: existing.id },
+          data: {
+            name: dto.name.trim(),
+            nameEn: dto.nameEn?.trim() ?? existing.nameEn,
+            barcode: dto.barcode?.trim() ?? existing.barcode,
+            externalSkuId: dto.externalSkuCode?.trim() ?? existing.externalSkuId,
+            ...(dto.weightKg !== undefined ? { weight: dto.weightKg } : {}),
+            ...(dto.lengthCm !== undefined ? { length: dto.lengthCm } : {}),
+            ...(dto.widthCm !== undefined ? { width: dto.widthCm } : {}),
+            ...(dto.heightCm !== undefined ? { height: dto.heightCm } : {}),
+            ...(dto.hsCode !== undefined ? { hsCode: dto.hsCode.trim() || null } : {}),
+            ...(dto.originCountry !== undefined ? { originCountry: dto.originCountry.trim().toUpperCase() || null } : {}),
+            ...(dto.declaredValue !== undefined ? { declaredValue: dto.declaredValue } : {}),
+            ...(dto.currency !== undefined ? { currency: dto.currency.trim().toUpperCase() } : {}),
+          },
+        })
+      : await this.prisma.product.create({
+          data: {
+            sku,
+            name: dto.name.trim(),
+            nameZh: dto.name.trim(),
+            nameEn: dto.nameEn?.trim() || null,
+            customerId,
+            barcode: dto.barcode?.trim() || null,
+            externalSkuId: dto.externalSkuCode?.trim() || null,
+            weight: dto.weightKg ?? null,
+            length: dto.lengthCm ?? null,
+            width: dto.widthCm ?? null,
+            height: dto.heightCm ?? null,
+            hsCode: dto.hsCode?.trim() || null,
+            originCountry: dto.originCountry?.trim().toUpperCase() || null,
+            declaredValue: dto.declaredValue ?? null,
+            currency: (dto.currency?.trim() || 'USD').toUpperCase(),
+          },
+        });
+
+    // Optional auto-mapping when ERP externalSkuCode differs from physical SKU
+    const extCode = dto.externalSkuCode?.trim();
+    if (extCode && extCode.toUpperCase() !== sku.toUpperCase()) {
+      const plat = (dto.platform?.trim() || 'ALL').toUpperCase();
+      await this.prisma.channelSkuMapping.upsert({
+        where: {
+          customerId_platform_externalSkuCode_productId: {
+            customerId,
+            platform: plat,
+            externalSkuCode: extCode,
+            productId: product.id,
+          },
+        },
+        update: {},
+        create: {
+          customerId,
+          platform: plat,
+          externalSkuCode: extCode,
+          productId: product.id,
+          bundleMultiplier: 1,
+        },
+      });
+    }
+
+    await this.opLog.log({
+      entityType: 'PRODUCT',
+      entityId: product.id,
+      action: existing ? 'ERP_UPDATE_SKU' : 'ERP_CREATE_SKU',
+      afterData: { sku: product.sku, customerId, externalSkuCode: extCode ?? null },
+      description: `开放 ERP 网关${existing ? '更新' : '建档'} SKU ${product.sku}`,
+      operatorId: actor?.sub,
+    });
+
+    return {
+      created: !existing,
+      productId: product.id,
+      sku: product.sku,
+      externalSkuId: product.externalSkuId,
+      name: product.name,
+    };
+  }
+
+  async erpGetInventory(
+    customerId: string,
+    query?: { warehouseCode?: string; sku?: string; platform?: string },
+  ) {
+    let warehouseIdFilter: string | undefined;
+    if (query?.warehouseCode?.trim()) {
+      const wh = await this.prisma.warehouse.findUnique({
+        where: { code: query.warehouseCode.trim() },
+        select: { id: true },
+      });
+      if (!wh) throw new NotFoundException(`仓库编码 ${query.warehouseCode} 不存在`);
+      warehouseIdFilter = wh.id;
+    }
+
+    const invRows = await this.prisma.inventory.findMany({
+      where: {
+        customerId,
+        ...(warehouseIdFilter ? { warehouseId: warehouseIdFilter } : {}),
+      },
+      include: {
+        warehouse: { select: { id: true, code: true, name: true } },
+        product: { select: { id: true, sku: true, name: true, externalSkuId: true } },
+      },
+    });
+
+    // Aggregate physical inventory by (warehouseId, productId)
+    type AggRow = {
+      warehouseId: string;
+      warehouseCode: string;
+      productId: string;
+      sku: string;
+      externalSkuId: string | null;
+      productName: string;
+      availableQty: number;
+      frozenQty: number;
+      totalQty: number;
+    };
+    const aggMap = new Map<string, AggRow>();
+    const availByWhProd = new Map<string, Map<string, number>>();
+
+    for (const r of invRows) {
+      const key = `${r.warehouseId}::${r.productId}`;
+      const cur = aggMap.get(key) ?? {
+        warehouseId: r.warehouseId,
+        warehouseCode: r.warehouse.code,
+        productId: r.productId,
+        sku: r.product.sku,
+        externalSkuId: r.product.externalSkuId,
+        productName: r.product.name,
+        availableQty: 0,
+        frozenQty: 0,
+        totalQty: 0,
+      };
+      cur.availableQty += Number(r.availableQty);
+      cur.frozenQty += Number(r.frozenQty);
+      cur.totalQty += Number(r.totalQty);
+      aggMap.set(key, cur);
+
+      let prodMap = availByWhProd.get(r.warehouse.code);
+      if (!prodMap) {
+        prodMap = new Map<string, number>();
+        availByWhProd.set(r.warehouse.code, prodMap);
+      }
+      prodMap.set(r.productId, (prodMap.get(r.productId) ?? 0) + Number(r.availableQty));
+    }
+
+    const skuFilter = query?.sku?.trim().toUpperCase();
+    const physicalStock = Array.from(aggMap.values()).filter(
+      (r) =>
+        !skuFilter ||
+        r.sku.toUpperCase() === skuFilter ||
+        (r.externalSkuId && r.externalSkuId.toUpperCase() === skuFilter),
+    );
+
+    // Compute fulfillable sets for mapped external / bundle SKUs
+    const mappings = await this.prisma.channelSkuMapping.findMany({
+      where: {
+        customerId,
+        ...(query?.platform?.trim()
+          ? { platform: { in: [query.platform.trim().toUpperCase(), 'ALL'] } }
+          : {}),
+      },
+      include: { product: { select: { sku: true } } },
+    });
+
+    const groupedBundles = new Map<string, typeof mappings>();
+    for (const m of mappings) {
+      const k = `${m.platform}::${m.externalSkuCode}`;
+      const list = groupedBundles.get(k) ?? [];
+      list.push(m);
+      groupedBundles.set(k, list);
+    }
+
+    const mappedBundles: Array<{
+      platform: string;
+      externalSkuCode: string;
+      warehouseCode: string;
+      availableSets: number;
+      components: Array<{ productSku: string; multiplier: number }>;
+    }> = [];
+
+    for (const [, rules] of groupedBundles.entries()) {
+      const first = rules[0];
+      if (skuFilter && first.externalSkuCode.toUpperCase() !== skuFilter) continue;
+      for (const [whCode, prodAvailMap] of availByWhProd.entries()) {
+        mappedBundles.push({
+          platform: first.platform,
+          externalSkuCode: first.externalSkuCode,
+          warehouseCode: whCode,
+          availableSets: computeBundleAvailableQty(rules, prodAvailMap),
+          components: rules.map((r) => ({ productSku: r.product.sku, multiplier: r.bundleMultiplier })),
+        });
+      }
+    }
+
+    return {
+      customerId,
+      physicalStock,
+      mappedBundles,
+    };
+  }
+
+  private async resolveWarehouseForErp(
+    customerId: string,
+    warehouseId?: string,
+    warehouseCode?: string,
+    platform?: string,
+  ): Promise<string> {
+    if (warehouseId?.trim()) {
+      const wh = await this.prisma.warehouse.findUnique({ where: { id: warehouseId.trim() }, select: { id: true } });
+      if (!wh) throw new NotFoundException('指定仓库不存在');
+      return wh.id;
+    }
+    if (warehouseCode?.trim()) {
+      const wh = await this.prisma.warehouse.findUnique({ where: { code: warehouseCode.trim() }, select: { id: true } });
+      if (!wh) throw new NotFoundException(`仓库编码 ${warehouseCode} 不存在`);
+      return wh.id;
+    }
+    const app = await this.prisma.erpIntegrationApp.findFirst({
+      where: {
+        customerId,
+        status: 'ACTIVE',
+        ...(platform ? { platform: platform.toUpperCase() } : {}),
+      },
+      select: { defaultWarehouseId: true },
+    });
+    if (app?.defaultWarehouseId) return app.defaultWarehouseId;
+
+    const firstWh = await this.prisma.warehouse.findFirst({
+      where: { isActive: true },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (!firstWh) throw new BadRequestException('未指定发货仓库且系统无可用活跃仓库');
+    return firstWh.id;
+  }
+
+  async erpCreateOrder(customerId: string, dto: ErpCreateOrderDto, actor?: { sub?: string }) {
+    const platform = (dto.platform?.trim() || 'CUSTOM_ERP').toUpperCase();
+    const referenceNo = dto.referenceNo.trim();
+    const platformRef = dto.platformOrderNo?.trim() || referenceNo;
+
+    // Idempotency guard: prevent duplicate outbound orders on ERP retries
+    const existing = await this.prisma.outboundOrder.findFirst({
+      where: {
+        customerId,
+        OR: [{ customerRef: referenceNo }, { platformRef }],
+        status: { not: 'CANCELLED' },
+      },
+      select: { id: true, orderNo: true, status: true, trackingNo: true, carrier: true },
+    });
+    if (existing) {
+      return {
+        duplicate: true,
+        orderId: existing.id,
+        orderNo: existing.orderNo,
+        status: existing.status,
+        carrier: existing.carrier,
+        trackingNo: existing.trackingNo,
+      };
+    }
+
+    const resolved = await this.resolveSkusForCustomer(
+      customerId,
+      platform,
+      dto.items.map((it) => ({
+        skuCode: it.skuCode,
+        qty: it.qty,
+        declaredValue: it.declaredValue,
+        currency: it.currency,
+      })),
+    );
+    if (resolved.unresolvedSkus.length > 0) {
+      throw new BadRequestException(
+        `以下外部 SKU 未找到对应仓内商品或 ChannelSkuMapping 映射：${resolved.unresolvedSkus.join(', ')}`,
+      );
+    }
+
+    const warehouseId = await this.resolveWarehouseForErp(
+      customerId,
+      dto.warehouseId,
+      dto.warehouseCode,
+      platform,
+    );
+
+    const created = await this.outboundOrders.create({
+      customerId,
+      warehouseId,
+      customerRef: referenceNo,
+      platformRef,
+      platformCode: platform,
+      orderSource: `ERP_${platform}`,
+      carrier: dto.shippingMethod?.trim() || undefined,
+      serviceName: dto.shippingMethod?.trim() || undefined,
+      recipientName: dto.recipientName.trim(),
+      recipientCompany: dto.recipientCompany?.trim() || undefined,
+      recipientPhone: dto.recipientPhone?.trim() || undefined,
+      recipientEmail: dto.recipientEmail?.trim() || undefined,
+      recipientCountry: dto.recipientCountry.trim().toUpperCase(),
+      recipientProvince: dto.recipientProvince?.trim() || undefined,
+      recipientCity: dto.recipientCity?.trim() || undefined,
+      recipientZip: dto.recipientZip?.trim() || undefined,
+      recipientAddress1: dto.recipientAddress1.trim(),
+      recipientAddress2: dto.recipientAddress2?.trim() || undefined,
+      remark: dto.remark?.trim() || undefined,
+      creator: actor?.sub || `erp:${platform}`,
+      items: resolved.lines.map((l) => ({
+        productId: l.productId,
+        requiredQty: l.requiredQty,
+        ...(l.declaredValue !== undefined ? { declaredValue: l.declaredValue } : {}),
+        ...(l.currency ? { currency: l.currency } : {}),
+      })),
+    });
+
+    return {
+      duplicate: false,
+      orderId: created.id,
+      orderNo: created.orderNo,
+      status: created.status,
+      resolvedLines: resolved.lines,
+    };
+  }
+
+  async erpCancelOrder(customerId: string, refOrId: string) {
+    const key = refOrId.trim();
+    const order = await this.prisma.outboundOrder.findFirst({
+      where: {
+        customerId,
+        OR: [{ id: key }, { orderNo: key }, { customerRef: key }, { platformRef: key }],
+      },
+      select: { id: true, orderNo: true, status: true },
+    });
+    if (!order) {
+      throw new NotFoundException(`未找到单号为 ${key} 的本货主出库单`);
+    }
+    if (order.status === 'CANCELLED') {
+      return { orderId: order.id, orderNo: order.orderNo, status: 'CANCELLED', alreadyCancelled: true };
+    }
+    const cancelled = await this.outboundOrders.cancel(order.id);
+    return { orderId: cancelled.id, orderNo: cancelled.orderNo, status: cancelled.status };
+  }
+
+  // ─── 4. Shopify Direct Connector (HMAC Webhook + Order Pull + Push) ───
+
+  verifyShopifyHmac(rawBody: Buffer | string, hmacHeader: string | undefined, secret: string): boolean {
+    if (!hmacHeader?.trim() || !secret.trim()) return false;
+    const expected = createHmac('sha256', secret.trim())
+      .update(typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody)
+      .digest('base64');
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(hmacHeader.trim(), 'utf8');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private async ingestShopifyOrder(
+    app: { id: string; customerId: string; defaultWarehouseId: string; shopDomainOrAppId: string },
+    order: ShopifyOrderPayload,
+    sourceLabel: string,
+  ) {
+    const shopifyOrderId = String(order.id ?? '').trim();
+    if (!shopifyOrderId) throw new BadRequestException('Shopify 订单缺少 id');
+
+    const lineItems = (order.line_items ?? []).filter((li) => li.sku && Number(li.quantity ?? 0) > 0);
+    if (lineItems.length === 0) {
+      return { skipped: true, reason: 'Shopify 订单无有效带 SKU 的商品行', shopifyOrderId };
+    }
+
+    const addr = order.shipping_address ?? {};
+    const recipientName =
+      addr.name?.trim() ||
+      [addr.first_name, addr.last_name].filter(Boolean).join(' ').trim() ||
+      'Shopify Customer';
+
+    const shippingMethod = order.shipping_lines?.[0]?.title || order.shipping_lines?.[0]?.code || undefined;
+
+    const res = await this.erpCreateOrder(
+      app.customerId,
+      {
+        referenceNo: (order.name || `SH-${shopifyOrderId}`).trim(),
+        platform: 'SHOPIFY',
+        platformOrderNo: shopifyOrderId,
+        warehouseId: app.defaultWarehouseId,
+        shippingMethod,
+        recipientName,
+        recipientCompany: addr.company || undefined,
+        recipientPhone: addr.phone || order.phone || undefined,
+        recipientEmail: order.email || undefined,
+        recipientCountry: (addr.country_code || addr.country || 'US').slice(0, 2).toUpperCase(),
+        recipientProvince: addr.province_code || addr.province || undefined,
+        recipientCity: addr.city || undefined,
+        recipientZip: addr.zip || undefined,
+        recipientAddress1: addr.address1 || 'N/A',
+        recipientAddress2: addr.address2 || undefined,
+        remark: order.note || `Shopify ${app.shopDomainOrAppId} (${sourceLabel})`,
+        items: lineItems.map((li) => ({
+          skuCode: String(li.sku).trim(),
+          qty: Math.max(1, Number(li.fulfillable_quantity ?? li.quantity ?? 1)),
+          declaredValue: li.price != null ? Number(li.price) : undefined,
+          currency: order.currency || 'USD',
+        })),
+      },
+      { sub: `shopify:${app.shopDomainOrAppId}` },
+    );
+
+    return { skipped: false, shopifyOrderId, ...res };
+  }
+
+  async handleShopifyOrdersPaidWebhook(params: {
+    shopDomain?: string;
+    hmacHeader?: string;
+    rawBody: Buffer | string;
+    payload: ShopifyOrderPayload;
+  }) {
+    const domain = params.shopDomain ? this.normalizeDomain(params.shopDomain) : '';
+    if (!domain) {
+      throw new UnauthorizedException('缺少 X-Shopify-Shop-Domain 请求头');
+    }
+
+    const app = await this.prisma.erpIntegrationApp.findFirst({
+      where: {
+        platform: 'SHOPIFY',
+        shopDomainOrAppId: domain,
+        status: 'ACTIVE',
+      },
+    });
+    if (!app) {
+      throw new NotFoundException(`未找到已启用的 Shopify 店铺连接器：${domain}`);
+    }
+    if (!app.webhookSecretEncrypted) {
+      throw new UnauthorizedException('该 Shopify 店铺尚未配置 webhookSecret，拒绝未经验签的回调');
+    }
+
+    const secret = decryptSecret(app.webhookSecretEncrypted);
+    const valid = this.verifyShopifyHmac(params.rawBody, params.hmacHeader, secret);
+    if (!valid) {
+      throw new UnauthorizedException('Shopify Webhook HMAC-SHA256 验签失败');
+    }
+
+    if (!app.syncOrdersEnabled) {
+      return { accepted: true, skipped: true, reason: 'syncOrdersEnabled=false' };
+    }
+
+    const ingested = await this.ingestShopifyOrder(app, params.payload, 'WEBHOOK');
+    await this.prisma.erpIntegrationApp.update({
+      where: { id: app.id },
+      data: { lastOrderSyncAt: new Date(), lastError: null },
+    });
+
+    return { accepted: true, shopDomain: domain, ...ingested };
+  }
+
+  async pullShopifyOrders(appId: string, actor?: { sub?: string }) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
+    if (!app) throw new NotFoundException('外部连接器不存在');
+    if (app.platform !== 'SHOPIFY') {
+      throw new BadRequestException('当前仅 SHOPIFY 连接器支持主动拉单，国内 ERP 请使用 /api/v1/open/erp/* 推送网关');
+    }
+    if (!app.encryptedCredentials) {
+      throw new BadRequestException('该 Shopify 店铺未配置 Admin API Access Token');
+    }
+
+    const accessToken = decryptSecret(app.encryptedCredentials);
+    const domain = this.normalizeDomain(app.shopDomainOrAppId);
+    const url = `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/orders.json?status=open&financial_status=paid&fulfillment_status=unfulfilled&limit=50`;
+
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'X-Shopify-Access-Token': accessToken,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+
+    if (resp.status === 401 || resp.status === 403) {
+      await this.prisma.erpIntegrationApp.update({
+        where: { id: app.id },
+        data: { status: 'AUTH_EXPIRED', lastError: `Shopify HTTP ${resp.status} during order pull` },
+      });
+      throw new BadRequestException(`Shopify 授权已失效 (HTTP ${resp.status})，请更新 Access Token`);
+    }
+    if (!resp.ok) {
+      const errText = (await resp.text()).slice(0, 240);
+      await this.prisma.erpIntegrationApp.update({
+        where: { id: app.id },
+        data: { lastError: `HTTP ${resp.status}: ${errText}` },
+      });
+      throw new BadRequestException(`拉取 Shopify 订单失败 (HTTP ${resp.status}): ${errText}`);
+    }
+
+    const json = (await resp.json()) as { orders?: ShopifyOrderPayload[] };
+    const orders = json.orders ?? [];
+    const results: Array<Record<string, unknown>> = [];
+    let createdCount = 0;
+    let duplicateCount = 0;
+    let failedCount = 0;
+
+    for (const o of orders) {
+      try {
+        const r = await this.ingestShopifyOrder(app, o, 'PULL');
+        if ((r as any).duplicate) duplicateCount += 1;
+        else if (!(r as any).skipped) createdCount += 1;
+        results.push(r);
+      } catch (err) {
+        failedCount += 1;
+        results.push({
+          shopifyOrderId: String(o.id ?? ''),
+          name: o.name ?? null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    await this.prisma.erpIntegrationApp.update({
+      where: { id: app.id },
+      data: { lastOrderSyncAt: new Date(), lastError: failedCount > 0 ? `${failedCount} order(s) failed mapping` : null },
+    });
+
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: app.id,
+      action: 'SHOPIFY_PULL_ORDERS',
+      afterData: { pulled: orders.length, createdCount, duplicateCount, failedCount },
+      description: `拉取 Shopify 店铺 ${domain} 订单：共 ${orders.length} 单，新建 ${createdCount}，去重 ${duplicateCount}，失败 ${failedCount}`,
+      operatorId: actor?.sub,
+    });
+
+    return {
+      appId: app.id,
+      shopDomain: domain,
+      pulledCount: orders.length,
+      createdCount,
+      duplicateCount,
+      failedCount,
+      results,
+    };
+  }
+
+  async pushShopifyFulfillment(orderId: string, actor?: { sub?: string }) {
+    return this.shopifyFulfillment.pushOrderFulfillment(orderId, actor);
+  }
+}

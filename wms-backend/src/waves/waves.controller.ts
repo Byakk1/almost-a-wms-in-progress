@@ -61,6 +61,18 @@ export class WavesController {
     return ok(await this.svc.pickList(id, routing));
   }
 
+  // ─── P0-4: Offline-ready PDA Wave Bundle (IndexedDB pre-cache) ─────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('waves/:id/pda-bundle')
+  async pdaBundle(
+    @Param('id') id: string,
+    @Query('routing') routing?: 'PICK_SEQ' | 'S_SHAPE' | 'NEAREST',
+    @Query('pickCartId') pickCartId?: string,
+  ) {
+    return ok(await this.svc.getPdaBundle(id, routing, pickCartId));
+  }
+
   // ─── Create (建波次) ────────────────────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')

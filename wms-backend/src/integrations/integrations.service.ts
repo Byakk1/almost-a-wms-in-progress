@@ -98,21 +98,46 @@ export class IntegrationsService {
     private readonly opLog: OperationLogService,
   ) {}
 
-  async listWebhooks() {
+  async listWebhooks(filter?: { customerId?: string }) {
     const wh = scopedWarehouseId();
     if (wh === NO_WAREHOUSE_SENTINEL) return [];
+    const where: Record<string, unknown> = {};
+    if (wh) {
+      where.OR = [{ warehouseId: wh }, { warehouseId: null }];
+    }
+    if (filter?.customerId?.trim()) {
+      where.customerId = filter.customerId.trim();
+    }
     const rows = await this.prisma.webhookSubscription.findMany({
-      where: wh ? { OR: [{ warehouseId: wh }, { warehouseId: null }] } : {},
+      where,
+      include: { customer: { select: { id: true, code: true, name: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    return rows.map((r) => ({ ...r, secret: `${r.secret.slice(0, 8)}...` }));
+    return rows.map((r: any) => ({
+      ...r,
+      customerCode: r.customer?.code ?? null,
+      customerName: r.customer?.name ?? null,
+      customer: undefined,
+      secret: `${String(r.secret ?? '').slice(0, 8)}...`,
+    }));
   }
 
-  async createWebhook(dto: CreateWebhookDto, actor?: { sub?: string; email?: string }) {
+  async createWebhook(
+    dto: CreateWebhookDto,
+    actor?: { sub?: string; email?: string },
+    forcedCustomerId?: string,
+  ) {
     if (isBlockedHost(dto.url)) {
       throw new BadRequestException('不允许注册内网或回环地址的 Webhook URL');
     }
-    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId) ?? null;
+    const warehouseId = forcedCustomerId
+      ? dto.warehouseId?.trim() || null
+      : (resolveScopedWarehouseForWrite(dto.warehouseId) ?? null);
+    const customerId = forcedCustomerId?.trim() || dto.customerId?.trim() || null;
+    if (customerId && this.prisma.customer?.findUnique) {
+      const cust = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (!cust) throw new NotFoundException('绑定货主不存在');
+    }
     const secret = `whsec_${randomBytes(24).toString('hex')}`;
     const created = await this.prisma.webhookSubscription.create({
       data: {
@@ -121,6 +146,7 @@ export class IntegrationsService {
         secret,
         events: dto.events?.trim() || '*',
         warehouseId,
+        customerId,
         createdBy: actor?.email ?? actor?.sub ?? null,
       },
     });
@@ -128,17 +154,23 @@ export class IntegrationsService {
       entityType: 'WEBHOOK_SUBSCRIPTION',
       entityId: created.id,
       action: 'CREATE',
-      afterData: { name: created.name, url: created.url, events: created.events, warehouseId },
-      description: `创建 Webhook 订阅 ${created.name}`,
+      afterData: { name: created.name, url: created.url, events: created.events, warehouseId, customerId },
+      description: `创建 Webhook 订阅 ${created.name}${customerId ? `（货主 ${customerId}）` : ''}`,
       operatorId: actor?.sub,
     });
     return created; // secret shown once on creation
   }
 
-  async deleteWebhook(id: string, actor?: { sub?: string }) {
+  async deleteWebhook(id: string, actor?: { sub?: string }, scopedCustomerId?: string) {
     const existing = await this.prisma.webhookSubscription.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Webhook 订阅不存在');
-    assertWarehouseAccess(existing.warehouseId);
+    if (scopedCustomerId) {
+      if (existing.customerId !== scopedCustomerId) {
+        throw new NotFoundException('Webhook 订阅不存在');
+      }
+    } else {
+      assertWarehouseAccess(existing.warehouseId);
+    }
     await this.prisma.webhookSubscription.delete({ where: { id } });
     await this.opLog.log({
       entityType: 'WEBHOOK_SUBSCRIPTION',
@@ -158,20 +190,22 @@ export class IntegrationsService {
         entityType: dto.entityType,
         entityId: dto.entityId,
         warehouseId: dto.warehouseId ?? null,
+        customerId: dto.customerId ?? null,
         payload: JSON.stringify(dto.payload ?? {}),
         status: 'PENDING',
       },
     });
   }
 
-  async listOutbox(query: { page?: number; pageSize?: number; status?: string }) {
+  async listOutbox(query: { page?: number; pageSize?: number; status?: string; customerId?: string }) {
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
-    const wh = scopedWarehouseId();
+    const wh = query.customerId ? null : scopedWarehouseId();
     if (wh === NO_WAREHOUSE_SENTINEL) return { data: [], pagination: { page, pageSize, total: 0 } };
 
     const where: any = {};
     if (wh) where.warehouseId = wh;
+    if (query.customerId?.trim()) where.customerId = query.customerId.trim();
     if (query.status?.trim()) where.status = query.status.trim();
 
     const [rows, total] = await Promise.all([
@@ -211,11 +245,15 @@ export class IntegrationsService {
     let deadLettered = 0;
 
     for (const ev of due) {
-      const targets = activeSubs.filter(
-        (s) =>
-          matchesEvent(s.events, ev.eventType) &&
-          (!s.warehouseId || !ev.warehouseId || s.warehouseId === ev.warehouseId),
-      );
+      const evCustomerId = (ev as any).customerId ?? null;
+      const targets = activeSubs.filter((s: any) => {
+        if (!matchesEvent(s.events, ev.eventType)) return false;
+        if (s.warehouseId && ev.warehouseId && s.warehouseId !== ev.warehouseId) return false;
+        // P0-2 Multi-tenant isolation: customer-scoped webhooks ONLY receive events belonging to that exact customerId.
+        const subCustomerId = s.customerId ?? null;
+        if (subCustomerId !== null && subCustomerId !== evCustomerId) return false;
+        return true;
+      });
       if (targets.length === 0) {
         await this.prisma.outboxEvent.update({
           where: { id: ev.id },
@@ -237,6 +275,7 @@ export class IntegrationsService {
           entityType: ev.entityType,
           entityId: ev.entityId,
           warehouseId: ev.warehouseId,
+          customerId: evCustomerId,
           createdAt: ev.createdAt.toISOString(),
           data: JSON.parse(ev.payload || '{}'),
         });

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Select, Tag } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Select, Switch, Tag } from 'antd';
 import { ScanOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
@@ -21,6 +21,7 @@ interface ReceivingItem {
   id: string;
   expectedQty: number;
   receivedQty: number;
+  overReceivedQty?: number;
   product: { id: string; sku: string; name: string; barcode: string | null; hasSerialNumber?: boolean };
 }
 
@@ -55,6 +56,8 @@ const ReceivingWorkbench: React.FC = () => {
   const [lastMsg, setLastMsg] = useState('');
   const busyRef = useRef(false);
   const [completing, setCompleting] = useState(false);
+  const [allowOverReceipt, setAllowOverReceipt] = useState(false);
+  const [createdCases, setCreatedCases] = useState<Array<{ caseNo: string; type: string; title: string }>>([]);
   const [snTarget, setSnTarget] = useState<ReceivingItem | null>(null);
   const [snInput, setSnInput] = useState('');
 
@@ -133,9 +136,21 @@ const ReceivingWorkbench: React.FC = () => {
     busyRef.current = true;
     setScanValue('');
     try {
-      await request.post(`/receiving-orders/${order.id}/receive`, { sku: hit.product.sku, qty: 1 });
-      setLastStatus('ok');
-      setLastMsg(`${hit.product.name} (${hit.product.sku}) +1`);
+      const res: any = await request.post(`/receiving-orders/${order.id}/receive`, {
+        sku: hit.product.sku,
+        qty: 1,
+        allowOverReceipt,
+      });
+      const overAdded = Number(res?.data?.overScannedQty ?? 0);
+      setLastStatus(overAdded > 0 ? 'warn' : 'ok');
+      setLastMsg(
+        overAdded > 0
+          ? tr(
+              `${hit.product.sku} +1 routed to over-receipt quarantine`,
+              `${hit.product.name} (${hit.product.sku}) +1 已记入柔性超收暂存`,
+            )
+          : `${hit.product.name} (${hit.product.sku}) +1`,
+      );
       await loadOrder(order.id);
     } catch {
       setLastStatus('warn');
@@ -159,6 +174,7 @@ const ReceivingWorkbench: React.FC = () => {
         sku: snTarget.product.sku,
         qty: 1,
         serialNos: [sn],
+        allowOverReceipt,
       });
       setLastStatus('ok');
       setLastMsg(`${snTarget.product.sku} +1 (SN: ${sn})`);
@@ -178,8 +194,19 @@ const ReceivingWorkbench: React.FC = () => {
     if (!order) return;
     setCompleting(true);
     try {
-      await request.post(`/receiving-orders/${order.id}/complete`);
-      message.success(tr(`Receiving order ${order.receivingNo} completed`, `收货单 ${order.receivingNo} 已完成收货`));
+      const res: any = await request.post(`/receiving-orders/${order.id}/complete`);
+      const cases = Array.isArray(res?.data?.createdExceptionCases) ? res.data.createdExceptionCases : [];
+      setCreatedCases(cases);
+      if (cases.length > 0) {
+        message.warning(
+          tr(
+            `Receiving ${order.receivingNo} completed with ${cases.length} auto-opened variance claim(s)`,
+            `收货单 ${order.receivingNo} 已完成，系统已自动立案 ${cases.length} 条少收/超收异常工单`,
+          ),
+        );
+      } else {
+        message.success(tr(`Receiving order ${order.receivingNo} completed`, `收货单 ${order.receivingNo} 已完成收货`));
+      }
       await Promise.all([loadOptions(), loadOrder(order.id)]);
     } catch {
       // request.ts interceptor surfaces errors
@@ -190,6 +217,7 @@ const ReceivingWorkbench: React.FC = () => {
 
   const totalExpected = order?.items.reduce((s, i) => s + i.expectedQty, 0) ?? 0;
   const totalReceived = order?.items.reduce((s, i) => s + i.receivedQty, 0) ?? 0;
+  const totalOverReceived = order?.items.reduce((s, i) => s + (i.overReceivedQty ?? 0), 0) ?? 0;
   const allReceived =
     !!order && order.items.length > 0 && order.items.every((i) => i.receivedQty >= i.expectedQty);
 
@@ -239,6 +267,21 @@ const ReceivingWorkbench: React.FC = () => {
       align: 'right',
       mono: true,
       render: (r) => <span className="v4-mono font-bold text-v4-primary">{r.receivedQty}</span>,
+    },
+    {
+      key: 'overReceivedQty',
+      title: tr('Over-Quarantine', '超收暂存'),
+      width: 96,
+      align: 'right',
+      mono: true,
+      render: (r) =>
+        (r.overReceivedQty ?? 0) > 0 ? (
+          <Tag color="orange" className="v4-mono font-semibold">
+            +{r.overReceivedQty}
+          </Tag>
+        ) : (
+          <span className="v4-mono text-v4-muted">0</span>
+        ),
     },
     {
       key: 'progress',
@@ -313,12 +356,28 @@ const ReceivingWorkbench: React.FC = () => {
                 onChange={(v) => {
                   setOrderId(v);
                   setLastStatus('idle');
+                  setCreatedCases([]);
                 }}
                 options={options.map((o) => ({
                   value: o.id,
                   label: `${o.receivingNo} · ${o.customer?.name ?? '—'} · ${o.status}`,
                 }))}
               />
+            </div>
+
+            <div className="mb-3 flex items-center justify-between rounded-[12px] bg-v4-elevated border border-v4-border px-3 py-2">
+              <div className="pr-2">
+                <div className="text-[12px] font-medium text-v4-heading">
+                  {tr('Flexible Over-Receipt Quarantine', '柔性超收暂存模式')}
+                </div>
+                <div className="text-[11px] text-v4-muted">
+                  {tr(
+                    'Route excess units to PENDING_CHECK quarantine instead of blocking scan',
+                    '开启后超出预报的数量自动记入超收暂存，不拒收海运柜',
+                  )}
+                </div>
+              </div>
+              <Switch checked={allowOverReceipt} onChange={setAllowOverReceipt} />
             </div>
 
             <Input
@@ -339,7 +398,25 @@ const ReceivingWorkbench: React.FC = () => {
               <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />
             )}
 
-            <div className="my-5 grid grid-cols-2 gap-3">
+            {createdCases.length > 0 && (
+              <Alert
+                className="mt-3"
+                type="warning"
+                showIcon
+                message={tr('Auto-opened Variance Exception Cases', '已自动立案差异索赔/待确认工单')}
+                description={
+                  <ul className="m-0 pl-4 text-[12px] space-y-1">
+                    {createdCases.map((c) => (
+                      <li key={c.caseNo}>
+                        <span className="v4-mono font-semibold">{c.caseNo}</span> · {c.title}
+                      </li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
+
+            <div className={`my-5 grid gap-3 ${totalOverReceived > 0 ? 'grid-cols-3' : 'grid-cols-2'}`}>
               <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
                 <div className="text-[11px] font-medium text-v4-muted">{tr('Received Units', '已收件数')}</div>
                 <div className="mt-1 v4-mono text-[26px] font-bold text-v4-primary leading-tight">
@@ -352,6 +429,16 @@ const ReceivingWorkbench: React.FC = () => {
                   {totalExpected}
                 </div>
               </div>
+              {totalOverReceived > 0 && (
+                <div className="rounded-[16px] bg-amber-50/70 border border-amber-300 px-3 py-3 text-center">
+                  <div className="text-[11px] font-medium text-amber-700">
+                    {tr('Over-Quarantine', '超收暂存')}
+                  </div>
+                  <div className="mt-1 v4-mono text-[26px] font-bold text-amber-600 leading-tight">
+                    +{totalOverReceived}
+                  </div>
+                </div>
+              )}
             </div>
 
             {order && (

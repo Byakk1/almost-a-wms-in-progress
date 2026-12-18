@@ -41,6 +41,7 @@ enum PutawayTaskStatus {
 
 enum OutboundOrderStatus {
   PENDING
+  ON_HOLD_FUNDS
   ALLOCATED
   WAVE_ASSIGNED
   PICKING
@@ -151,6 +152,10 @@ model Warehouse {
   fbaCharges            FbaChargeRecord[]
   manualCharges         ManualCharge[]
   freightQuotes         FreightQuote[]
+  carrierAccounts       CarrierAccount[]
+  erpIntegrationApps    ErpIntegrationApp[]
+  vasWorkOrders         VasWorkOrder[]
+  lpnContainers         LpnContainer[]
   createdAt             DateTime            @default(now())
   updatedAt         DateTime           @updatedAt
 }
@@ -168,9 +173,12 @@ model Customer {
   salesOwner      User?          @relation("CustomerSalesOwner", fields: [salesOwnerId], references: [id], onDelete: SetNull)
   departmentId    String? // Phase 4: 所属部门
   department      Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  creditLimit     Decimal        @default(0)
-  balance         Decimal        @default(0)
-  status          CustomerStatus @default(ACTIVE)
+  creditLimit        Decimal        @default(0)
+  balance            Decimal        @default(0)
+  frozenBalance      Decimal        @default(0) @db.Decimal(14, 2) // P0-1: 已分配/已发未出账订单预冻结金额
+  customDimDivisor   Int? // P0-1: 客户专属体积重除数 (如 6000)，空则走价卡默认
+  enforcePrepaidHold Boolean        @default(true) // P0-1: 分配库存前是否启用资金余额/授信冻结闸门
+  status             CustomerStatus @default(ACTIVE)
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
@@ -198,6 +206,13 @@ model Customer {
   currencyExchanges     CurrencyExchangeRecord[]
   manualCharges         ManualCharge[]
   creditApplications    CreditLimitApplication[]
+  apiKeys               ApiKey[]
+  webhookSubscriptions  WebhookSubscription[]
+  carrierAccounts       CarrierAccount[]
+  erpIntegrationApps    ErpIntegrationApp[]
+  channelSkuMappings    ChannelSkuMapping[]
+  vasWorkOrders         VasWorkOrder[]
+  lpnContainers         LpnContainer[]
 
   @@index([salesOwnerId])
   @@index([departmentId])
@@ -290,6 +305,8 @@ model Product {
   replenishmentTasks ReplenishmentTask[]
   serials            ProductSerial[]
   fbaOrderItems      FbaOrderItem[]
+  channelSkuMappings ChannelSkuMapping[]
+  vasWorkOrderLines  VasWorkOrderLine[]
 
   @@index([externalSkuId])
 }
@@ -340,6 +357,8 @@ model Location {
   returnDamagedItems      ReturnOrderItem[]   @relation("ReturnDamagedLocation")
   replenishFromTasks      ReplenishmentTask[] @relation("ReplenishFromLocation")
   replenishToTasks        ReplenishmentTask[] @relation("ReplenishToLocation")
+  vasTargetLines          VasWorkOrderLine[]
+  lpnContainers           LpnContainer[]
 
   @@index([warehouseId, locationType])
 }
@@ -418,6 +437,7 @@ model ReceivingItem {
   product          Product        @relation(fields: [productId], references: [id])
   expectedQty      Int
   receivedQty      Int            @default(0)
+  overReceivedQty  Int            @default(0) // P1-2: 柔性超收暂存数量（不拒收海运柜）
 }
 
 model PutawayTask {
@@ -501,9 +521,12 @@ model OutboundOrder {
   remark            String? // 备注
 
   // ─── Fulfillment: Charges ────────────────────────────
-  transactionAmount   Decimal? @db.Decimal(10, 2) // 交易金额
-  transactionCurrency String? // 交易币种
-  fee                 Decimal? @db.Decimal(10, 2) // 费用
+  transactionAmount     Decimal?  @db.Decimal(10, 2) // 交易金额
+  transactionCurrency   String? // 交易币种
+  fee                   Decimal?  @db.Decimal(10, 2) // 费用
+  estimatedFreezeAmount Decimal   @default(0) @db.Decimal(10, 2) // P0-1: 预估冻结金额（月结或取消释放）
+  freezeCurrency        String? // P0-1: 预冻结币种
+  freezeReleasedAt      DateTime? // P0-1: 预冻结释放时间
 
   // ─── Fulfillment: Weights / Volume / Package ─────────
   totalWeightKg        Decimal? @db.Decimal(10, 3) // 商品总重量（KG）
@@ -969,12 +992,15 @@ model WaveOrder {
 // src/rate-cards/rate-card.constants.ts and are enforced by the DTOs.
 
 model RateCard {
-  id          String    @id @default(cuid())
-  name        String
-  type        String // STORAGE 仓储 | FULFILLMENT 操作 | SHIPPING 运费 | EXTRA 增值
-  carrier     String? // SHIPPING only — one card per carrier
-  currency    String    @default("CAD")
-  isDefault   Boolean   @default(false) // list price used when a customer has no assignment
+  id                String    @id @default(cuid())
+  name              String
+  type              String // STORAGE 仓储 | FULFILLMENT 操作 | SHIPPING 运费 | EXTRA 增值
+  cardRole          String    @default("SELL") // P0-1: SELL (货主报价卡) | COST (物流商底价卡)
+  carrier           String? // SHIPPING only — one card per carrier
+  currency          String    @default("CAD")
+  dimDivisor        Int       @default(5000) // P0-1: 体积重除数 (默认 5000，北美陆运可设 6000)
+  dimExemptionRatio Decimal?  @db.Decimal(4, 2) // P0-1: 免泡比阈值 (体积重 <= 实重 × 系数 时按实重计)
+  isDefault         Boolean   @default(false) // list price used when a customer has no assignment
   effectiveAt DateTime
   expiredAt   DateTime? // null = open-ended
   status      String    @default("DRAFT") // DRAFT | PENDING_REVIEW | REJECTED | ACTIVE | ARCHIVED
@@ -1169,6 +1195,7 @@ model ReturnOrderItem {
   damagedLocationId String?
   damagedLocation   Location?   @relation("ReturnDamagedLocation", fields: [damagedLocationId], references: [id], onDelete: SetNull)
   gradeNote         String?
+  photoUrlsJson     String? // P1-2: 退件残品/拆包留证照片 URL 数组
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
@@ -1232,6 +1259,8 @@ model ApiKey {
   role        Role       @default(OPERATOR)
   warehouseId String?
   warehouse   Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  customerId  String?
+  customer    Customer?  @relation(fields: [customerId], references: [id], onDelete: Cascade)
   isActive    Boolean    @default(true)
   expiresAt   DateTime?
   lastUsedAt  DateTime?
@@ -1241,6 +1270,7 @@ model ApiKey {
 
   @@index([isActive])
   @@index([warehouseId])
+  @@index([customerId, isActive])
 }
 
 // ─── P2-06: Dynamic Replenishment Tasks ────────────────────────────────
@@ -1290,18 +1320,21 @@ model IdempotencyRecord {
 }
 
 model WebhookSubscription {
-  id          String   @id @default(cuid())
+  id          String    @id @default(cuid())
   name        String
   url         String
   secret      String
-  events      String   @default("*") // comma-separated event types or *
+  events      String    @default("*") // comma-separated event types or *
   warehouseId String?
-  isActive    Boolean  @default(true)
+  customerId  String?
+  customer    Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  isActive    Boolean   @default(true)
   createdBy   String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   @@index([isActive])
+  @@index([customerId, isActive])
 }
 
 model OutboxEvent {
@@ -1310,6 +1343,7 @@ model OutboxEvent {
   entityType  String
   entityId    String
   warehouseId String?
+  customerId  String?
   payload     String
   status      String    @default("PENDING") // PENDING | DELIVERED | FAILED | DEAD_LETTER
   attempts    Int       @default(0)
@@ -1321,7 +1355,171 @@ model OutboxEvent {
   updatedAt   DateTime  @updatedAt
 
   @@index([status, nextRetryAt])
+  @@index([customerId, status, nextRetryAt])
   @@index([entityType, entityId])
+}
+
+// ─── P0-3: Cross-Border ERP Connectors & Channel SKU Bundle Mapping ─────
+
+model ErpIntegrationApp {
+  id                     String    @id @default(cuid())
+  customerId             String
+  customer               Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  defaultWarehouseId     String
+  defaultWarehouse       Warehouse @relation(fields: [defaultWarehouseId], references: [id], onDelete: Restrict)
+  platform               String // SHOPIFY | LINGXING | DIANXIAOMI | TEMU_SEMI | TIKTOK_SHOP | CUSTOM_ERP
+  shopDomainOrAppId      String // e.g. my-brand.myshopify.com or ERP tenant appId
+  encryptedCredentials   String? // AES-256-GCM encrypted OAuth AccessToken / AppSecret
+  credentialHint         String? // Masked token hint for UI display
+  webhookSecretEncrypted String? // AES-256-GCM encrypted Shopify webhook secret
+  webhookSecretHint      String?
+  syncOrdersEnabled      Boolean   @default(true)
+  syncStockEnabled       Boolean   @default(true)
+  lastOrderSyncAt        DateTime?
+  lastStockSyncAt        DateTime?
+  lastError              String?
+  status                 String    @default("ACTIVE") // ACTIVE | AUTH_EXPIRED | PAUSED
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([customerId, platform, shopDomainOrAppId])
+  @@index([platform, shopDomainOrAppId, status])
+  @@index([customerId, status])
+}
+
+model ChannelSkuMapping {
+  id               String   @id @default(cuid())
+  customerId       String
+  customer         Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  platform         String   @default("ALL") // ALL | SHOPIFY | AMAZON | TEMU | LINGXING | DIANXIAOMI | TIKTOK_SHOP
+  externalSkuCode  String // Storefront MSKU / Variant SKU / FNSKU / Bundle SKU
+  productId        String
+  product          Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  bundleMultiplier Int      @default(1) // 1 = alias; >=2 or multi-row same externalSkuCode = combo bundle split
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([customerId, platform, externalSkuCode, productId])
+  @@index([customerId, externalSkuCode])
+  @@index([productId])
+}
+
+// ─── P1-1: Value-Added Service (VAS) Work Order Engine ──────────────────
+
+model VasWorkOrder {
+  id                 String             @id @default(cuid())
+  vasNo              String             @unique // VAS-YYMMDD-NNNN
+  warehouseId        String
+  warehouse          Warehouse          @relation(fields: [warehouseId], references: [id])
+  customerId         String
+  customer           Customer           @relation(fields: [customerId], references: [id])
+  vasType            String // FNSKU_RELABEL | RMA_REFURBISH | KITTING | DEKITTING | CARTON_RELABEL | PHOTO_INSPECT
+  sourceRefType      String? // INVENTORY | RETURN_ORDER | FBA_ORDER
+  sourceRefId        String?
+  status             String             @default("DRAFT") // DRAFT | QUOTED_PENDING_CONFIRM | MATERIAL_FROZEN | IN_PROGRESS | QC_REVIEW | COMPLETED | CANCELLED
+  quotedAmount       Decimal?           @db.Decimal(10, 2)
+  actualFeeAmount    Decimal            @default(0) @db.Decimal(10, 2)
+  currency           String             @default("CAD")
+  laborMinutes       Int                @default(0)
+  evidencePhotosJson String? // JSON array of before/after evidence photo URLs
+  operatorId         String?
+  qcBy               String?
+  qcRejectReason     String?
+  completedAt        DateTime?
+  remark             String?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  lines              VasWorkOrderLine[]
+  feeItems           VasWorkOrderFee[]
+
+  @@index([warehouseId, status])
+  @@index([customerId, completedAt])
+}
+
+model VasWorkOrderLine {
+  id                    String       @id @default(cuid())
+  vasWorkOrderId        String
+  vasWorkOrder          VasWorkOrder @relation(fields: [vasWorkOrderId], references: [id], onDelete: Cascade)
+  direction             String // CONSUME_SOURCE | PRODUCE_TARGET
+  productId             String
+  product               Product      @relation(fields: [productId], references: [id])
+  inventoryId           String? // Optional pinned source inventory row
+  lockedAllocationsJson String? // JSON array [{ inventoryId, locationId, batchNo, qty, inboundDate, storageType }]
+  fromInventoryStatus   String       @default("QUALIFIED") // QUALIFIED | DAMAGED | PENDING_CHECK
+  targetLocationId      String?
+  targetLocation        Location?    @relation(fields: [targetLocationId], references: [id], onDelete: SetNull)
+  newFnsku              String? // New FNSKU barcode label for relabeling
+  plannedQty            Int
+  completedQty          Int          @default(0)
+  scrapQty              Int          @default(0)
+
+  @@index([vasWorkOrderId])
+  @@index([productId])
+}
+
+model VasWorkOrderFee {
+  id             String       @id @default(cuid())
+  vasWorkOrderId String
+  vasWorkOrder   VasWorkOrder @relation(fields: [vasWorkOrderId], references: [id], onDelete: Cascade)
+  itemCode       String // e.g. LABEL_FNSKU | POLYBAG | LABOR_HOUR | REFURBISH
+  feeName        String
+  qty            Decimal      @db.Decimal(10, 2)
+  unitPrice      Decimal      @db.Decimal(10, 4)
+  amount         Decimal      @db.Decimal(10, 2)
+  billable       Boolean      @default(true)
+
+  @@index([vasWorkOrderId])
+}
+
+// ─── P1-2: FBA Container-Level Management (LpnContainer & Daily Snapshot) ─
+
+model LpnContainer {
+  id            String    @id @default(cuid())
+  lpnCode       String    @unique // LPN-PAL-YYMMDD-NNNN | LPN-CTN-YYMMDD-NNNN
+  containerType String    @default("PALLET") // PALLET | TRANSIT_CARTON
+  warehouseId   String
+  warehouse     Warehouse @relation(fields: [warehouseId], references: [id])
+  customerId    String
+  customer      Customer  @relation(fields: [customerId], references: [id])
+  locationId    String?
+  location      Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  fbaTransferId String?
+  fbaOrderId    String?
+  lengthCm      Decimal   @db.Decimal(8, 1) // Standard NA pallet 121.9 x 101.6 cm (48x40 in)
+  widthCm       Decimal   @db.Decimal(8, 1)
+  heightCm      Decimal   @db.Decimal(8, 1) // Amazon max 182.9 cm (72 in)
+  volumeCbm     Decimal   @db.Decimal(10, 4)
+  grossWeightKg Decimal   @db.Decimal(10, 3)
+  boxCount      Int       @default(1)
+  storageType   String    @default("FBA") // FBA | DROPSHIP
+  status        String    @default("IN_STORAGE") // IN_STORAGE | STAGED | DISPATCHED
+  inboundDate   DateTime  @default(now()) // Storage-age anchor for FBA container rent
+  dispatchedAt  DateTime?
+  remark        String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([warehouseId, status])
+  @@index([customerId, status, inboundDate])
+}
+
+model LpnDailySnapshot {
+  id             String   @id @default(cuid())
+  snapshotDate   DateTime @db.Date
+  lpnContainerId String
+  lpnCode        String
+  containerType  String // PALLET | TRANSIT_CARTON
+  warehouseId    String
+  customerId     String
+  storageType    String   @default("FBA")
+  volumeCbm      Decimal  @db.Decimal(10, 4)
+  boxCount       Int      @default(1)
+  ageDays        Int
+  createdAt      DateTime @default(now())
+
+  @@unique([snapshotDate, lpnContainerId])
+  @@index([customerId, snapshotDate])
 }
 
 // ─── P2-07: WCS / AGV Equipment Task Abstraction ────────────────────────
@@ -1459,23 +1657,61 @@ model OrderIntercept {
   @@index([outboundOrderId])
 }
 
+model CarrierAccount {
+  id                String       @id @default(cuid())
+  code              String       @unique
+  name              String
+  adapterType       String       @default("SANDBOX") // SANDBOX | SHIPPO | EASYPOST
+  ownerType         String       @default("WAREHOUSE") // WAREHOUSE | CUSTOMER
+  warehouseId       String?
+  warehouse         Warehouse?   @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  customerId        String?
+  customer          Customer?    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  carrierCode       String       @default("ALL") // ALL | UPS | FEDEX | USPS | CANADA_POST | AUSPOST
+  encryptedApiToken String? // AES-256-GCM encrypted token (nullable for SANDBOX)
+  tokenHint         String? // Masked token hint for UI display
+  externalAccountId String? // Optional aggregator carrier_account object_id
+  apiBaseUrl        String? // Optional base URL override
+  labelFormat       String       @default("ZPL") // ZPL | PDF
+  isDefault         Boolean      @default(false)
+  isActive          Boolean      @default(true)
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  labels            OrderLabel[]
+
+  @@index([warehouseId, carrierCode, isActive])
+  @@index([customerId, isActive])
+}
+
 model OrderLabel {
-  id              String        @id @default(cuid())
-  outboundOrderId String
-  outboundOrder   OutboundOrder @relation(fields: [outboundOrderId], references: [id], onDelete: Cascade)
-  warehouseId     String
-  warehouse       Warehouse     @relation(fields: [warehouseId], references: [id])
-  source          String        @default("UPLOADED") // UPLOADED | CARRIER_API
-  format          String        @default("PDF") // PDF | ZPL | PNG
-  fileName        String
-  contentBase64   String
-  carrier         String?
-  trackingNo      String?
-  uploadedBy      String?
-  createdAt       DateTime      @default(now())
+  id                 String          @id @default(cuid())
+  outboundOrderId    String
+  outboundOrder      OutboundOrder   @relation(fields: [outboundOrderId], references: [id], onDelete: Cascade)
+  warehouseId        String
+  warehouse          Warehouse       @relation(fields: [warehouseId], references: [id])
+  carrierAccountId   String?
+  carrierAccount     CarrierAccount? @relation(fields: [carrierAccountId], references: [id], onDelete: SetNull)
+  source             String          @default("UPLOADED") // UPLOADED | CARRIER_API
+  format             String          @default("PDF") // PDF | ZPL | PNG
+  fileName           String
+  contentBase64      String
+  carrier            String?
+  serviceLevel       String?
+  trackingNo         String?
+  externalShipmentId String? // Shippo transaction_id / EasyPost shipment_id
+  externalRateId     String?
+  carrierQuotedCost  Decimal?        @db.Decimal(10, 2)
+  costCurrency       String?
+  status             String          @default("ACTIVE") // ACTIVE | VOID_REQUESTED | VOIDED | REFUNDED | VOID_FAILED
+  voidedAt           DateTime?
+  voidError          String?
+  uploadedBy         String?
+  createdAt          DateTime        @default(now())
 
   @@index([outboundOrderId, createdAt])
+  @@index([outboundOrderId, status])
   @@index([warehouseId])
+  @@index([carrierAccountId])
 }
 
 model PrinterProfile {
@@ -2452,4 +2688,112 @@ model SystemBranding {
   supportEmail  String?
   updatedBy     String?
   updatedAt     DateTime @updatedAt
+}
+
+// ─── P1-3: Carrier Cost Reconciliation & Clawback Engine ─────────────
+
+model CarrierBillImport {
+  id                   String            @id @default(cuid())
+  importNo             String            @unique // CBI-YYMMDD-NNNN
+  carrier              String // UPS | FEDEX | PUROLATOR | CANADA_POST | USPS | OTHER
+  billingPeriod        String // YYYY-MM
+  fileName             String
+  currency             String            @default("CAD")
+  columnMappingJson    String?
+  totalRows            Int               @default(0)
+  totalCarrierCost     Decimal           @default(0) @db.Decimal(14, 2)
+  totalCustomerRevenue Decimal           @default(0) @db.Decimal(14, 2)
+  totalGrossMargin     Decimal           @default(0) @db.Decimal(14, 2)
+  matchedCount         Int               @default(0)
+  discrepancyCount     Int               @default(0)
+  ghostLabelCount      Int               @default(0)
+  byoaSkipCount        Int               @default(0)
+  clawbackGenerated    Decimal           @default(0) @db.Decimal(14, 2)
+  status               String            @default("RECONCILED") // UPLOADED | RECONCILED | CLOSED
+  importedBy           String?
+  closedBy             String?
+  closedAt             DateTime?
+  remark               String?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  lines CarrierBillLine[]
+
+  @@index([carrier, billingPeriod])
+  @@index([status, createdAt])
+}
+
+model CarrierBillLine {
+  id                     String            @id @default(cuid())
+  importId               String
+  importBatch            CarrierBillImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+  rowNo                  Int               @default(1)
+  trackingNo             String
+  outboundOrderId        String?
+  outboundOrderNo        String?
+  warehouseId            String?
+  customerId             String?
+  customerName           String?
+  isByoa                 Boolean           @default(false)
+  warehouseBilledWtKg    Decimal?          @db.Decimal(10, 3)
+  carrierBilledWtKg      Decimal?          @db.Decimal(10, 3)
+  carrierDimensionsRaw   String?
+  carrierBaseCost        Decimal           @default(0) @db.Decimal(10, 2)
+  carrierFuelCost        Decimal           @default(0) @db.Decimal(10, 2)
+  carrierSurchargesCost  Decimal           @default(0) @db.Decimal(10, 2)
+  carrierSurchargeCodes  String?
+  carrierTotalCost       Decimal           @db.Decimal(10, 2)
+  expectedCarrierCost    Decimal?          @db.Decimal(10, 2)
+  costVariance           Decimal?          @db.Decimal(10, 2)
+  customerBilledRevenue  Decimal?          @db.Decimal(10, 2)
+  revenueSource          String? // BILL_DETAIL | SELL_ESTIMATE | BYOA_EXEMPT | NONE
+  grossMargin            Decimal?          @db.Decimal(10, 2)
+  suggestedClawback      Decimal           @default(0) @db.Decimal(10, 2)
+  clawbackBasis          String? // SELL_REQUOTE | SURCHARGE_PASSTHROUGH | COST_DIFF | MANUAL | NONE
+  auditFlag              String            @default("OK") // OK | DIM_JUMP | EXTRA_SURCHARGE | NEGATIVE_MARGIN | CARRIER_OVERBILL | GHOST_TRACKING | BYOA_SKIP
+  auditReasonsJson       String?
+  clawbackManualChargeId String?
+  clawbackManualChargeNo String?
+  clawbackAmount         Decimal?          @db.Decimal(10, 2)
+  rawRowJson             String?
+  createdAt              DateTime          @default(now())
+
+  @@index([importId, auditFlag])
+  @@index([trackingNo])
+  @@index([customerId])
+  @@index([outboundOrderId])
+}
+
+// ─── P2-2: Multi-Node Zone Skipping Simulator Report Snapshots ───────
+
+model ZoneSimulationReport {
+  id                   String   @id @default(cuid())
+  reportNo             String   @unique // ZSM-YYMMDD-NNNN
+  title                String
+  sourceType           String   @default("HISTORICAL_ORDERS") // HISTORICAL_ORDERS | CSV_UPLOAD
+  customerId           String?
+  customerName         String?
+  carrier              String
+  cardRole             String   @default("SELL") // SELL | COST
+  lookbackDays         Int      @default(90)
+  baselineOrigin       String
+  candidateOriginsJson String
+  currency             String   @default("CAD")
+  fuelRatePct          Decimal  @default(0) @db.Decimal(6, 3)
+  extraTransferCost    Decimal  @default(0) @db.Decimal(14, 2)
+  orderCount           Int      @default(0)
+  pricedCount          Int      @default(0)
+  unpricedCount        Int      @default(0)
+  baselineTotalCost    Decimal  @default(0) @db.Decimal(14, 2)
+  optimizedTotalCost   Decimal  @default(0) @db.Decimal(14, 2)
+  grossSavings         Decimal  @default(0) @db.Decimal(14, 2)
+  netSavings           Decimal  @default(0) @db.Decimal(14, 2)
+  savingsPct           Decimal  @default(0) @db.Decimal(6, 2)
+  annualizedNetSavings Decimal  @default(0) @db.Decimal(14, 2)
+  resultJson           String
+  createdBy            String?
+  createdAt            DateTime @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([carrier, createdAt])
 }

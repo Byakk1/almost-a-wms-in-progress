@@ -14,7 +14,13 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   // Allow up to 2MB base64-encoded shipping labels (~2.7MB JSON payload) while bounding DoS surface.
-  app.useBodyParser('json', { limit: '4mb' });
+  // Also preserve rawBody buffer for external HMAC-SHA256 webhook verification (e.g. Shopify).
+  app.useBodyParser('json', {
+    limit: '4mb',
+    verify: (req: any, _res: unknown, buf: Buffer) => {
+      req.rawBody = buf;
+    },
+  });
 
   // Behind Nginx / Caddy / Cloudflare Tunnel (docker-compose.prod.yml), Express must
   // trust the reverse proxy hop so ThrottlerGuard keys by real client IP instead of

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { ok } from '../common/api-response';
 import { CustomerPortalGuard } from './customer-portal.guard';
@@ -8,6 +8,16 @@ import { PortalClaimRequestDto } from '../unclaimed/dto/unclaimed.dto';
 import { ReceivablesService } from '../finance-ops/receivables.service';
 import { AnnouncementsService } from '../org-system/announcements.service';
 import { ExportsService } from '../exports/exports.service';
+import { IntegrationsService } from '../integrations/integrations.service';
+import { CreateWebhookDto } from '../integrations/dto/integrations.dto';
+import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
+import {
+  CreateChannelSkuMappingDto,
+  CreateErpAppDto,
+  ResolveSkuMappingsDto,
+} from '../erp-connectors/dto/erp-connectors.dto';
+import { VasService } from '../vas/vas.service';
+import { CancelVasDto, CreateVasWorkOrderDto } from '../vas/dto/vas.dto';
 import { PortalCreditAppDto, PortalPaymentNoticeDto } from '../finance-ops/dto/finance-ops.dto';
 import {
   PortalCreateExportJobDto,
@@ -32,6 +42,9 @@ export class PortalController {
     private readonly receivables: ReceivablesService,
     private readonly announcements: AnnouncementsService,
     private readonly exportsSvc: ExportsService,
+    private readonly integrations: IntegrationsService,
+    private readonly erpConnectors: ErpConnectorsService,
+    private readonly vasService: VasService,
   ) {}
 
   private portalActor(req: PortalReq) {
@@ -250,5 +263,137 @@ export class PortalController {
     }
 
     res.send(result.legacyCsvContent ?? '');
+  }
+
+  // ─── P0-2: Multi-Tenant Customer Self-Service Webhooks & Outbox ───────
+
+  @Get('webhooks')
+  async listMyWebhooks(@Req() req: PortalReq) {
+    return ok(await this.integrations.listWebhooks({ customerId: req.user.customerId }));
+  }
+
+  @Post('webhooks')
+  async createMyWebhook(@Req() req: PortalReq, @Body() body: CreateWebhookDto) {
+    return ok(
+      await this.integrations.createWebhook(
+        body,
+        { sub: req.user.sub, email: req.user.email },
+        req.user.customerId,
+      ),
+    );
+  }
+
+  @Delete('webhooks/:id')
+  async deleteMyWebhook(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.integrations.deleteWebhook(id, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  @Get('outbox')
+  async listMyOutbox(
+    @Req() req: PortalReq,
+    @Query('page') page?: number,
+    @Query('pageSize') pageSize?: number,
+    @Query('status') status?: string,
+  ) {
+    const res = await this.integrations.listOutbox({
+      page,
+      pageSize,
+      status,
+      customerId: req.user.customerId,
+    });
+    return ok(res.data, res.pagination);
+  }
+
+  // ─── P0-3: Multi-Tenant Customer Self-Service ERP Apps & SKU Mappings ─
+
+  @Get('erp-apps')
+  async listMyErpApps(@Req() req: PortalReq) {
+    return ok(await this.erpConnectors.listApps({ customerId: req.user.customerId }));
+  }
+
+  @Post('erp-apps')
+  async createMyErpApp(@Req() req: PortalReq, @Body() body: CreateErpAppDto) {
+    return ok(await this.erpConnectors.createApp(body, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  @Delete('erp-apps/:id')
+  async deleteMyErpApp(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.erpConnectors.deleteApp(id, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  @Get('sku-mappings')
+  async listMySkuMappings(
+    @Req() req: PortalReq,
+    @Query('platform') platform?: string,
+    @Query('externalSkuCode') externalSkuCode?: string,
+  ) {
+    return ok(
+      await this.erpConnectors.listSkuMappings({
+        customerId: req.user.customerId,
+        platform,
+        externalSkuCode,
+      }),
+    );
+  }
+
+  @Post('sku-mappings')
+  async createMySkuMapping(@Req() req: PortalReq, @Body() body: CreateChannelSkuMappingDto) {
+    return ok(
+      await this.erpConnectors.createSkuMapping(body, { sub: req.user.sub }, req.user.customerId),
+    );
+  }
+
+  @Delete('sku-mappings/:id')
+  async deleteMySkuMapping(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(
+      await this.erpConnectors.deleteSkuMapping(id, { sub: req.user.sub }, req.user.customerId),
+    );
+  }
+
+  @Post('sku-mappings/resolve')
+  async resolveMySkuMappings(@Req() req: PortalReq, @Body() body: ResolveSkuMappingsDto) {
+    return ok(await this.erpConnectors.previewResolve(body, req.user.customerId));
+  }
+
+  // ─── P1-1: Multi-Tenant Customer Self-Service VAS Work Orders ────────
+
+  @Get('vas-orders')
+  async listMyVasOrders(
+    @Req() req: PortalReq,
+    @Query('status') status?: string,
+    @Query('page') page?: number,
+    @Query('pageSize') pageSize?: number,
+  ) {
+    const res = await this.vasService.list({
+      customerId: req.user.customerId,
+      status,
+      page,
+      pageSize,
+    });
+    return ok(res.data, res.pagination);
+  }
+
+  @Get('vas-orders/:id')
+  async getMyVasOrder(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.vasService.detail(id, req.user.customerId));
+  }
+
+  @Post('vas-orders')
+  async createMyVasOrder(@Req() req: PortalReq, @Body() body: CreateVasWorkOrderDto) {
+    return ok(await this.vasService.create(body, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  @Post('vas-orders/:id/confirm-quote')
+  async confirmMyVasQuote(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.vasService.freezeMaterials(id, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  @Post('vas-orders/:id/cancel')
+  async cancelMyVasOrder(
+    @Req() req: PortalReq,
+    @Param('id') id: string,
+    @Body() body: CancelVasDto,
+  ) {
+    return ok(await this.vasService.cancel(id, body ?? {}, { sub: req.user.sub }, req.user.customerId));
   }
 }

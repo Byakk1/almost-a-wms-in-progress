@@ -11,6 +11,7 @@ import { normalizeDestination, parseWarehouseAddress } from '../common/destinati
 import {
   assembleCharges, SurchargeDef, TaxRateDef, ActualCost, SurchargeCalcType,
 } from '../billing-charges/charge-calculator';
+import { computeChargeableWeight, DEFAULT_VOLUMETRIC_DIVISOR } from '../billing-charges/dim-weight';
 import { ActualDto, ConfirmationCode, ListBillsQueryDto } from './dto/bill.dto';
 import {
   addDays,
@@ -83,7 +84,9 @@ const BILLABLE_RECEIVING = [
 
 // cm³ → volumetric kg. Same divisor as BoxesService.measure and FeeService, so a
 // parcel is never quoted on one and billed on another.
-const VOLUMETRIC_DIVISOR = 5000;
+const VOLUMETRIC_DIVISOR = DEFAULT_VOLUMETRIC_DIVISOR;
+const WEIGHT_SCALED_UNITS = new Set(['PER_KG']);
+const QTY_SCALED_UNITS = new Set(['PER_ITEM', 'PER_CARTON', 'PER_PALLET', 'PER_LABEL']);
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -106,6 +109,7 @@ type ChargeDetailDraft = {
     | 'RETURN_ORDER'
     | 'PACKAGING_CONSUMPTION'
     | 'FBA_CHARGE'
+    | 'VAS_WORK_ORDER'
     | 'MANUAL_CHARGE'
     | 'STORAGE_SNAPSHOT';
   sourceId: string;
@@ -141,19 +145,26 @@ type Computed = {
     packagingConsumptions?: number;
   };
   includedManualChargeIds: string[];
+  billedFreezeOrderIds: string[];
 };
 
 const LABEL: Record<string, string> = {
   OUTBOUND_HANDLING: '出库操作费',
+  OUTBOUND_EXTRA_PICK: '出库续件操作费',
   SHIPPING: '基础运费',
+  FUEL_SURCHARGE: '燃油附加费',
+  ODA_REMOTE: '偏远地区附加费 (ODA)',
   INBOUND_HANDLING: '入库操作费',
   FBA_INBOUND_HANDLING: '入库操作费（FBA转运）',
   RETURN_RECEIVE: '退货回仓处理费',
   PACKAGING_MATERIAL: '包材耗材费',
   FBA_VAS_FEE: 'FBA 增值与手工费',
+  VAS_WORK_ORDER_FEE: 'VAS 增值服务工单费',
   MANUAL_RECEIVABLE: '手工应收/调账费',
+  CARRIER_CLAWBACK: '尾程差价追补费',
   STORAGE_DROPSHIP: '仓储费（一件代发）',
   STORAGE_FBA: '仓储费（FBA转运）',
+  STORAGE_PALLET_FBA: '仓储费（FBA 托盘/容器）',
 };
 
 const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
@@ -276,6 +287,39 @@ export class BillsService {
               },
               data: { status: 'BILLED', billId: bill.id },
             });
+          }
+
+          // P0-1: Atomically release pre-frozen wallet holds on outbound orders settled by this monthly bill.
+          if (c.billedFreezeOrderIds.length > 0 && tx.outboundOrder?.findMany && tx.outboundOrder?.updateMany) {
+            const frozenOrders = await tx.outboundOrder.findMany({
+              where: {
+                id: { in: c.billedFreezeOrderIds },
+                freezeReleasedAt: null,
+                estimatedFreezeAmount: { gt: 0 },
+              },
+              select: { id: true, estimatedFreezeAmount: true },
+            });
+            if (frozenOrders.length > 0) {
+              const releaseTotal = round2(
+                frozenOrders.reduce((s, o) => s + Number(o.estimatedFreezeAmount ?? 0), 0),
+              );
+              await tx.outboundOrder.updateMany({
+                where: { id: { in: frozenOrders.map((o) => o.id) }, freezeReleasedAt: null },
+                data: { freezeReleasedAt: new Date() },
+              });
+              if (releaseTotal > 0) {
+                const custRow = await tx.customer.findUnique({
+                  where: { id: customerId },
+                  select: { frozenBalance: true },
+                });
+                const curFrozen = round2(Number(custRow?.frozenBalance ?? 0));
+                const nextFrozen = round2(Math.max(0, curFrozen - releaseTotal));
+                await tx.customer.update({
+                  where: { id: customerId },
+                  data: { frozenBalance: nextFrozen },
+                });
+              }
+            }
           }
 
           // The balance is the point of a bill. Posting it here — in the same
@@ -711,6 +755,11 @@ export class BillsService {
       rawPackaging,
       rawFbaCharges,
       rawManualCharges,
+      fuelRateRows,
+      odaAreaRows,
+      currencyRows,
+      customerProfile,
+      rawVasOrders,
     ] = await Promise.all([
         this.prisma.surcharge.findMany({
           where: {
@@ -746,6 +795,16 @@ export class BillsService {
           include: {
             warehouse: { select: { code: true, address: true, timezone: true } },
             boxes: { orderBy: { createdAt: 'asc' } },
+            items: { select: { requiredQty: true, packedQty: true, shippedQty: true } },
+            labels: {
+              where: { status: 'ACTIVE' },
+              select: {
+                id: true,
+                source: true,
+                status: true,
+                carrierAccount: { select: { ownerType: true, code: true } },
+              },
+            },
           },
         }),
         this.prisma.receivingOrder.findMany({
@@ -808,7 +867,150 @@ export class BillsService {
               },
             })
           : Promise.resolve([]),
+        this.prisma.fuelSurchargeRate?.findMany
+          ? this.prisma.fuelSurchargeRate.findMany({
+              where: {
+                isActive: true,
+                effectiveFrom: { lte: queryTo },
+                OR: [{ effectiveTo: null }, { effectiveTo: { gt: queryFrom } }],
+              },
+              orderBy: { effectiveFrom: 'desc' },
+            })
+          : Promise.resolve([]),
+        this.prisma.odaRemoteArea?.findMany
+          ? this.prisma.odaRemoteArea.findMany({
+              where: { isActive: true },
+            })
+          : Promise.resolve([]),
+        this.prisma.currency?.findMany
+          ? this.prisma.currency.findMany({
+              where: { isActive: true },
+              select: { code: true, exchangeRateToBase: true },
+            })
+          : Promise.resolve([]),
+        this.prisma.customer?.findUnique
+          ? this.prisma.customer.findUnique({
+              where: { id: customerId },
+              select: { customDimDivisor: true },
+            })
+          : Promise.resolve(null),
+        this.prisma.vasWorkOrder?.findMany
+          ? this.prisma.vasWorkOrder.findMany({
+              where: {
+                customerId,
+                status: 'COMPLETED',
+                completedAt: { gte: queryFrom, lt: queryTo },
+              },
+              include: {
+                warehouse: { select: { address: true, timezone: true } },
+                feeItems: { where: { billable: true } },
+              },
+            })
+          : Promise.resolve([]),
       ]);
+
+    // P0-1: Pre-index active currencies for cross-currency FX conversion into billCurrency.
+    const currencyRateMap = new Map<string, number>();
+    for (const cRow of currencyRows as Array<{ code: string; exchangeRateToBase: unknown }>) {
+      const rate = Number(cRow.exchangeRateToBase);
+      if (Number.isFinite(rate) && rate > 0) {
+        currencyRateMap.set(cRow.code.trim().toUpperCase(), rate);
+      }
+    }
+    const convertCurrency = (
+      amount: number,
+      sourceCurrency?: string | null,
+      contextLabel?: string,
+    ): { amount: number; fxRate: number; converted: boolean; sourceCurrency: string } => {
+      const src = (sourceCurrency || billCurrency).trim().toUpperCase();
+      if (src === billCurrency) {
+        return { amount: round2(amount), fxRate: 1, converted: false, sourceCurrency: src };
+      }
+      const fromRate = currencyRateMap.get(src);
+      const toRate = currencyRateMap.get(billCurrency);
+      if (!fromRate || !toRate) {
+        bump(`跨币种汇率缺失（${src} → ${billCurrency}），${contextLabel ?? '费用'}无法自动折算`);
+        return { amount: round2(amount), fxRate: 1, converted: false, sourceCurrency: src };
+      }
+      const fxRate = Number((fromRate / toRate).toFixed(6));
+      return { amount: round2(amount * fxRate), fxRate, converted: true, sourceCurrency: src };
+    };
+
+    // P0-1: Memoize DIM policy per carrier within this bill compute().
+    const customDimDivisor =
+      customerProfile?.customDimDivisor && customerProfile.customDimDivisor > 0
+        ? customerProfile.customDimDivisor
+        : null;
+    const dimPolicyCache = new Map<string, { dimDivisor: number; dimExemptionRatio: number | null }>();
+    const getDimPolicy = async (carrier?: string | null) => {
+      const key = (carrier ?? '').trim().toUpperCase();
+      const cached = dimPolicyCache.get(key);
+      if (cached) return cached;
+      let policy = { dimDivisor: customDimDivisor ?? VOLUMETRIC_DIVISOR, dimExemptionRatio: null as number | null };
+      if (typeof this.rateCards?.resolveDimPolicy === 'function') {
+        policy = await this.rateCards.resolveDimPolicy({
+          customerId,
+          customDimDivisor,
+          type: 'SHIPPING',
+          carrier: carrier ?? undefined,
+          at,
+        });
+      }
+      dimPolicyCache.set(key, policy);
+      return policy;
+    };
+
+    const resolveFuelRateForOrder = (carrier: string | null | undefined, shippedAt: Date | null | undefined) => {
+      if (!carrier) return null;
+      const cKey = carrier.trim().toUpperCase();
+      const refTime = (shippedAt ?? at).getTime();
+      for (const r of fuelRateRows as Array<{
+        carrier: string;
+        ratePct: unknown;
+        effectiveFrom: Date;
+        effectiveTo: Date | null;
+      }>) {
+        if (r.carrier.trim().toUpperCase() !== cKey) continue;
+        if (r.effectiveFrom.getTime() > refTime) continue;
+        if (r.effectiveTo && r.effectiveTo.getTime() <= refTime) continue;
+        const pct = Number(r.ratePct);
+        if (Number.isFinite(pct) && pct > 0) return { ratePct: pct, carrier: r.carrier };
+      }
+      return null;
+    };
+
+    const resolveOdaForOrder = (
+      countryCode: string | null,
+      postal: string | null | undefined,
+      carrier: string | null | undefined,
+    ) => {
+      if (!countryCode || !postal) return null;
+      const compactPostal = postal.replace(/\s+/g, '').toUpperCase();
+      if (!compactPostal) return null;
+      const carrierKey = (carrier ?? '').trim().toUpperCase();
+      const matched = (odaAreaRows as Array<{
+        countryCode: string;
+        postalPrefix: string;
+        carrierCode: string;
+        surchargeAmount: unknown;
+        currency: string;
+        regionName: string | null;
+      }>)
+        .filter(
+          (a) =>
+            a.countryCode.trim().toUpperCase() === countryCode &&
+            (a.carrierCode === '' || a.carrierCode.trim().toUpperCase() === carrierKey) &&
+            compactPostal.startsWith(a.postalPrefix.replace(/\s+/g, '').toUpperCase()),
+        )
+        .sort((a, b) => {
+          // Specific carrier match beats wildcard, then longest postal prefix wins.
+          const aSpec = a.carrierCode ? 1 : 0;
+          const bSpec = b.carrierCode ? 1 : 0;
+          if (bSpec !== aSpec) return bSpec - aSpec;
+          return b.postalPrefix.length - a.postalPrefix.length;
+        });
+      return matched[0] ?? null;
+    };
 
     // Pre-index all active TaxRates in memory once (0 per-event tax DB round-trips).
     const taxByKey = new Map<string, TaxRateDef[]>();
@@ -858,6 +1060,18 @@ export class BillsService {
     const fold = (args: {
       freight: number | null; freightCard?: string;
       handling: { feeType: string; amount: number; card?: string } | null;
+      extraBaseLines?: Array<{
+        feeType: string;
+        amount: number;
+        card?: string;
+        quantity?: number;
+        unit?: string;
+        unitPrice?: number;
+        description?: string;
+      }>;
+      extraSurcharges?: SurchargeDef[];
+      skipSurchargeCodes?: Set<string>;
+      eventActuals?: ActualCost[];
       originCountry?: string | null;
       dest: { countryCode: string | null; jurisdiction: string | null };
       carrier: string | null;
@@ -874,7 +1088,7 @@ export class BillsService {
         meta?: Record<string, unknown> | null;
       };
     }) => {
-      const { freight, handling, dest, originCountry, source } = args;
+      const { freight, handling, extraBaseLines = [], extraSurcharges = [], skipSurchargeCodes, eventActuals, dest, originCountry, source } = args;
       const baseMeta = source.meta ?? {};
       if (freight !== null) {
         addBase('SHIPPING', freight, args.freightCard);
@@ -912,6 +1126,24 @@ export class BillsService {
           meta: { ...baseMeta, card: handling.card ?? null } as Prisma.InputJsonValue,
         });
       }
+      for (const eb of extraBaseLines) {
+        addBase(eb.feeType, eb.amount, eb.card);
+        chargeDetails.push({
+          sourceType: source.sourceType,
+          sourceId: source.sourceId,
+          sourceNo: source.sourceNo,
+          feeType: eb.feeType,
+          kind: 'BASE',
+          description: eb.description ?? (LABEL[eb.feeType] ?? eb.feeType),
+          eventDate: source.eventDate,
+          quantity: eb.quantity ?? 1,
+          unit: eb.unit ?? 'pcs',
+          unitPrice: eb.unitPrice ?? round4(eb.amount),
+          amount: round2(eb.amount),
+          currency: billCurrency,
+          meta: { ...baseMeta, card: eb.card ?? null } as Prisma.InputJsonValue,
+        });
+      }
 
       let taxes: TaxRateDef[] = [];
       if (dest.countryCode && dest.jurisdiction) {
@@ -934,17 +1166,35 @@ export class BillsService {
         const ps = preparedSurcharges[i];
         if (ps.appliesTo !== 'ALL' && !args.appliesTo.includes(ps.appliesTo as any)) continue;
         if (ps.carrier && ps.carrier !== args.carrier) continue;
+        if (skipSurchargeCodes?.has(ps.def.code.toUpperCase())) continue;
         defs.push(ps.def);
+      }
+      for (const es of extraSurcharges) {
+        defs.push(es);
+      }
+
+      const additionalTaxableBase: Array<{ code: string; name: string; amount: number }> = [];
+      if (handling) {
+        additionalTaxableBase.push({
+          code: handling.feeType,
+          name: LABEL[handling.feeType] ?? handling.feeType,
+          amount: handling.amount,
+        });
+      }
+      for (const eb of extraBaseLines) {
+        additionalTaxableBase.push({
+          code: eb.feeType,
+          name: LABEL[eb.feeType] ?? eb.feeType,
+          amount: eb.amount,
+        });
       }
 
       const bd = assembleCharges({
         base: freight ?? 0,
         surcharges: defs,
         taxes,
-        actuals,
-        additionalTaxableBase: handling
-          ? [{ code: handling.feeType, name: LABEL[handling.feeType] ?? handling.feeType, amount: handling.amount }]
-          : [],
+        actuals: eventActuals ?? actuals,
+        additionalTaxableBase,
       });
 
       for (const l of bd.lines) {
@@ -1018,90 +1268,287 @@ export class BillsService {
       return undefined;
     };
 
-    // ─── Outbound: handling + freight + surcharges + tax ──────────────
+    // ─── Outbound: handling + extra pick + freight + fuel + ODA + surcharges + tax ──
     const orders = rawOrders.filter(
       (o) => o.shippedAt && localPeriodOf(o.shippedAt, this.resolveEventTz(o.warehouse)) === period,
     );
 
+    const billedFreezeOrderIds: string[] = [];
+    type PricedOutbound = {
+      order: (typeof orders)[number];
+      weight: number;
+      totalPieces: number;
+      dimDivisor: number;
+      dimExempted: boolean;
+      handling: { feeType: string; amount: number; card?: string } | null;
+      extraBaseLines: Array<{
+        feeType: string;
+        amount: number;
+        card?: string;
+        quantity: number;
+        unit: string;
+        unitPrice: number;
+        description?: string;
+      }>;
+      freight: number | null;
+      freightCard?: string;
+      isByoaCustomerCarrier: boolean;
+      extraSurcharges: SurchargeDef[];
+      skipSurchargeCodes: Set<string>;
+      dest: { countryCode: string | null; jurisdiction: string | null };
+      originCountry: string | null;
+    };
+    const pricedOrders: PricedOutbound[] = [];
+
     for (const o of orders) {
-      const weight = this.chargeableWeight(o);
+      if (Number((o as any).estimatedFreezeAmount ?? 0) > 0 && !(o as any).freezeReleasedAt) {
+        billedFreezeOrderIds.push(o.id);
+      }
+
+      const dimPolicy = await getDimPolicy(o.carrier);
+      const weightInfo = this.chargeableWeight(o, dimPolicy);
+      const weight = weightInfo.chargeableWeightKg;
+      const totalPieces =
+        (o as any).items?.reduce(
+          (s: number, it: { shippedQty?: number; packedQty?: number; requiredQty?: number }) =>
+            s + Number(it.shippedQty || it.packedQty || it.requiredQty || 0),
+          0,
+        ) || 1;
+
       let handling: { feeType: string; amount: number; card?: string } | null = null;
+      const extraBaseLines: PricedOutbound['extraBaseLines'] = [];
       let freight: number | null = null;
       let freightCard: string | undefined;
 
       if (weight <= 0) {
         bump('出库单缺少重量，无法按重量档计费');
       } else {
-        const h = await this.tryQuote({
+        const h = await this.tryQuoteScaled({
           customerId, type: 'FULFILLMENT', itemCode: 'OUTBOUND_HANDLING',
-          tierBasis: 'WEIGHT_KG', value: weight, quantity: 1, at: atIso,
+          tierBasis: 'WEIGHT_KG', value: weight, at: atIso,
+          weightForScale: weight, qtyForScale: totalPieces,
         });
-        if (h.amount === null) bump(`出库操作费无法计价：${h.reason}`);
-        else handling = { feeType: 'OUTBOUND_HANDLING', amount: h.amount, card: h.card };
-
-        if (!o.recipientZip) {
-          bump('出库单缺少收件邮编，无法匹配运费分区');
+        if (h.amount === null) {
+          bump(`出库操作费无法计价：${h.reason}`);
         } else {
-          const origin = resolveOrigin(o.warehouse);
-          if (o.multiPackage && o.boxes && o.boxes.length > 1) {
-            let boxFreightSum = 0;
-            let allBoxesPriced = true;
-            for (let idx = 0; idx < o.boxes.length; idx++) {
-              const b = o.boxes[idx];
-              const boxWeight = Number(b.chargeWeight ?? b.actualWeight ?? 0);
-              if (boxWeight <= 0) {
-                bump('出库单多箱包裹缺少重量，无法按箱计费');
-                allBoxesPriced = false;
-                break;
+          const conv = convertCurrency(h.amount, h.currency, `出库操作费 ${o.orderNo}`);
+          handling = { feeType: 'OUTBOUND_HANDLING', amount: conv.amount, card: h.card };
+        }
+
+        // P0-1: Multi-piece Additional Pick (首件 + 续件 OUTBOUND_EXTRA_PICK) — optional per rate card.
+        if (totalPieces > 1) {
+          const extraQty = totalPieces - 1;
+          const ep = await this.tryQuoteOptionalExtraPick({
+            customerId, extraQty, at: atIso,
+          });
+          if (ep && ep.amount !== null && ep.amount > 0) {
+            const convEp = convertCurrency(ep.amount, ep.currency, `出库续件费 ${o.orderNo}`);
+            extraBaseLines.push({
+              feeType: 'OUTBOUND_EXTRA_PICK',
+              amount: convEp.amount,
+              card: ep.card,
+              quantity: extraQty,
+              unit: 'pcs',
+              unitPrice: round4(convEp.amount / extraQty),
+              description: `${LABEL.OUTBOUND_EXTRA_PICK}（续件 ${extraQty} 件）`,
+            });
+          }
+        }
+
+        // P0-2: BYOA (Bring Your Own Account) — if the order's active shipping label was purchased
+        // using a CUSTOMER-owned carrier account, skip warehouse SHIPPING, FUEL_SURCHARGE & ODA_REMOTE
+        // charges and bill fulfillment handling + packaging only.
+        const orderLabels = Array.isArray((o as any).labels) ? ((o as any).labels as Array<any>) : [];
+        const isByoaCustomerCarrier = orderLabels.some(
+          (lb) =>
+            (lb.status === 'ACTIVE' || !lb.status) &&
+            lb.carrierAccount?.ownerType === 'CUSTOMER',
+        );
+
+        if (!isByoaCustomerCarrier) {
+          if (!o.recipientZip) {
+            bump('出库单缺少收件邮编，无法匹配运费分区');
+          } else {
+            const origin = resolveOrigin(o.warehouse);
+            if (o.multiPackage && o.boxes && o.boxes.length > 1) {
+              let boxFreightSum = 0;
+              let allBoxesPriced = true;
+              for (let idx = 0; idx < o.boxes.length; idx++) {
+                const b = o.boxes[idx];
+                const boxWeight = this.boxChargeableWeight(b, dimPolicy);
+                if (boxWeight <= 0) {
+                  bump('出库单多箱包裹缺少重量，无法按箱计费');
+                  allBoxesPriced = false;
+                  break;
+                }
+                const f = await this.tryQuoteScaled({
+                  customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
+                  origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
+                  value: boxWeight, at: atIso, weightForScale: boxWeight, qtyForScale: 1,
+                });
+                if (f.amount === null) {
+                  bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`);
+                  allBoxesPriced = false;
+                  break;
+                }
+                const convBox = convertCurrency(f.amount, f.currency, `基础运费 ${o.orderNo}`);
+                boxFreightSum += convBox.amount;
+                freightCard ??= f.card;
               }
-              const f = await this.tryQuote({
+              if (allBoxesPriced) freight = round2(boxFreightSum);
+            } else {
+              const f = await this.tryQuoteScaled({
                 customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
                 origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-                value: boxWeight, quantity: 1, at: atIso,
+                value: weight, at: atIso, weightForScale: weight, qtyForScale: 1,
               });
               if (f.amount === null) {
-                bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`);
-                allBoxesPriced = false;
-                break;
+                bump(`基础运费无法计价：${f.reason}`);
+              } else {
+                const convF = convertCurrency(f.amount, f.currency, `基础运费 ${o.orderNo}`);
+                freight = convF.amount;
+                freightCard = f.card;
               }
-              boxFreightSum += f.amount;
-              freightCard ??= f.card;
             }
-            if (allBoxesPriced) freight = round2(boxFreightSum);
-          } else {
-            const f = await this.tryQuote({
-              customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
-              origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-              value: weight, quantity: 1, at: atIso,
-            });
-            if (f.amount === null) bump(`基础运费无法计价：${f.reason}`);
-            else { freight = f.amount; freightCard = f.card; }
           }
         }
       }
 
       // An order that priced nothing has no taxable base; skip assembly so it
       // does not raise a tax-review flag on top of its UNPRICED line.
-      if (freight === null && !handling) continue;
+      if (freight === null && !handling && extraBaseLines.length === 0) continue;
 
+      const orderLabelsAfter = Array.isArray((o as any).labels) ? ((o as any).labels as Array<any>) : [];
+      const isByoaCustomerCarrier = orderLabelsAfter.some(
+        (lb) =>
+          (lb.status === 'ACTIVE' || !lb.status) &&
+          lb.carrierAccount?.ownerType === 'CUSTOMER',
+      );
+
+      const dest = normalizeDestination(o.recipientCountry, o.recipientProvince);
+      const originCountry = parseWarehouseAddress(o.warehouse?.address).countryCode;
+      const extraSurcharges: SurchargeDef[] = [];
+      const skipSurchargeCodes = new Set<string>();
+
+      if (!isByoaCustomerCarrier) {
+        // P0-1: Live carrier FuelSurchargeRate lookup at order shippedAt (supersedes PASS_THROUGH FUEL).
+        if (freight !== null && freight > 0) {
+          const liveFuel = resolveFuelRateForOrder(o.carrier, o.shippedAt);
+          if (liveFuel) {
+            extraSurcharges.push({
+              code: 'FUEL_SURCHARGE',
+              name: `燃油附加费 (${liveFuel.ratePct}%)`,
+              calcType: 'PERCENT_OF_BASE',
+              value: liveFuel.ratePct,
+              taxable: true,
+            });
+            skipSurchargeCodes.add('FUEL');
+          }
+        }
+
+        // P0-1: ODA remote area surcharge auto-wiring.
+        if ((o as any).isOdaRemote) {
+          const oda = resolveOdaForOrder(dest.countryCode, o.recipientZip, o.carrier);
+          const rawOdaAmt = oda?.surchargeAmount != null ? Number(oda.surchargeAmount) : 0;
+          if (rawOdaAmt > 0 && oda) {
+            const convOda = convertCurrency(rawOdaAmt, oda.currency, `ODA偏远费 ${o.orderNo}`);
+            extraSurcharges.push({
+              code: 'ODA_REMOTE',
+              name: `偏远地区附加费 (${oda.postalPrefix})`,
+              calcType: 'FLAT',
+              value: convOda.amount,
+              taxable: true,
+            });
+          } else {
+            bump('偏远地区订单（ODA）未配置附加费金额，待人工核价');
+          }
+        }
+      }
+
+      pricedOrders.push({
+        order: o,
+        weight,
+        totalPieces,
+        dimDivisor: weightInfo.dimDivisor,
+        dimExempted: weightInfo.dimExempted,
+        handling,
+        extraBaseLines,
+        freight,
+        freightCard,
+        isByoaCustomerCarrier,
+        extraSurcharges,
+        skipSurchargeCodes,
+        dest,
+        originCountry,
+      });
+    }
+
+    // P0-1: Allocate bill-level PASS_THROUGH actuals proportionally across eligible outbound
+    // orders by base freight so SUM(order shares) === actual.amount (strictly 1×, never N×).
+    const passThroughActualsByOrder = new Map<string, ActualCost[]>();
+    const actualMap = new Map(actuals.map((a) => [a.code.toUpperCase(), a]));
+    const passThroughDefs = preparedSurcharges.filter((ps) => ps.def.calcType === 'PASS_THROUGH');
+    for (const ps of passThroughDefs) {
+      const codeKey = ps.def.code.toUpperCase();
+      const supplied = actualMap.get(codeKey);
+      if (!supplied) continue;
+      const eligible = pricedOrders.filter(
+        (po) =>
+          !(ps.appliesTo === 'SHIPPING' && po.isByoaCustomerCarrier) &&
+          (ps.appliesTo === 'ALL' || ps.appliesTo === 'SHIPPING' || ps.appliesTo === 'HANDLING') &&
+          (!ps.carrier || ps.carrier === po.order.carrier) &&
+          !po.skipSurchargeCodes.has(codeKey),
+      );
+      if (eligible.length === 0) continue;
+      const totalFreightWeight = eligible.reduce((s, po) => s + Math.max(0, po.freight ?? 0), 0);
+      let remaining = round2(supplied.amount);
+      for (let i = 0; i < eligible.length; i++) {
+        const po = eligible[i];
+        const share =
+          i === eligible.length - 1
+            ? round2(remaining)
+            : totalFreightWeight > 0
+              ? round2((supplied.amount * Math.max(0, po.freight ?? 0)) / totalFreightWeight)
+              : round2(supplied.amount / eligible.length);
+        remaining = round2(remaining - share);
+        const list = passThroughActualsByOrder.get(po.order.id) ?? [];
+        list.push({ code: ps.def.code, amount: Math.max(0, share) });
+        passThroughActualsByOrder.set(po.order.id, list);
+      }
+    }
+
+    for (const po of pricedOrders) {
+      const o = po.order;
+      const eventActuals = passThroughActualsByOrder.get(o.id) ?? [];
       await fold({
-        freight, freightCard, handling,
-        originCountry: parseWarehouseAddress(o.warehouse?.address).countryCode,
-        dest: normalizeDestination(o.recipientCountry, o.recipientProvince),
+        freight: po.freight,
+        freightCard: po.freightCard,
+        handling: po.handling,
+        extraBaseLines: po.extraBaseLines,
+        extraSurcharges: po.extraSurcharges,
+        skipSurchargeCodes: po.skipSurchargeCodes,
+        eventActuals,
+        originCountry: po.originCountry,
+        dest: po.dest,
         carrier: o.carrier ?? null,
-        appliesTo: ['SHIPPING', 'HANDLING'],
+        appliesTo: po.isByoaCustomerCarrier ? ['HANDLING'] : ['SHIPPING', 'HANDLING'],
         source: {
           sourceType: 'OUTBOUND_ORDER',
           sourceId: o.id,
           sourceNo: o.orderNo,
           eventDate: o.shippedAt ?? null,
-          quantity: round4(weight),
+          quantity: round4(po.weight),
           unit: 'kg',
-          unitPrice: handling ? round4(handling.amount) : null,
+          unitPrice: po.handling ? round4(po.handling.amount) : null,
           meta: {
             trackingNo: o.trackingNo ?? null,
             carrier: o.carrier ?? null,
-            weightKg: round4(weight),
+            weightKg: round4(po.weight),
+            totalPieces: po.totalPieces,
+            dimDivisor: po.dimDivisor,
+            dimExempted: po.dimExempted,
+            isByoaCustomerCarrier: po.isByoaCustomerCarrier,
+            isOdaRemote: Boolean((o as any).isOdaRemote),
             recipientZip: o.recipientZip ?? null,
             recipientProvince: o.recipientProvince ?? null,
             recipientCountry: o.recipientCountry ?? null,
@@ -1120,21 +1567,25 @@ export class BillsService {
       const weight = r.items.reduce(
         (s, i) => s + Number(i.product.weight ?? 0) * (i.receivedQty ?? 0), 0,
       );
+      const totalInboundQty = r.items.reduce((s, i) => s + Number(i.receivedQty ?? 0), 0);
       if (weight <= 0) {
         bump('入库单商品未登记重量，无法按重量档计费');
         continue;
       }
       const inboundFeeType = r.storageType === 'FBA' ? 'FBA_INBOUND_HANDLING' : 'INBOUND_HANDLING';
-      const q = await this.tryQuote({
+      const q = await this.tryQuoteScaled({
         customerId, type: 'FULFILLMENT', itemCode: inboundFeeType,
-        tierBasis: 'WEIGHT_KG', value: weight, quantity: 1, at: atIso,
+        tierBasis: 'WEIGHT_KG', value: weight, at: atIso,
+        weightForScale: weight, qtyForScale: totalInboundQty || 1,
       });
       if (q.amount === null) { bump(`入库操作费无法计价：${q.reason}`); continue; }
+      const convIn = convertCurrency(q.amount, q.currency, `入库操作费 ${r.receivingNo}`);
 
       const rxDest = parseWarehouseAddress(r.warehouse?.address);
       await fold({
         freight: null,
-        handling: { feeType: inboundFeeType, amount: q.amount, card: q.card },
+        handling: { feeType: inboundFeeType, amount: convIn.amount, card: q.card },
+        eventActuals: [],
         originCountry: rxDest.countryCode,
         dest: rxDest,
         carrier: null,
@@ -1146,7 +1597,7 @@ export class BillsService {
           eventDate: r.completedAt ?? r.updatedAt,
           quantity: round4(weight),
           unit: 'kg',
-          unitPrice: round4(q.amount),
+          unitPrice: round4(convIn.amount),
           meta: { weightKg: round4(weight), storageType: r.storageType ?? null },
         },
       });
@@ -1163,29 +1614,33 @@ export class BillsService {
         (s, i) => s + Number(i.product?.weight ?? 0) * (i.receivedQty ?? 0),
         0,
       );
+      const totalRetQty = ret.items.reduce((s, i) => s + Number(i.receivedQty ?? 0), 0);
       const weight = explicitWeight > 0 ? explicitWeight : itemWeight;
       if (weight <= 0) {
         bump('退货单未登记重量，无法按重量档计费');
         continue;
       }
-      const q = await this.tryQuote({
+      const q = await this.tryQuoteScaled({
         customerId,
         type: 'EXTRA',
         itemCode: 'RETURN_RECEIVE',
         tierBasis: 'WEIGHT_KG',
         value: weight,
-        quantity: 1,
         at: atIso,
+        weightForScale: weight,
+        qtyForScale: totalRetQty || 1,
       });
       if (q.amount === null) {
         bump(`退货回仓处理费无法计价：${q.reason}`);
         continue;
       }
+      const convRet = convertCurrency(q.amount, q.currency, `退货回仓处理费 ${ret.returnNo}`);
 
       const retDest = parseWarehouseAddress(ret.warehouse?.address);
       await fold({
         freight: null,
-        handling: { feeType: 'RETURN_RECEIVE', amount: q.amount, card: q.card },
+        handling: { feeType: 'RETURN_RECEIVE', amount: convRet.amount, card: q.card },
+        eventActuals: [],
         originCountry: retDest.countryCode,
         dest: retDest,
         carrier: null,
@@ -1197,7 +1652,7 @@ export class BillsService {
           eventDate: ret.completedAt ?? null,
           quantity: round4(weight),
           unit: 'kg',
-          unitPrice: round4(q.amount),
+          unitPrice: round4(convRet.amount),
           meta: { weightKg: round4(weight), originalOrderNo: ret.originalOrderNo ?? null },
         },
       });
@@ -1208,12 +1663,15 @@ export class BillsService {
       (p) => localPeriodOf(p.consumedAt, this.resolveEventTz(p.warehouse)) === period,
     );
     for (const pkg of packagingConsumptions) {
-      const amount = round2(Number(pkg.totalAmount ?? 0));
-      if (amount <= 0) continue;
+      const rawAmt = round2(Number(pkg.totalAmount ?? 0));
+      if (rawAmt <= 0) continue;
+      const convPkg = convertCurrency(rawAmt, pkg.currency, `包材耗材 ${pkg.orderNo ?? pkg.id}`);
+      const amount = convPkg.amount;
       const pkgDest = parseWarehouseAddress(pkg.warehouse?.address);
       await fold({
         freight: null,
         handling: { feeType: 'PACKAGING_MATERIAL', amount, card: '包材实耗单价' },
+        eventActuals: [],
         originCountry: pkgDest.countryCode,
         dest: pkgDest,
         carrier: null,
@@ -1225,9 +1683,14 @@ export class BillsService {
           eventDate: pkg.consumedAt ?? null,
           quantity: Number(pkg.qty ?? 1),
           unit: 'pcs',
-          unitPrice: round4(Number(pkg.unitPriceSnapshot ?? amount)),
+          unitPrice: round4(Number(pkg.unitPriceSnapshot ?? amount) * convPkg.fxRate),
           description: pkg.material?.name ? `包材耗材：${pkg.material.name}` : LABEL.PACKAGING_MATERIAL,
-          meta: { materialCode: pkg.material?.code ?? null, materialName: pkg.material?.name ?? null, orderNo: pkg.orderNo ?? null },
+          meta: {
+            materialCode: pkg.material?.code ?? null,
+            materialName: pkg.material?.name ?? null,
+            orderNo: pkg.orderNo ?? null,
+            ...(convPkg.converted ? { sourceCurrency: convPkg.sourceCurrency, fxRate: convPkg.fxRate } : {}),
+          },
         },
       });
     }
@@ -1237,12 +1700,15 @@ export class BillsService {
       (f) => localPeriodOf(f.chargedAt, this.resolveEventTz(f.warehouse)) === period,
     );
     for (const fc of fbaCharges) {
-      const amount = round2(Number(fc.totalAmount ?? 0));
-      if (amount <= 0) continue;
+      const rawAmt = round2(Number(fc.totalAmount ?? 0));
+      if (rawAmt <= 0) continue;
+      const convFba = convertCurrency(rawAmt, fc.currency, `FBA增值费 ${fc.refNo}`);
+      const amount = convFba.amount;
       const fcDest = parseWarehouseAddress(fc.warehouse?.address);
       await fold({
         freight: null,
         handling: { feeType: 'FBA_VAS_FEE', amount, card: 'FBA增值/手工价目' },
+        eventActuals: [],
         originCountry: fcDest.countryCode,
         dest: fcDest,
         carrier: null,
@@ -1254,11 +1720,60 @@ export class BillsService {
           eventDate: fc.chargedAt ?? null,
           quantity: Number(fc.qty ?? 1),
           unit: 'pcs',
-          unitPrice: round4(Number(fc.unitPriceSnapshot ?? amount)),
+          unitPrice: round4(Number(fc.unitPriceSnapshot ?? amount) * convFba.fxRate),
           description: fc.feeName || LABEL.FBA_VAS_FEE,
-          meta: { feeRuleCode: fc.feeRuleCode ?? null, feeName: fc.feeName ?? null },
+          meta: {
+            feeRuleCode: fc.feeRuleCode ?? null,
+            feeName: fc.feeName ?? null,
+            ...(convFba.converted ? { sourceCurrency: convFba.sourceCurrency, fxRate: convFba.fxRate } : {}),
+          },
         },
       });
+    }
+
+    // ─── P1-1: VAS Work Order Billable Fees (+ tax at warehouse province) ─
+    const vasOrders = (rawVasOrders as any[]).filter(
+      (v) => v.completedAt && localPeriodOf(v.completedAt, this.resolveEventTz(v.warehouse)) === period,
+    );
+    for (const vas of vasOrders) {
+      const vasDest = parseWarehouseAddress(vas.warehouse?.address);
+      const billableFees = Array.isArray(vas.feeItems)
+        ? (vas.feeItems as any[]).filter((fi) => fi.billable !== false && Number(fi.amount ?? 0) > 0)
+        : [];
+      for (const fi of billableFees) {
+        const rawAmt = round2(Number(fi.amount ?? 0));
+        if (rawAmt <= 0) continue;
+        const convVas = convertCurrency(rawAmt, vas.currency, `VAS增值工单 ${vas.vasNo}`);
+        const amount = convVas.amount;
+        await fold({
+          freight: null,
+          handling: { feeType: 'VAS_WORK_ORDER_FEE', amount, card: `VAS增值工单 (${vas.vasType})` },
+          eventActuals: [],
+          originCountry: vasDest.countryCode,
+          dest: vasDest,
+          carrier: null,
+          appliesTo: ['HANDLING'],
+          source: {
+            sourceType: 'VAS_WORK_ORDER',
+            sourceId: `${vas.id}:${fi.id}`,
+            sourceNo: vas.vasNo,
+            eventDate: vas.completedAt ?? null,
+            quantity: Number(fi.qty ?? 1),
+            unit: 'pcs',
+            unitPrice: round4(Number(fi.unitPrice ?? amount) * convVas.fxRate),
+            description: `${vas.vasNo} · ${fi.feeName || LABEL.VAS_WORK_ORDER_FEE}`,
+            meta: {
+              vasWorkOrderId: vas.id,
+              vasNo: vas.vasNo,
+              vasType: vas.vasType,
+              itemCode: fi.itemCode,
+              feeName: fi.feeName,
+              laborMinutes: vas.laborMinutes ?? 0,
+              ...(convVas.converted ? { sourceCurrency: convVas.sourceCurrency, fxRate: convVas.fxRate } : {}),
+            },
+          },
+        });
+      }
     }
 
     // ─── Phase 4: Manual Receivables / Credit Memos ──────────────────
@@ -1267,9 +1782,14 @@ export class BillsService {
     );
     const includedManualChargeIds: string[] = [];
     for (const mc of manualCharges) {
-      const amount = round2(Number(mc.amount ?? 0));
-      if (amount === 0) continue;
+      const rawAmt = round2(Number(mc.amount ?? 0));
+      if (rawAmt === 0) continue;
+      const convMc = convertCurrency(rawAmt, mc.currency, `手工应收 ${mc.chargeNo ?? mc.id}`);
+      const amount = convMc.amount;
       includedManualChargeIds.push(mc.id);
+      const isClawback = mc.chargeType === 'CARRIER_CLAWBACK';
+      const mcFeeType = isClawback ? 'CARRIER_CLAWBACK' : 'MANUAL_RECEIVABLE';
+      const mcCardLabel = isClawback ? '尾程账单核销追补' : '手工应收台账';
       if (mc.taxable) {
         const mcDest = parseWarehouseAddress(mc.warehouse?.address);
         if (!mcDest.countryCode || !mcDest.jurisdiction) {
@@ -1277,7 +1797,8 @@ export class BillsService {
         }
         await fold({
           freight: null,
-          handling: { feeType: 'MANUAL_RECEIVABLE', amount, card: '手工应收台账' },
+          handling: { feeType: mcFeeType, amount, card: mcCardLabel },
+          eventActuals: [],
           originCountry: mcDest.countryCode,
           dest: mcDest,
           carrier: null,
@@ -1290,21 +1811,22 @@ export class BillsService {
             quantity: 1,
             unit: 'charge',
             unitPrice: round4(amount),
-            description: mc.description || LABEL.MANUAL_RECEIVABLE,
+            description: mc.description || LABEL[mcFeeType],
             meta: {
               chargeType: mc.chargeType ?? null,
               taxable: true,
               unresolvedWarehouseTax: !mcDest.countryCode || !mcDest.jurisdiction,
+              ...(convMc.converted ? { sourceCurrency: convMc.sourceCurrency, fxRate: convMc.fxRate } : {}),
             },
           },
         });
       } else {
-        addBase('MANUAL_RECEIVABLE', amount, '手工应收台账（免税）');
+        addBase(mcFeeType, amount, `${mcCardLabel}（免税）`);
         chargeDetails.push({
           sourceType: 'MANUAL_CHARGE',
           sourceId: mc.id,
           sourceNo: mc.chargeNo ?? null,
-          feeType: 'MANUAL_RECEIVABLE',
+          feeType: mcFeeType,
           kind: 'BASE',
           description: mc.description || '手工应收台账（免税）',
           eventDate: mc.chargeDate ?? null,
@@ -1313,7 +1835,11 @@ export class BillsService {
           unitPrice: round4(amount),
           amount: round2(amount),
           currency: billCurrency,
-          meta: { chargeType: mc.chargeType ?? null, taxable: false } as Prisma.InputJsonValue,
+          meta: {
+            chargeType: mc.chargeType ?? null,
+            taxable: false,
+            ...(convMc.converted ? { sourceCurrency: convMc.sourceCurrency, fxRate: convMc.fxRate } : {}),
+          } as Prisma.InputJsonValue,
         });
       }
     }
@@ -1321,10 +1847,12 @@ export class BillsService {
     // ─── Storage: CBM·day by age band, from the daily snapshots ───────
     const storage = await this.storageCharges(customerId, utcFrom, utcTo, atIso, bump);
     for (const g of storage.groups) {
+      const convSt = convertCurrency(g.amount, g.currency, `仓储费 ${g.warehouseCode ?? g.warehouseId}`);
       const stDest = parseWarehouseAddress(g.warehouseAddress);
       await fold({
         freight: null,
-        handling: { feeType: g.feeType, amount: g.amount, card: g.card },
+        handling: { feeType: g.feeType, amount: convSt.amount, card: g.card },
+        eventActuals: [],
         originCountry: stDest.countryCode,
         dest: stDest,
         carrier: null,
@@ -1336,9 +1864,15 @@ export class BillsService {
           eventDate: utcTo,
           quantity: round4(g.cbmDays),
           unit: 'CBM·day',
-          unitPrice: g.cbmDays > 0 ? round4(g.amount / g.cbmDays) : 0,
+          unitPrice: g.cbmDays > 0 ? round4(convSt.amount / g.cbmDays) : 0,
           description: `${LABEL[g.feeType] ?? g.feeType}（${g.warehouseCode ?? g.warehouseId}，${round4(g.cbmDays)} CBM·天）`,
-          meta: { warehouseId: g.warehouseId, warehouseCode: g.warehouseCode ?? null, cbmDays: round4(g.cbmDays), period },
+          meta: {
+            warehouseId: g.warehouseId,
+            warehouseCode: g.warehouseCode ?? null,
+            cbmDays: round4(g.cbmDays),
+            period,
+            ...(convSt.converted ? { sourceCurrency: convSt.sourceCurrency, fxRate: convSt.fxRate } : {}),
+          },
         },
       });
     }
@@ -1473,6 +2007,7 @@ export class BillsService {
         returnOrders: returns.length,
       },
       includedManualChargeIds,
+      billedFreezeOrderIds,
     };
   }
 
@@ -1504,6 +2039,7 @@ export class BillsService {
         amount: number;
         cbmDays: number;
         card?: string;
+        currency?: string;
         warehouseAddress: string | null;
       }>,
       cbmDays: new Map<string, number>(),
@@ -1522,10 +2058,15 @@ export class BillsService {
     }
     const coveredFrom = first.snapshotDate > from ? first.snapshotDate : from;
 
-    const [rows, moved, lastBefore] = await Promise.all([
+    const [rows, lpnRows, moved, lastBefore] = await Promise.all([
       this.prisma.inventoryDailySnapshot.findMany({
         where: { customerId, snapshotDate: { gte: from, lt: to } },
       }),
+      (this.prisma as any).lpnDailySnapshot?.findMany
+        ? (this.prisma as any).lpnDailySnapshot.findMany({
+            where: { customerId, snapshotDate: { gte: from, lt: to } },
+          })
+        : Promise.resolve([]),
       this.prisma.inventoryTransaction.count({ where: { customerId, createdAt: { gte: from, lt: to } } }),
       this.prisma.inventorySnapshotRun.findFirst({
         where: { snapshotDate: { lt: from } }, orderBy: { snapshotDate: 'desc' },
@@ -1534,7 +2075,7 @@ export class BillsService {
     const carriedIn = lastBefore
       ? await this.prisma.inventoryDailySnapshot.count({ where: { customerId, snapshotDate: lastBefore.snapshotDate } })
       : 0;
-    if (!rows.length && !moved && !carriedIn) return out;
+    if (!rows.length && !(lpnRows as any[]).length && !moved && !carriedIn) return out;
 
     if (coveredFrom > from) {
       out.notes.push(`仓储费自 ${isoDay(coveredFrom)} 起计：此前没有库存快照，无法追溯。`);
@@ -1556,7 +2097,7 @@ export class BillsService {
     // One quote per age band, not per lot-day: the quote reports the band it hit.
     // The band's unit price is used as is — a minimum fee per lot per day would
     // not be a floor on anything a customer recognises, and the storage cards carry none.
-    type Band = { lo: number; hi: number; unitPrice: number | null; card?: string; reason: string };
+    type Band = { lo: number; hi: number; unitPrice: number | null; card?: string; currency?: string; reason: string };
     const bands = new Map<string, Band[]>();
     const priceFor = async (type: StorageType, age: number): Promise<Band> => {
       const known = (bands.get(type) ?? []).find((b) => age >= b.lo && age < b.hi);
@@ -1571,7 +2112,9 @@ export class BillsService {
           lo: q.rangeStart === null ? 0 : Number(q.rangeStart),
           hi: q.rangeEnd === null ? Infinity : Number(q.rangeEnd),
           unitPrice: q.quoteOnRequest || q.unitPrice === null ? null : q.unitPrice,
-          card: q.rateCardName, reason: '该库龄区间为面议价',
+          card: q.rateCardName,
+          currency: q.currency,
+          reason: '该库龄区间为面议价',
         };
       } catch (e: any) {
         band = { lo: age, hi: age + 1, unitPrice: null, reason: e?.message ?? '未知错误' };
@@ -1580,7 +2123,7 @@ export class BillsService {
       return band;
     };
 
-    const groups = new Map<string, { warehouseId: string; feeType: string; amount: number; cbmDays: number; card?: string }>();
+    const groups = new Map<string, { warehouseId: string; feeType: string; amount: number; cbmDays: number; card?: string; currency?: string }>();
     for (const r of rows) {
       if (r.storageType !== 'DROPSHIP' && r.storageType !== 'FBA') {
         bump('在库库存未标注业务线（一件代发 / FBA转运），无法确定仓储费率');
@@ -1597,10 +2140,81 @@ export class BillsService {
       }
       const feeType = STORAGE_ITEM_CODE[r.storageType];
       const key = `${r.warehouseId}/${feeType}`;
-      const g = groups.get(key) ?? { warehouseId: r.warehouseId, feeType, amount: 0, cbmDays: 0, card: band.card };
+      const g = groups.get(key) ?? { warehouseId: r.warehouseId, feeType, amount: 0, cbmDays: 0, card: band.card, currency: band.currency };
       const cbm = Number(r.volumeCbm);
       g.amount += band.unitPrice * cbm;
       g.cbmDays += cbm;
+      groups.set(key, g);
+    }
+
+    // P1-2: Bill FBA / transit LPN container daily snapshots (prefer PER_PALLET_DAY card, else fallback to CBM·day)
+    const palletBandCache = new Map<number, { unitPrice: number | null; card?: string; currency?: string }>();
+    const tryQuotePalletDay = async (age: number) => {
+      if (palletBandCache.has(age)) return palletBandCache.get(age)!;
+      try {
+        const q = await this.rateCards.quote({
+          customerId,
+          type: 'STORAGE',
+          itemCode: 'STORAGE_PALLET_FBA',
+          tierBasis: 'STORAGE_DAYS',
+          value: age,
+          quantity: 1,
+          at: atIso,
+        } as any);
+        const res = {
+          unitPrice: q.quoteOnRequest || q.unitPrice === null ? null : q.unitPrice,
+          card: q.rateCardName,
+          currency: q.currency,
+        };
+        palletBandCache.set(age, res);
+        return res;
+      } catch {
+        const miss = { unitPrice: null };
+        palletBandCache.set(age, miss);
+        return miss;
+      }
+    };
+
+    for (const lr of lpnRows as any[]) {
+      const age = Math.max(1, Number(lr.ageDays ?? 1));
+      const cbm = Number(lr.volumeCbm ?? 0);
+      if (lr.containerType === 'PALLET') {
+        const pal = await tryQuotePalletDay(age);
+        if (pal.unitPrice !== null) {
+          const feeType = 'STORAGE_PALLET_FBA';
+          const key = `${lr.warehouseId}/${feeType}`;
+          const g = groups.get(key) ?? {
+            warehouseId: lr.warehouseId,
+            feeType,
+            amount: 0,
+            cbmDays: 0,
+            card: pal.card,
+            currency: pal.currency,
+          };
+          g.amount += pal.unitPrice; // 1 pallet-day
+          g.cbmDays += 1;
+          groups.set(key, g);
+          continue;
+        }
+      }
+      const stType: StorageType = lr.storageType === 'DROPSHIP' ? 'DROPSHIP' : 'FBA';
+      const band = await priceFor(stType, age);
+      if (band.unitPrice === null) {
+        bump(`FBA 容器仓储费无法计价：${band.reason}`);
+        continue;
+      }
+      const feeType = STORAGE_ITEM_CODE[stType];
+      const key = `${lr.warehouseId}/${feeType}`;
+      const g = groups.get(key) ?? {
+        warehouseId: lr.warehouseId,
+        feeType,
+        amount: 0,
+        cbmDays: 0,
+        card: band.card,
+        currency: band.currency,
+      };
+      g.amount += band.unitPrice * Math.max(0.0001, cbm);
+      g.cbmDays += Math.max(0.0001, cbm);
       groups.set(key, g);
     }
 
@@ -1618,6 +2232,7 @@ export class BillsService {
         amount: round2(g.amount),
         cbmDays: g.cbmDays,
         card: g.card,
+        currency: g.currency,
         warehouseAddress: wh?.address ?? null,
       });
       out.cbmDays.set(g.feeType, (out.cbmDays.get(g.feeType) ?? 0) + g.cbmDays);
@@ -1693,33 +2308,148 @@ export class BillsService {
     return nextDocNo(prefix, last?.billNo ?? null);
   }
 
-  /** max(actual, volumetric), preferring the figures packing actually recorded. */
-  private chargeableWeight(o: {
-    packageBillingWeight: any; packageActualWeight: any; totalWeightKg: any;
-    packageLength: any; packageWidth: any; packageHeight: any;
-  }): number {
-    const billing = Number(o.packageBillingWeight ?? 0);
-    if (billing > 0) return billing; // packing already settled it
+  /**
+   * P0-1: Configurable DIM weight calculation (Customer.customDimDivisor -> RateCard.dimDivisor -> 5000,
+   * with optional dimExemptionRatio). Falls back to packageBillingWeight when no explicit dimensions exist.
+   */
+  private chargeableWeight(
+    o: {
+      packageBillingWeight: any; packageActualWeight: any; totalWeightKg: any;
+      packageLength: any; packageWidth: any; packageHeight: any;
+    },
+    dimPolicy: { dimDivisor: number; dimExemptionRatio: number | null } = {
+      dimDivisor: VOLUMETRIC_DIVISOR,
+      dimExemptionRatio: null,
+    },
+  ) {
     const actual = Number(o.packageActualWeight ?? 0) || Number(o.totalWeightKg ?? 0);
-    const vol =
-      (Number(o.packageLength ?? 0) * Number(o.packageWidth ?? 0) * Number(o.packageHeight ?? 0)) /
-      VOLUMETRIC_DIVISOR;
-    return Math.max(actual, vol);
+    const l = Number(o.packageLength ?? 0);
+    const w = Number(o.packageWidth ?? 0);
+    const h = Number(o.packageHeight ?? 0);
+    if (l > 0 && w > 0 && h > 0) {
+      return computeChargeableWeight({
+        actualWeightKg: actual,
+        lengthCm: l,
+        widthCm: w,
+        heightCm: h,
+        dimDivisor: dimPolicy.dimDivisor,
+        dimExemptionRatio: dimPolicy.dimExemptionRatio,
+      });
+    }
+    const billing = Number(o.packageBillingWeight ?? 0);
+    if (billing > 0) {
+      return {
+        actualWeightKg: actual,
+        volumetricWeightKg: 0,
+        chargeableWeightKg: billing,
+        basis: 'ACTUAL' as const,
+        dimDivisor: dimPolicy.dimDivisor,
+        dimExempted: false,
+      };
+    }
+    return computeChargeableWeight({
+      actualWeightKg: actual,
+      dimDivisor: dimPolicy.dimDivisor,
+      dimExemptionRatio: dimPolicy.dimExemptionRatio,
+    });
+  }
+
+  private boxChargeableWeight(
+    b: { length?: any; width?: any; height?: any; actualWeight?: any; chargeWeight?: any },
+    dimPolicy: { dimDivisor: number; dimExemptionRatio: number | null },
+  ): number {
+    const actual = Number(b.actualWeight ?? 0);
+    const l = Number(b.length ?? 0);
+    const w = Number(b.width ?? 0);
+    const h = Number(b.height ?? 0);
+    if (l > 0 && w > 0 && h > 0) {
+      return computeChargeableWeight({
+        actualWeightKg: actual,
+        lengthCm: l,
+        widthCm: w,
+        heightCm: h,
+        dimDivisor: dimPolicy.dimDivisor,
+        dimExemptionRatio: dimPolicy.dimExemptionRatio,
+      }).chargeableWeightKg;
+    }
+    return Number(b.chargeWeight ?? b.actualWeight ?? 0);
   }
 
   /**
-   * quote() but non-fatal: one unpriceable order must not abort a whole month's
-   * bill, so the reason is returned and recorded as a line instead.
+   * P0-1: Probe-then-scale quote helper.
+   * Fixes the PER_KG / PER_ITEM quantity=1 bug: if the matched band prices PER_KG,
+   * re-quotes with quantity=weightForScale; if PER_ITEM/PER_CARTON/PER_PALLET/PER_LABEL,
+   * re-quotes with quantity=qtyForScale.
    */
-  private async tryQuote(args: any): Promise<{ amount: number | null; card?: string; reason: string }> {
+  private async tryQuoteScaled(args: {
+    customerId: string;
+    type: string;
+    carrier?: string;
+    itemCode?: string;
+    origin?: string;
+    destination?: string;
+    tierBasis?: string;
+    value?: number;
+    at: string;
+    weightForScale: number;
+    qtyForScale: number;
+  }): Promise<{ amount: number | null; card?: string; currency?: string; chargeUnit?: string; reason: string }> {
     try {
-      const q = await this.rateCards.quote(args);
-      if (q.quoteOnRequest || q.amount === null) {
-        return { amount: null, card: q.rateCardName, reason: '该区间为面议价' };
+      const baseDto = {
+        customerId: args.customerId,
+        type: args.type,
+        carrier: args.carrier,
+        itemCode: args.itemCode,
+        origin: args.origin,
+        destination: args.destination,
+        tierBasis: args.tierBasis,
+        value: args.value,
+        at: args.at,
+      };
+      const probe = await this.rateCards.quote({ ...baseDto, quantity: 1 });
+      if (probe.quoteOnRequest || probe.amount === null) {
+        return { amount: null, card: probe.rateCardName, currency: probe.currency, chargeUnit: probe.chargeUnit, reason: '该区间为面议价' };
       }
-      return { amount: q.amount, card: q.rateCardName, reason: '' };
+      let finalQuote: Awaited<ReturnType<RateCardsService['quote']>> = probe;
+      if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit) && args.weightForScale > 0 && args.weightForScale !== 1) {
+        finalQuote = await this.rateCards.quote({ ...baseDto, quantity: args.weightForScale });
+      } else if (QTY_SCALED_UNITS.has(probe.chargeUnit) && args.qtyForScale > 0 && args.qtyForScale !== 1) {
+        finalQuote = await this.rateCards.quote({ ...baseDto, quantity: args.qtyForScale });
+      }
+      if (finalQuote.quoteOnRequest || finalQuote.amount === null) {
+        return { amount: null, card: finalQuote.rateCardName, currency: finalQuote.currency, chargeUnit: finalQuote.chargeUnit, reason: '该区间为面议价' };
+      }
+      return {
+        amount: finalQuote.amount,
+        card: finalQuote.rateCardName,
+        currency: finalQuote.currency,
+        chargeUnit: finalQuote.chargeUnit,
+        reason: '',
+      };
     } catch (e: any) {
       return { amount: null, reason: e?.message ?? '未知错误' };
+    }
+  }
+
+  /** Optional multi-piece extra pick quote (OUTBOUND_EXTRA_PICK). Silently returns null when unconfigured. */
+  private async tryQuoteOptionalExtraPick(args: {
+    customerId: string;
+    extraQty: number;
+    at: string;
+  }): Promise<{ amount: number | null; card?: string; currency?: string } | null> {
+    try {
+      const q = await this.rateCards.quote({
+        customerId: args.customerId,
+        type: 'FULFILLMENT',
+        itemCode: 'OUTBOUND_EXTRA_PICK',
+        value: args.extraQty,
+        quantity: args.extraQty,
+        at: args.at,
+      });
+      if (q.quoteOnRequest || q.amount === null) return null;
+      return { amount: q.amount, card: q.rateCardName, currency: q.currency };
+    } catch {
+      return null;
     }
   }
 }

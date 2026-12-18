@@ -24,7 +24,16 @@ export class PortalService {
       await Promise.all([
         this.prisma.customer.findUnique({
           where: { id: customerId },
-          select: { id: true, code: true, name: true, balance: true, settlementType: true, creditLimit: true },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            balance: true,
+            frozenBalance: true,
+            settlementType: true,
+            creditLimit: true,
+            billingCurrency: true,
+          },
         }),
         this.prisma.inventory.aggregate({
           where: { customerId, totalQty: { gt: 0 } },
@@ -55,7 +64,12 @@ export class PortalService {
       customer: {
         ...customer,
         balance: Number(customer.balance),
+        frozenBalance: Number(customer.frozenBalance ?? 0),
         creditLimit: Number(customer.creditLimit),
+        availableFunds:
+          Math.round(
+            (Number(customer.balance) - Number(customer.frozenBalance ?? 0) + Number(customer.creditLimit) + Number.EPSILON) * 100,
+          ) / 100,
       },
       inventory: {
         totalSkus: skuGroups.length,
@@ -301,16 +315,19 @@ export class PortalService {
     if (!body.warehouseId) throw new BadRequestException('请选择发货仓库');
     if (!body.items?.length) throw new BadRequestException('请至少添加一条商品明细');
 
-    // Phase 4 Guardrail: Credit / Balance check before self-service outbound order creation
+    // Phase 4 + P0-1 Guardrail: Credit / Balance / FrozenBalance check before self-service outbound order creation
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
-      select: { id: true, balance: true, creditLimit: true, billingCurrency: true },
+      select: { id: true, balance: true, frozenBalance: true, creditLimit: true, billingCurrency: true, enforcePrepaidHold: true },
     });
     if (!customer) throw new NotFoundException('关联客户档案不存在');
-    const availableFunds = Number(customer.balance) + Number(customer.creditLimit);
-    if (availableFunds < 0) {
+    const availableFunds =
+      Math.round(
+        (Number(customer.balance) - Number(customer.frozenBalance ?? 0) + Number(customer.creditLimit) + Number.EPSILON) * 100,
+      ) / 100;
+    if (customer.enforcePrepaidHold !== false && availableFunds < 0) {
       throw new BadRequestException(
-        `当前可用余额与信用额度不足（余额 ${Number(customer.balance)} + 额度 ${Number(customer.creditLimit)} = ${availableFunds} ${customer.billingCurrency}），请先提交付款水单充值或申请提升信用额度`,
+        `当前可用余额与信用额度不足（余额 ${Number(customer.balance)} - 已冻结 ${Number(customer.frozenBalance ?? 0)} + 额度 ${Number(customer.creditLimit)} = ${availableFunds} ${customer.billingCurrency}），请先提交付款水单充值或申请提升信用额度`,
       );
     }
 

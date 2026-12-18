@@ -344,6 +344,10 @@ export class PrintingService {
       { carrier: dto.carrier, forceRegenerate: dto.forceRegenerate ?? true },
       actor,
     );
+    if (label.labelId) {
+      return label;
+    }
+
     const order = await this.prisma.outboundOrder.findUnique({
       where: { id: orderId },
       select: { warehouseId: true, orderNo: true },
@@ -364,7 +368,7 @@ export class PrintingService {
       },
     });
 
-    return { labelId: stored.id, ...label };
+    return { ...label, labelId: stored.id };
   }
 
   async getManifestScanForm(manifestId: string) {

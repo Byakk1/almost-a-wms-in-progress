@@ -16,6 +16,8 @@ const SAFE_SELECT = {
   role: true,
   warehouseId: true,
   warehouse: { select: { code: true, name: true } },
+  customerId: true,
+  customer: { select: { code: true, name: true } },
   isActive: true,
   expiresAt: true,
   lastUsedAt: true,
@@ -41,6 +43,9 @@ export class ApiKeysService {
       warehouseCode: r.warehouse?.code ?? null,
       warehouseName: r.warehouse?.name ?? null,
       warehouse: undefined,
+      customerCode: r.customer?.code ?? null,
+      customerName: r.customer?.name ?? null,
+      customer: undefined,
     }));
   }
 
@@ -57,12 +62,24 @@ export class ApiKeysService {
       if (!wh) throw new NotFoundException('仓库不存在');
     }
 
+    let customerId: string | null = dto.customerId?.trim() || null;
+    if (dto.role === 'CUSTOMER') {
+      if (!customerId) {
+        throw new BadRequestException('签发 CUSTOMER 角色密钥时必须绑定 customerId（归属货主）');
+      }
+      const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (!customer) throw new NotFoundException('绑定货主不存在');
+    } else if (customerId) {
+      throw new BadRequestException('仅 CUSTOMER 角色 API Key 允许绑定 customerId');
+    }
+
     const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
     if (expiresAt && Number.isNaN(expiresAt.getTime())) {
       throw new BadRequestException('过期时间无效');
     }
 
-    const rawKey = `ck_live_${randomBytes(24).toString('hex')}`;
+    const prefix = dto.role === 'CUSTOMER' ? 'ck_cust_' : 'ck_live_';
+    const rawKey = `${prefix}${randomBytes(24).toString('hex')}`;
     const keyPrefix = rawKey.slice(0, 16);
     const keyHash = createHash('sha256').update(rawKey).digest('hex');
 
@@ -73,6 +90,7 @@ export class ApiKeysService {
         keyHash,
         role: dto.role,
         warehouseId,
+        customerId,
         isActive: true,
         expiresAt,
         createdBy: actor?.email ?? actor?.sub ?? null,
@@ -90,9 +108,10 @@ export class ApiKeysService {
         keyPrefix: created.keyPrefix,
         role: created.role,
         warehouseId: created.warehouseId,
+        customerId: created.customerId,
         expiresAt: created.expiresAt,
       },
-      description: `创建 API Key ${created.name}（${created.keyPrefix}..., 角色 ${created.role}）`,
+      description: `创建 API Key ${created.name}（${created.keyPrefix}..., 角色 ${created.role}${created.customerId ? `, 货主 ${created.customerId}` : ''}）`,
       operatorId: actor?.sub,
     });
 
@@ -103,6 +122,9 @@ export class ApiKeysService {
         warehouseCode: created.warehouse?.code ?? null,
         warehouseName: created.warehouse?.name ?? null,
         warehouse: undefined,
+        customerCode: created.customer?.code ?? null,
+        customerName: created.customer?.name ?? null,
+        customer: undefined,
       },
     };
   }

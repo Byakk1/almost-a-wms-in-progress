@@ -2,6 +2,7 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -130,6 +131,11 @@ export class InspectReturnLineDto {
   @IsString()
   @MaxLength(300)
   gradeNote?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  photoUrls?: string[];
 }
 
 export class InspectReturnDto {
@@ -137,6 +143,10 @@ export class InspectReturnDto {
   @IsString()
   @MaxLength(500)
   remark?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  requireDamagedPhoto?: boolean;
 
   @IsOptional()
   @IsArray()

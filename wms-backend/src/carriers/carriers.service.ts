@@ -1,21 +1,70 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { BillsService } from '../bills/bills.service';
-import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
-import { dailyPrefix, nextDocNo } from '../common/doc-no';
-import { CarrierAdapter, SandboxCarrierAdapter } from './carrier-adapter';
-import { GenerateLabelDto, ImportFuelActualsDto, TrackingWebhookDto } from './dto/carriers.dto';
+import {
+  assertWarehouseAccess,
+  NO_WAREHOUSE_SENTINEL,
+  resolveScopedWarehouseForWrite,
+  scopedWarehouseId,
+} from '../common/warehouse-scope';
+import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
+import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
+import { parseWarehouseAddress } from '../common/destination';
+import {
+  type CarrierAdapterType,
+  type CarrierAdapterV2,
+  type CarrierAddress,
+  type CarrierCustomsItem,
+  type CarrierLabelFormat,
+  type CarrierParcel,
+  type RateShopRequest,
+  SandboxCarrierAdapter,
+  createCarrierAdapter,
+} from './carrier-adapter';
+import {
+  BuyLabelDto,
+  CreateCarrierAccountDto,
+  GenerateLabelDto,
+  ImportFuelActualsDto,
+  RateShopDto,
+  TrackingWebhookDto,
+  UpdateCarrierAccountDto,
+  VoidLabelDto,
+} from './dto/carriers.dto';
 import type { ConfirmationCode } from '../bills/dto/bill.dto';
 
+const ACCOUNT_SAFE_SELECT = {
+  id: true,
+  code: true,
+  name: true,
+  adapterType: true,
+  ownerType: true,
+  warehouseId: true,
+  warehouse: { select: { id: true, code: true, name: true } },
+  customerId: true,
+  customer: { select: { id: true, code: true, name: true } },
+  carrierCode: true,
+  tokenHint: true,
+  externalAccountId: true,
+  apiBaseUrl: true,
+  labelFormat: true,
+  isDefault: true,
+  isActive: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
 /**
- * P2-03: Carrier Integration Service — pluggable label generation + tracking no
- * backfill, tracking event ingestion, and structured fuel-surcharge import.
+ * P2-03 + P0-2: Carrier Integration Service — multi-tenant CarrierAccount pool
+ * (WAREHOUSE + CUSTOMER BYOA), pluggable CarrierAdapter v2 (Sandbox / Shippo / EasyPost)
+ * for rate shopping, multi-parcel + customs label purchase, OrderLabel persistence,
+ * label void/refund, tracking event ingestion, and structured fuel-surcharge import.
  */
 @Injectable()
 export class CarriersService {
-  private readonly adapter: CarrierAdapter = new SandboxCarrierAdapter();
+  private readonly fallbackAdapter: CarrierAdapterV2 = new SandboxCarrierAdapter();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -24,61 +73,707 @@ export class CarriersService {
     private readonly billsService: BillsService,
   ) {}
 
-  async generateLabel(orderId: string, dto: GenerateLabelDto, actor?: { sub?: string }) {
-    const order = await this.prisma.outboundOrder.findUnique({ where: { id: orderId } });
+  // ─── P0-2: CarrierAccount Pool CRUD ───────────────────────────────────
+
+  private formatAccount(row: any) {
+    return {
+      ...row,
+      warehouseCode: row.warehouse?.code ?? null,
+      warehouseName: row.warehouse?.name ?? null,
+      warehouse: undefined,
+      customerCode: row.customer?.code ?? null,
+      customerName: row.customer?.name ?? null,
+      customer: undefined,
+    };
+  }
+
+  async listAccounts(query?: {
+    adapterType?: string;
+    ownerType?: string;
+    customerId?: string;
+    includeInactive?: boolean;
+  }) {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) return [];
+    const where: Record<string, unknown> = {};
+    if (!query?.includeInactive) where.isActive = true;
+    if (query?.adapterType?.trim()) where.adapterType = query.adapterType.trim().toUpperCase();
+    if (query?.ownerType?.trim()) where.ownerType = query.ownerType.trim().toUpperCase();
+    if (query?.customerId?.trim()) where.customerId = query.customerId.trim();
+    if (wh) where.OR = [{ warehouseId: wh }, { warehouseId: null }];
+
+    const rows = await this.prisma.carrierAccount.findMany({
+      where,
+      select: ACCOUNT_SAFE_SELECT,
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+    });
+    return rows.map((r) => this.formatAccount(r));
+  }
+
+  async createAccount(dto: CreateCarrierAccountDto, actor?: { sub?: string }) {
+    const code = dto.code.trim().toUpperCase();
+    const adapterType = dto.adapterType.toUpperCase() as CarrierAdapterType;
+    const ownerType = (dto.ownerType ?? 'WAREHOUSE').toUpperCase();
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId) ?? null;
+    const customerId = dto.customerId?.trim() || null;
+
+    if (ownerType === 'CUSTOMER') {
+      if (!customerId) {
+        throw new BadRequestException('货主自有账号（CUSTOMER）必须绑定 customerId');
+      }
+      const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (!customer) throw new NotFoundException('绑定货主不存在');
+    } else if (customerId) {
+      throw new BadRequestException('仅货主自有账号（CUSTOMER）允许绑定 customerId');
+    }
+
+    let encryptedApiToken: string | null = null;
+    let tokenHint: string | null = null;
+    if (adapterType !== 'SANDBOX') {
+      if (!dto.apiToken?.trim()) {
+        throw new BadRequestException(`${adapterType} 实时打单账号必须填写 apiToken`);
+      }
+      encryptedApiToken = encryptSecret(dto.apiToken.trim());
+      tokenHint = maskSecretHint(dto.apiToken.trim());
+    } else if (dto.apiToken?.trim()) {
+      encryptedApiToken = encryptSecret(dto.apiToken.trim());
+      tokenHint = maskSecretHint(dto.apiToken.trim());
+    }
+
+    try {
+      const created = await this.prisma.$transaction(async (tx) => {
+        if (dto.isDefault) {
+          await tx.carrierAccount.updateMany({
+            where: { ownerType, warehouseId, customerId, isDefault: true },
+            data: { isDefault: false },
+          });
+        }
+        const row = await tx.carrierAccount.create({
+          data: {
+            code,
+            name: dto.name.trim(),
+            adapterType,
+            ownerType,
+            warehouseId,
+            customerId,
+            carrierCode: (dto.carrierCode?.trim() || 'ALL').toUpperCase(),
+            encryptedApiToken,
+            tokenHint,
+            externalAccountId: dto.externalAccountId?.trim() || null,
+            apiBaseUrl: dto.apiBaseUrl?.trim() || null,
+            labelFormat: (dto.labelFormat ?? 'ZPL').toUpperCase(),
+            isDefault: Boolean(dto.isDefault),
+            isActive: true,
+          },
+          select: ACCOUNT_SAFE_SELECT,
+        });
+        await this.opLog.log(
+          {
+            entityType: 'CARRIER_ACCOUNT',
+            entityId: row.id,
+            action: 'CREATE',
+            afterData: {
+              code: row.code,
+              name: row.name,
+              adapterType: row.adapterType,
+              ownerType: row.ownerType,
+              warehouseId: row.warehouseId,
+              customerId: row.customerId,
+            },
+            description: `新增打单账号 ${row.code}（${row.adapterType} / ${row.ownerType}）`,
+            operatorId: actor?.sub,
+          },
+          tx,
+        );
+        return row;
+      });
+      return this.formatAccount(created);
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`打单账号编码 ${code} 已存在`);
+      }
+      throw err;
+    }
+  }
+
+  async updateAccount(id: string, dto: UpdateCarrierAccountDto, actor?: { sub?: string }) {
+    const existing = await this.prisma.carrierAccount.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('打单账号不存在');
+    assertWarehouseAccess(existing.warehouseId);
+
+    const nextAdapter = (dto.adapterType ?? existing.adapterType).toUpperCase() as CarrierAdapterType;
+    const nextOwner = (dto.ownerType ?? existing.ownerType).toUpperCase();
+    const nextCustomerId =
+      dto.customerId !== undefined ? dto.customerId?.trim() || null : existing.customerId;
+    const nextWarehouseId =
+      dto.warehouseId !== undefined
+        ? (dto.warehouseId ? resolveScopedWarehouseForWrite(dto.warehouseId) : null)
+        : existing.warehouseId;
+
+    if (nextOwner === 'CUSTOMER' && !nextCustomerId) {
+      throw new BadRequestException('货主自有账号（CUSTOMER）必须绑定 customerId');
+    }
+    if (nextOwner === 'WAREHOUSE' && nextCustomerId) {
+      throw new BadRequestException('仓主账号（WAREHOUSE）不可绑定 customerId');
+    }
+
+    let tokenPatch: { encryptedApiToken?: string | null; tokenHint?: string | null } = {};
+    if (dto.apiToken?.trim()) {
+      tokenPatch = {
+        encryptedApiToken: encryptSecret(dto.apiToken.trim()),
+        tokenHint: maskSecretHint(dto.apiToken.trim()),
+      };
+    } else if (nextAdapter !== 'SANDBOX' && !existing.encryptedApiToken) {
+      throw new BadRequestException(`切换为 ${nextAdapter} 时必须提供 apiToken`);
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (dto.isDefault) {
+        await tx.carrierAccount.updateMany({
+          where: {
+            id: { not: id },
+            ownerType: nextOwner,
+            warehouseId: nextWarehouseId,
+            customerId: nextCustomerId,
+            isDefault: true,
+          },
+          data: { isDefault: false },
+        });
+      }
+      const row = await tx.carrierAccount.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+          adapterType: nextAdapter,
+          ownerType: nextOwner,
+          warehouseId: nextWarehouseId,
+          customerId: nextCustomerId,
+          ...(dto.carrierCode !== undefined
+            ? { carrierCode: (dto.carrierCode.trim() || 'ALL').toUpperCase() }
+            : {}),
+          ...(dto.externalAccountId !== undefined
+            ? { externalAccountId: dto.externalAccountId?.trim() || null }
+            : {}),
+          ...(dto.apiBaseUrl !== undefined ? { apiBaseUrl: dto.apiBaseUrl?.trim() || null } : {}),
+          ...(dto.labelFormat !== undefined ? { labelFormat: dto.labelFormat.toUpperCase() } : {}),
+          ...(dto.isDefault !== undefined ? { isDefault: dto.isDefault } : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          ...tokenPatch,
+        },
+        select: ACCOUNT_SAFE_SELECT,
+      });
+      await this.opLog.log(
+        {
+          entityType: 'CARRIER_ACCOUNT',
+          entityId: id,
+          action: 'UPDATE',
+          afterData: {
+            code: row.code,
+            adapterType: row.adapterType,
+            ownerType: row.ownerType,
+            isActive: row.isActive,
+          },
+          description: `更新打单账号 ${row.code}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      return row;
+    });
+    return this.formatAccount(updated);
+  }
+
+  async deleteAccount(id: string, actor?: { sub?: string }) {
+    const existing = await this.prisma.carrierAccount.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('打单账号不存在');
+    assertWarehouseAccess(existing.warehouseId);
+    await this.prisma.carrierAccount.delete({ where: { id } });
+    await this.opLog.log({
+      entityType: 'CARRIER_ACCOUNT',
+      entityId: id,
+      action: 'DELETE',
+      beforeData: { code: existing.code, adapterType: existing.adapterType },
+      description: `删除打单账号 ${existing.code}`,
+      operatorId: actor?.sub,
+    });
+    return { deleted: true, id };
+  }
+
+  // ─── P0-2: Adapter Resolution & Shipment Request Builder ──────────────
+
+  private buildAdapterForAccount(account: {
+    adapterType: string;
+    encryptedApiToken?: string | null;
+    apiBaseUrl?: string | null;
+    externalAccountId?: string | null;
+    labelFormat?: string | null;
+  } | null): CarrierAdapterV2 {
+    if (!account) return this.fallbackAdapter;
+    const type = (account.adapterType || 'SANDBOX').toUpperCase() as CarrierAdapterType;
+    const apiToken = account.encryptedApiToken ? decryptSecret(account.encryptedApiToken) : null;
+    return createCarrierAdapter({
+      adapterType: type,
+      apiToken,
+      apiBaseUrl: account.apiBaseUrl,
+      externalAccountId: account.externalAccountId,
+      labelFormat: (account.labelFormat === 'PDF' ? 'PDF' : 'ZPL') as CarrierLabelFormat,
+    });
+  }
+
+  private async resolveAccountForOrder(
+    order: { warehouseId: string; customerId: string; carrier?: string | null },
+    explicitAccountId?: string,
+    carrierHint?: string,
+  ) {
+    if (!this.prisma.carrierAccount?.findUnique) return null;
+
+    if (explicitAccountId?.trim()) {
+      const acc = await this.prisma.carrierAccount.findUnique({
+        where: { id: explicitAccountId.trim() },
+      });
+      if (!acc || !acc.isActive) {
+        throw new NotFoundException('指定的打单账号不存在或已停用');
+      }
+      if (acc.warehouseId && acc.warehouseId !== order.warehouseId) {
+        throw new BadRequestException('该打单账号不适用于当前出库单所属仓库');
+      }
+      if (acc.ownerType === 'CUSTOMER' && acc.customerId !== order.customerId) {
+        throw new BadRequestException('不可使用其他货主的自有打单账号（BYOA）');
+      }
+      return acc;
+    }
+
+    const candidates = await this.prisma.carrierAccount.findMany({
+      where: {
+        isActive: true,
+        OR: [{ warehouseId: order.warehouseId }, { warehouseId: null }],
+        AND: [
+          {
+            OR: [
+              { ownerType: 'WAREHOUSE' },
+              { ownerType: 'CUSTOMER', customerId: order.customerId },
+            ],
+          },
+        ],
+      },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+    });
+    if (candidates.length === 0) return null;
+
+    const carrierUpper = (carrierHint || order.carrier || '').trim().toUpperCase();
+    const score = (a: (typeof candidates)[number]) => {
+      let s = 0;
+      if (a.ownerType === 'CUSTOMER' && a.customerId === order.customerId) s += 100;
+      if (a.warehouseId === order.warehouseId) s += 40;
+      if (carrierUpper && a.carrierCode.toUpperCase() === carrierUpper) s += 30;
+      else if (a.carrierCode.toUpperCase() === 'ALL') s += 10;
+      if (a.isDefault) s += 20;
+      return s;
+    };
+
+    return [...candidates].sort((a, b) => score(b) - score(a))[0];
+  }
+
+  private buildWarehouseFromAddress(wh?: {
+    name?: string | null;
+    code?: string | null;
+    address?: string | null;
+    pickupAddress?: string | null;
+  } | null): CarrierAddress {
+    const raw = (wh?.pickupAddress || wh?.address || '').trim();
+    const parsed = parseWarehouseAddress(raw);
+    const parts = raw.split('/').map((s) => s.trim());
+    // Common structured format in Cherry WMS: Country/Province/City//Street1///Zip
+    return {
+      name: wh?.name || wh?.code || 'Cherry Warehouse',
+      street1: parts[4] || raw || '1 Warehouse Way',
+      city: parts[2] || 'Toronto',
+      state: parsed.jurisdiction || parts[1] || 'ON',
+      zip: parts[7] || 'M5V1E3',
+      country: parsed.countryCode || parts[0] || 'CA',
+    };
+  }
+
+  private buildRateShopRequest(
+    order: any,
+    carrierFilter?: string,
+    externalAccountId?: string | null,
+  ): RateShopRequest {
+    const from = this.buildWarehouseFromAddress(order.warehouse);
+    const to: CarrierAddress = {
+      name: order.recipientName || 'Recipient',
+      company: order.recipientCompany || undefined,
+      street1: order.recipientAddress1 || 'N/A',
+      street2: order.recipientAddress2 || undefined,
+      city: order.recipientCity || '',
+      state: order.recipientProvince || '',
+      zip: order.recipientZip || '',
+      country: (order.recipientCountry || from.country || 'CA').toUpperCase(),
+      phone: order.recipientPhone || undefined,
+      email: order.recipientEmail || undefined,
+    };
+
+    const boxes: Array<any> = Array.isArray(order.boxes) ? order.boxes : [];
+    let parcels: CarrierParcel[];
+    if (boxes.length > 0) {
+      parcels = boxes.map((b, idx) => ({
+        weightKg: Math.max(0.05, Number(b.weightKg ?? b.actualWeightKg ?? 1)),
+        lengthCm: Math.max(1, Number(b.lengthCm ?? 20)),
+        widthCm: Math.max(1, Number(b.widthCm ?? 15)),
+        heightCm: Math.max(1, Number(b.heightCm ?? 10)),
+        reference: b.boxNo || `BOX-${idx + 1}`,
+      }));
+    } else {
+      const weightKg = Number(
+        order.packageBillingWeight ?? order.packageActualWeight ?? order.totalWeightKg ?? 1,
+      );
+      parcels = [
+        {
+          weightKg: Number.isFinite(weightKg) && weightKg > 0 ? weightKg : 1,
+          lengthCm: Math.max(1, Number(order.packageLength ?? 20)),
+          widthCm: Math.max(1, Number(order.packageWidth ?? 15)),
+          heightCm: Math.max(1, Number(order.packageHeight ?? 10)),
+          reference: order.orderNo,
+        },
+      ];
+    }
+
+    const items: Array<any> = Array.isArray(order.items) ? order.items : [];
+    const customsItems: CarrierCustomsItem[] = items
+      .filter((it) => it.product)
+      .map((it) => {
+        const qty = Math.max(1, Number(it.shippedQty || it.packedQty || it.requiredQty || 1));
+        return {
+          description: it.product.nameEn || it.product.name || it.product.sku || 'Merchandise',
+          quantity: qty,
+          unitWeightKg: Math.max(0.01, Number(it.product.weight ?? 0.5)),
+          unitValue: Math.max(0.01, Number(it.product.declaredValue ?? it.product.actualValue ?? 10)),
+          currency: (it.product.currency || 'USD').toUpperCase(),
+          hsCode: it.product.hsCode || undefined,
+          originCountry: (it.product.originCountry || 'CN').toUpperCase(),
+          sku: it.product.sku || undefined,
+        };
+      });
+
+    return {
+      orderNo: order.orderNo,
+      from,
+      to,
+      parcels,
+      customsItems,
+      carrierFilter: carrierFilter?.trim() || undefined,
+      externalAccountId: externalAccountId || undefined,
+    };
+  }
+
+  private async loadOrderForCarrier(orderId: string) {
+    const order = await this.prisma.outboundOrder.findUnique({
+      where: { id: orderId },
+      include: {
+        warehouse: true,
+        boxes: true,
+        items: { include: { product: true } },
+      },
+    });
     if (!order) throw new NotFoundException('出库单不存在');
     assertWarehouseAccess(order.warehouseId);
+    return order;
+  }
+
+  // ─── P0-2: Rate-Shop, BuyLabel & VoidLabel ────────────────────────────
+
+  async rateShop(orderId: string, dto: RateShopDto = {}) {
+    const order = await this.loadOrderForCarrier(orderId);
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('已取消的出库单不可询价');
+    }
+
+    const account = await this.resolveAccountForOrder(order, dto.carrierAccountId, dto.carrier);
+    const adapter = this.buildAdapterForAccount(account);
+    const req = this.buildRateShopRequest(
+      order,
+      dto.carrier || (account?.carrierCode && account.carrierCode !== 'ALL' ? account.carrierCode : undefined),
+      account?.externalAccountId,
+    );
+    const quotes = await adapter.rateShop(req);
+
+    return {
+      orderId: order.id,
+      orderNo: order.orderNo,
+      carrierAccountId: account?.id ?? null,
+      carrierAccountCode: account?.code ?? 'BUILTIN_SANDBOX',
+      ownerType: account?.ownerType ?? 'WAREHOUSE',
+      adapter: adapter.name,
+      parcelCount: req.parcels.length,
+      customsItemCount: req.customsItems?.length ?? 0,
+      quotes,
+    };
+  }
+
+  async buyLabel(orderId: string, dto: BuyLabelDto = {}, actor?: { sub?: string }) {
+    const order = await this.loadOrderForCarrier(orderId);
     if (order.status === 'CANCELLED') {
       throw new BadRequestException('已取消的出库单不可生成面单');
     }
     if (order.trackingNo && !dto.forceRegenerate) {
-      throw new BadRequestException(`出库单 ${order.orderNo} 已有跟踪号 ${order.trackingNo}，如需重打请传 forceRegenerate=true`);
+      throw new BadRequestException(
+        `出库单 ${order.orderNo} 已有跟踪号 ${order.trackingNo}，如需重打请传 forceRegenerate=true`,
+      );
     }
 
-    const carrier = (dto.carrier ?? order.carrier ?? 'STANDARD').trim();
-    const weightKg = Number(order.packageBillingWeight ?? order.packageActualWeight ?? order.totalWeightKg ?? 1);
-    const label = await this.adapter.createLabel({
-      orderNo: order.orderNo,
-      carrier,
-      recipientName: order.recipientName ?? 'RECIPIENT',
-      recipientAddress: order.recipientAddress1 ?? '',
-      recipientProvince: order.recipientProvince ?? '',
-      recipientZip: order.recipientZip ?? '',
-      recipientCountry: order.recipientCountry ?? 'CA',
-      weightKg: Number.isFinite(weightKg) && weightKg > 0 ? weightKg : 1,
+    const account = await this.resolveAccountForOrder(order, dto.carrierAccountId, dto.carrier);
+    const adapter = this.buildAdapterForAccount(account);
+    const baseReq = this.buildRateShopRequest(order, dto.carrier, account?.externalAccountId);
+    const format: CarrierLabelFormat =
+      dto.labelFormat ?? (account?.labelFormat === 'PDF' ? 'PDF' : 'ZPL');
+
+    const purchased = await adapter.buyLabel({
+      ...baseReq,
+      carrier: dto.carrier?.trim() || order.carrier || undefined,
+      serviceLevel: dto.serviceLevel?.trim() || undefined,
+      rateId: dto.rateId?.trim() || undefined,
+      shipmentId: dto.shipmentId?.trim() || undefined,
+      labelFormat: format,
     });
 
-    await this.prisma.$transaction(async (tx) => {
+    const ext = purchased.labelFormat === 'PDF' ? 'pdf' : 'zpl';
+    const fileName = `${order.orderNo}-${purchased.trackingNo}.${ext}`;
+
+    const createdLabel = await this.prisma.$transaction(async (tx) => {
       await tx.outboundOrder.update({
         where: { id: orderId },
-        data: { carrier: label.carrier, trackingNo: label.trackingNo },
+        data: {
+          carrier: purchased.carrier,
+          trackingNo: purchased.trackingNo,
+          ...(purchased.serviceLevel ? { serviceName: purchased.serviceLevel } : {}),
+        },
       });
+
+      let savedLabel: any = null;
+      if (tx.orderLabel?.create) {
+        savedLabel = await tx.orderLabel.create({
+          data: {
+            outboundOrderId: orderId,
+            warehouseId: order.warehouseId,
+            carrierAccountId: account?.id ?? null,
+            source: 'CARRIER_API',
+            format: purchased.labelFormat,
+            fileName,
+            contentBase64: purchased.labelPayloadBase64,
+            carrier: purchased.carrier,
+            serviceLevel: purchased.serviceLevel ?? null,
+            trackingNo: purchased.trackingNo,
+            externalShipmentId: purchased.externalShipmentId,
+            externalRateId: purchased.externalRateId ?? null,
+            carrierQuotedCost: purchased.carrierQuotedCost,
+            costCurrency: purchased.costCurrency,
+            status: 'ACTIVE',
+            uploadedBy: actor?.sub ?? null,
+          },
+        });
+      }
+
       await this.opLog.log(
         {
           entityType: 'OUTBOUND_ORDER',
           entityId: orderId,
           action: 'GENERATE_LABEL',
           beforeData: { carrier: order.carrier, trackingNo: order.trackingNo },
-          afterData: { carrier: label.carrier, trackingNo: label.trackingNo, adapter: label.adapter },
-          description: `生成面单并回填跟踪号 ${label.trackingNo}（${label.carrier}）`,
+          afterData: {
+            carrier: purchased.carrier,
+            serviceLevel: purchased.serviceLevel ?? null,
+            trackingNo: purchased.trackingNo,
+            adapter: purchased.adapter,
+            carrierAccountId: account?.id ?? null,
+            ownerType: account?.ownerType ?? 'WAREHOUSE',
+            externalShipmentId: purchased.externalShipmentId,
+            carrierQuotedCost: purchased.carrierQuotedCost,
+            costCurrency: purchased.costCurrency,
+            labelId: savedLabel?.id ?? null,
+          },
+          description: `生成面单并回填跟踪号 ${purchased.trackingNo}（${purchased.carrier} / ${purchased.adapter}）`,
           operatorId: actor?.sub,
         },
         tx,
       );
+
       await this.integrations.enqueueEvent(
         {
           eventType: 'ORDER_LABEL_GENERATED',
           entityType: 'OUTBOUND_ORDER',
           entityId: orderId,
           warehouseId: order.warehouseId,
-          payload: { orderNo: order.orderNo, carrier: label.carrier, trackingNo: label.trackingNo },
+          customerId: order.customerId,
+          payload: {
+            orderNo: order.orderNo,
+            carrier: purchased.carrier,
+            serviceLevel: purchased.serviceLevel ?? null,
+            trackingNo: purchased.trackingNo,
+            labelId: savedLabel?.id ?? null,
+            ownerType: account?.ownerType ?? 'WAREHOUSE',
+          },
         },
         tx,
       );
+
+      return savedLabel;
     });
 
-    return { orderId, orderNo: order.orderNo, ...label };
+    return {
+      orderId,
+      orderNo: order.orderNo,
+      labelId: createdLabel?.id ?? null,
+      carrierAccountId: account?.id ?? null,
+      ownerType: account?.ownerType ?? 'WAREHOUSE',
+      carrier: purchased.carrier,
+      serviceLevel: purchased.serviceLevel ?? null,
+      trackingNo: purchased.trackingNo,
+      externalShipmentId: purchased.externalShipmentId,
+      carrierQuotedCost: purchased.carrierQuotedCost,
+      costCurrency: purchased.costCurrency,
+      labelFormat: purchased.labelFormat,
+      labelPayload: purchased.labelPayloadText ?? purchased.labelPayloadBase64,
+      labelPayloadBase64: purchased.labelPayloadBase64,
+      adapter: purchased.adapter,
+    };
   }
+
+  /** Legacy v1 alias: routes to v2 buyLabel(). */
+  async generateLabel(orderId: string, dto: GenerateLabelDto, actor?: { sub?: string }) {
+    return this.buyLabel(orderId, dto, actor);
+  }
+
+  async voidLabel(labelId: string, dto: VoidLabelDto = {}, actor?: { sub?: string }) {
+    const label = await this.prisma.orderLabel.findUnique({
+      where: { id: labelId },
+      include: {
+        carrierAccount: true,
+        outboundOrder: { select: { id: true, orderNo: true, customerId: true, warehouseId: true } },
+      },
+    });
+    if (!label) throw new NotFoundException('面单记录不存在');
+    assertWarehouseAccess(label.warehouseId);
+
+    if (label.source !== 'CARRIER_API' || !label.externalShipmentId) {
+      throw new BadRequestException('仅通过承运商 API 购买且带外部单号的面单支持在线作废退款');
+    }
+    if (label.status === 'VOIDED' || label.status === 'REFUNDED') {
+      return {
+        labelId: label.id,
+        status: label.status,
+        refunded: label.status === 'REFUNDED',
+        alreadyVoided: true,
+      };
+    }
+
+    const adapter = this.buildAdapterForAccount(label.carrierAccount ?? null);
+    try {
+      const res = await adapter.voidLabel({
+        externalShipmentId: label.externalShipmentId,
+        trackingNo: label.trackingNo ?? undefined,
+        reason: dto.reason,
+      });
+      const finalStatus = res.status === 'REFUNDED' ? 'REFUNDED' : 'VOIDED';
+      const now = new Date();
+
+      await this.prisma.$transaction(async (tx) => {
+        await tx.orderLabel.update({
+          where: { id: label.id },
+          data: { status: finalStatus, voidedAt: now, voidError: null },
+        });
+        await this.opLog.log(
+          {
+            entityType: 'ORDER_LABEL',
+            entityId: label.id,
+            action: 'VOID_LABEL',
+            beforeData: { status: label.status },
+            afterData: { status: finalStatus, externalRefundId: res.externalRefundId ?? null },
+            description: `作废面单 ${label.trackingNo ?? label.id}（${finalStatus}）${dto.reason ? `：${dto.reason}` : ''}`,
+            operatorId: actor?.sub,
+          },
+          tx,
+        );
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'ORDER_LABEL_VOIDED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: label.outboundOrderId,
+            warehouseId: label.warehouseId,
+            customerId: label.outboundOrder?.customerId ?? undefined,
+            payload: {
+              orderNo: label.outboundOrder?.orderNo ?? null,
+              labelId: label.id,
+              trackingNo: label.trackingNo,
+              status: finalStatus,
+              refunded: res.refunded,
+              reason: dto.reason ?? null,
+            },
+          },
+          tx,
+        );
+      });
+
+      return {
+        labelId: label.id,
+        trackingNo: label.trackingNo,
+        status: finalStatus,
+        refunded: res.refunded,
+        externalRefundId: res.externalRefundId ?? null,
+        message: res.message ?? null,
+      };
+    } catch (err) {
+      const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
+      await this.prisma.orderLabel.update({
+        where: { id: label.id },
+        data: { status: 'VOID_FAILED', voidError: errMsg },
+      });
+      await this.opLog.log({
+        entityType: 'ORDER_LABEL',
+        entityId: label.id,
+        action: 'VOID_LABEL_FAILED',
+        beforeData: { status: label.status },
+        afterData: { status: 'VOID_FAILED', voidError: errMsg },
+        description: `面单作废失败 ${label.trackingNo ?? label.id}：${errMsg}`,
+        operatorId: actor?.sub,
+      });
+      throw new BadRequestException(`面单作废失败：${errMsg}`);
+    }
+  }
+
+  /**
+   * P0-2: Best-effort post-commit label void helper invoked by InterceptsService.complete().
+   * Never throws: failures are persisted as VOID_FAILED so warehouse restocking is never rolled back.
+   */
+  async voidOrderLabels(orderId: string, reason: string, actor?: { sub?: string }) {
+    if (!this.prisma.orderLabel?.findMany) return [];
+    const labels = await this.prisma.orderLabel.findMany({
+      where: {
+        outboundOrderId: orderId,
+        source: 'CARRIER_API',
+        externalShipmentId: { not: null },
+        status: { in: ['ACTIVE', 'VOID_REQUESTED'] },
+      },
+      select: { id: true, trackingNo: true },
+    });
+
+    const summary: Array<{ labelId: string; trackingNo: string | null; status: string; error?: string }> = [];
+    for (const lb of labels) {
+      try {
+        const res = await this.voidLabel(lb.id, { reason }, actor);
+        summary.push({ labelId: lb.id, trackingNo: lb.trackingNo, status: res.status });
+      } catch (err) {
+        summary.push({
+          labelId: lb.id,
+          trackingNo: lb.trackingNo,
+          status: 'VOID_FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return summary;
+  }
+
+  // ─── Tracking Webhook, Fuel Import & Issue Sync ───────────────────────
 
   async ingestTrackingEvent(dto: TrackingWebhookDto, actor?: { sub?: string }) {
     const order = await this.prisma.outboundOrder.findFirst({

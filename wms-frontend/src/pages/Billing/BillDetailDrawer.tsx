@@ -426,8 +426,8 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
           className="mb-4"
           message={tr('Tax will be recalculated with delta posted', '确认后将重算税费并只记差额')}
           description={tr(
-            'Enter per-order average for pass-through surcharges; the system multiplies by taxable outbound order count and recalculates tax. Checked confirmations record manual sign-off and clear the provisional status.',
-            '实报实销项按「每单均摊金额」填写，系统将乘以本月应税出库笔数汇总计入并重算税费；确认项勾选即表示已人工复核。提交后账单不再是待确认状态。',
+            'Enter the monthly total carrier-invoiced amount for each pass-through surcharge; the system allocates it proportionally across eligible outbound orders by base freight and recalculates destination tax.',
+            '实报实销项按「本月承运商账单实报总额」填写，系统将按各出库单基础运费占比自动分摊至对应订单并重算目的地税费（不重复累加）；确认项勾选即表示已人工复核。提交后账单不再是待确认状态。',
           )}
         />
         <Form form={finalizeForm} layout="vertical" name="finalize">
@@ -458,8 +458,8 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
                     render: (v: number | string) => <span className="v4-mono">{toNum(v)}</span>,
                   },
                   {
-                    title: tr('Per-Order Amount', '每单均摊金额'),
-                    width: 150,
+                    title: tr('Monthly Actual Total', '本月实报总额'),
+                    width: 155,
                     render: (_: unknown, r: BillItem) => (
                       <Form.Item
                         name={`actual_${r.id}`}
@@ -478,14 +478,15 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
                     ),
                   },
                   {
-                    title: tr('Est. Total', '预计合计'),
+                    title: tr('Avg / Order', '折合单均'),
                     width: 110,
                     align: 'right' as const,
                     render: (_: unknown, r: BillItem) => (
                       <Form.Item noStyle shouldUpdate>
                         {() => {
-                          const unit = toNum(finalizeForm.getFieldValue(`actual_${r.id}`));
-                          return <span className="v4-mono font-bold">{fmtMoney(unit * toNum(r.qty))}</span>;
+                          const totalActual = toNum(finalizeForm.getFieldValue(`actual_${r.id}`));
+                          const q = toNum(r.qty);
+                          return <span className="v4-mono font-bold">{fmtMoney(q > 0 ? totalActual / q : 0)}</span>;
                         }}
                       </Form.Item>
                     ),

@@ -4,7 +4,7 @@ import {
   IsOptional, IsString, Max, Min, ValidateNested,
 } from 'class-validator';
 import {
-  MAX_DISCOUNT_RATIO, MIN_DISCOUNT_RATIO, RATE_CARD_TYPES, TIER_BASES,
+  MAX_DISCOUNT_RATIO, MIN_DISCOUNT_RATIO, RATE_CARD_ROLES, RATE_CARD_TYPES, TIER_BASES,
 } from '../rate-card.constants';
 import { RateCardItemDto, ShippingZoneDto } from './create-rate-card.dto';
 
@@ -69,6 +69,12 @@ export class QuoteDto {
     message: `价卡类型无效，可选：${RATE_CARD_TYPES.join(' / ')}`,
   })
   type!: string;
+
+  @IsOptional()
+  @IsIn(RATE_CARD_ROLES as unknown as string[], {
+    message: `价卡角色无效，可选：${RATE_CARD_ROLES.join(' / ')}`,
+  })
+  cardRole?: string; // default SELL
 
   @IsOptional() @IsString()
   carrier?: string;

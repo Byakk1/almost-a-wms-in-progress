@@ -392,6 +392,22 @@ export class ReturnsService {
           ? await this.resolveGradeLocation(tx, ret.warehouseId, line.damagedLocationId, '残品隔离库位')
           : null;
 
+        const cleanPhotos = (line.photoUrls ?? []).map((u) => u.trim()).filter(Boolean);
+        const existingPhotos: string[] = (() => {
+          try {
+            const p = (item as any).photoUrlsJson ? JSON.parse((item as any).photoUrlsJson) : [];
+            return Array.isArray(p) ? p : [];
+          } catch {
+            return [];
+          }
+        })();
+        const mergedPhotos = cleanPhotos.length > 0 ? [...new Set([...existingPhotos, ...cleanPhotos])] : existingPhotos;
+        if (dto.requireDamagedPhoto && damagedQty > 0 && mergedPhotos.length === 0) {
+          throw new BadRequestException(
+            `SKU ${item.product?.sku ?? item.productId} 存在残品（${damagedQty} 件），必须上传至少 1 张现场留证照片`,
+          );
+        }
+
         await tx.returnOrderItem.update({
           where: { id: item.id },
           data: {
@@ -401,6 +417,7 @@ export class ReturnsService {
             goodLocationId: goodLoc?.id ?? null,
             damagedLocationId: damagedLoc?.id ?? null,
             gradeNote: line.gradeNote?.trim() || null,
+            ...(mergedPhotos.length > 0 ? { photoUrlsJson: JSON.stringify(mergedPhotos) } : {}),
           },
         });
       }
@@ -427,6 +444,36 @@ export class ReturnsService {
     });
   }
 
+  private async resolveInheritedStorageType(
+    tx: any,
+    ret: { outboundOrderId?: string | null; warehouseId: string; customerId: string },
+    productId: string,
+  ): Promise<string> {
+    // 1. Check original outbound order's allocations -> inventory.storageType
+    if (ret.outboundOrderId && tx.outboundAllocation?.findFirst) {
+      const alloc = await tx.outboundAllocation.findFirst({
+        where: { outboundItem: { outboundOrderId: ret.outboundOrderId, productId } },
+        include: { inventory: { select: { storageType: true } } },
+      });
+      if (alloc?.inventory?.storageType) return alloc.inventory.storageType;
+    }
+    // 2. Fallback: look up customer's existing stock for this product in the same warehouse
+    if (tx.inventory?.findFirst) {
+      const existingStock = await tx.inventory.findFirst({
+        where: {
+          warehouseId: ret.warehouseId,
+          customerId: ret.customerId,
+          productId,
+          storageType: { not: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { storageType: true },
+      });
+      if (existingStock?.storageType) return existingStock.storageType;
+    }
+    return 'DROPSHIP';
+  }
+
   private async putReturnStock(
     tx: any,
     args: {
@@ -436,6 +483,7 @@ export class ReturnsService {
       locationId: string;
       qty: number;
       inventoryStatus: 'QUALIFIED' | 'DAMAGED';
+      storageType: string;
       returnOrder: { id: string; returnNo: string };
       reason: string;
       actor?: ReturnActor;
@@ -456,7 +504,7 @@ export class ReturnsService {
         productId: args.productId,
         locationId: args.locationId,
         inventoryStatus: args.inventoryStatus,
-        storageType: 'DROPSHIP',
+        storageType: args.storageType,
         inboundDate: { gte: dayStart },
       },
     });
@@ -483,7 +531,7 @@ export class ReturnsService {
           totalQty: args.qty,
           inboundDate: now,
           inventoryStatus: args.inventoryStatus,
-          storageType: 'DROPSHIP',
+          storageType: args.storageType,
         },
       });
     }
@@ -569,6 +617,22 @@ export class ReturnsService {
           ? await this.resolveGradeLocation(tx, ret.warehouseId, damagedLocId, '残品隔离库位')
           : null;
 
+        const cleanPhotos = (ov?.photoUrls ?? []).map((u) => u.trim()).filter(Boolean);
+        const existingPhotos: string[] = (() => {
+          try {
+            const p = (item as any).photoUrlsJson ? JSON.parse((item as any).photoUrlsJson) : [];
+            return Array.isArray(p) ? p : [];
+          } catch {
+            return [];
+          }
+        })();
+        const mergedPhotos = cleanPhotos.length > 0 ? [...new Set([...existingPhotos, ...cleanPhotos])] : existingPhotos;
+        if (dto?.requireDamagedPhoto && damagedQty > 0 && mergedPhotos.length === 0) {
+          throw new BadRequestException(
+            `SKU ${item.product?.sku ?? item.productId} 存在残品（${damagedQty} 件），必须上传至少 1 张现场留证照片`,
+          );
+        }
+
         await tx.returnOrderItem.update({
           where: { id: item.id },
           data: {
@@ -578,8 +642,11 @@ export class ReturnsService {
             goodLocationId: goodLoc?.id ?? null,
             damagedLocationId: damagedLoc?.id ?? null,
             ...(ov?.gradeNote !== undefined ? { gradeNote: ov.gradeNote?.trim() || null } : {}),
+            ...(mergedPhotos.length > 0 ? { photoUrlsJson: JSON.stringify(mergedPhotos) } : {}),
           },
         });
+
+        const inheritedStorageType = await this.resolveInheritedStorageType(tx, ret, item.productId);
 
         if (goodQty > 0 && goodLoc) {
           await this.putReturnStock(tx, {
@@ -589,6 +656,7 @@ export class ReturnsService {
             locationId: goodLoc.id,
             qty: goodQty,
             inventoryStatus: 'QUALIFIED',
+            storageType: inheritedStorageType,
             returnOrder: { id: ret.id, returnNo: ret.returnNo },
             reason: `退货良品回库 退货单 ${ret.returnNo}`,
             actor,
@@ -602,6 +670,7 @@ export class ReturnsService {
             locationId: damagedLoc.id,
             qty: damagedQty,
             inventoryStatus: 'DAMAGED',
+            storageType: inheritedStorageType,
             returnOrder: { id: ret.id, returnNo: ret.returnNo },
             reason: `退货残品入隔离库位 退货单 ${ret.returnNo}`,
             actor,

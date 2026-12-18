@@ -11,8 +11,8 @@ export class IntegrationsController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Get('webhooks')
-  async listWebhooks() {
-    return ok(await this.svc.listWebhooks());
+  async listWebhooks(@Query('customerId') customerId?: string) {
+    return ok(await this.svc.listWebhooks({ customerId }));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
@@ -33,8 +33,9 @@ export class IntegrationsController {
     @Query('page') page?: number,
     @Query('pageSize') pageSize?: number,
     @Query('status') status?: string,
+    @Query('customerId') customerId?: string,
   ) {
-    const res = await this.svc.listOutbox({ page, pageSize, status });
+    const res = await this.svc.listOutbox({ page, pageSize, status, customerId });
     return ok(res.data, res.pagination);
   }
 

@@ -31,6 +31,7 @@ const InventoryQuery = lazy(() => import('../pages/Warehouse'));
 const InventoryCheck = lazy(() => import('../pages/Warehouse/InventoryCheck'));
 const InventoryFlow = lazy(() => import('../pages/Warehouse/InventoryFlow'));
 const ReplenishmentPage = lazy(() => import('../pages/Warehouse/Replenishment'));
+const VasWorkOrdersPage = lazy(() => import('../pages/Warehouse/Vas'));
 const LocationMap = lazy(() => import('../pages/Warehouse/Location'));
 const TransitList = lazy(() => import('../pages/Transit'));
 const TransitSignout = lazy(() => import('../pages/Transit/Signout'));
@@ -72,8 +73,10 @@ const ReportsPage = lazy(() => import('../pages/Inventory/Reports'));
 const PickupsPage = lazy(() => import('../pages/Transit/Pickups'));
 const LogisticsRulesPage = lazy(() => import('../pages/Logistics/Rules'));
 const LogisticsGeoPage = lazy(() => import('../pages/Logistics/Geo'));
+const ZoneSimulatorPage = lazy(() => import('../pages/Logistics/ZoneSimulator'));
 const MasterDataPage = lazy(() => import('../pages/Settings/MasterData'));
 const FbaOrdersPage = lazy(() => import('../pages/Fba/Orders'));
+const FbaContainersPage = lazy(() => import('../pages/Fba/Containers'));
 const FbaTransfersPage = lazy(() => import('../pages/Fba/Transfers'));
 const FbaChannelsPage = lazy(() => import('../pages/Fba/Channels'));
 const FbaFeesPage = lazy(() => import('../pages/Fba/Fees'));
@@ -83,6 +86,7 @@ const FinanceTemplatesPage = lazy(() => import('../pages/Finance/Templates'));
 const CustomerPricingPage = lazy(() => import('../pages/Finance/CustomerPricing'));
 const FinanceReceiptsPage = lazy(() => import('../pages/Finance/Receipts'));
 const LedgerCreditPage = lazy(() => import('../pages/Finance/LedgerCredit'));
+const CarrierReconcilePage = lazy(() => import('../pages/Finance/CarrierReconcile'));
 const AnnouncementsPage = lazy(() => import('../pages/Announcements'));
 const DepartmentsPage = lazy(() => import('../pages/Settings/Departments'));
 const BrandingSettingsPage = lazy(() => import('../pages/Settings/Branding'));
@@ -114,6 +118,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/floor/fba-first-mile': <FbaFirstMileStation />,
   '/floor/fba-last-mile': <FbaLastMileStation />,
   '/fba/orders': <FbaOrdersPage />,
+  '/fba/containers': <FbaContainersPage />,
   '/fba/transfers': <FbaTransfersPage />,
   '/fba/channels': <FbaChannelsPage />,
   '/fba/fees': <FbaFeesPage />,
@@ -121,6 +126,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/finance/customer-pricing': <CustomerPricingPage />,
   '/finance/receipts': <FinanceReceiptsPage />,
   '/finance/ledger-credit': <LedgerCreditPage />,
+  '/finance/carrier-reconcile': <CarrierReconcilePage />,
   '/announcements': <AnnouncementsPage />,
   '/settings/departments': <DepartmentsPage />,
   '/settings/branding': <BrandingSettingsPage />,
@@ -129,6 +135,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/transit/pickups': <PickupsPage />,
   '/logistics/rules': <LogisticsRulesPage />,
   '/logistics/geo': <LogisticsGeoPage />,
+  '/logistics/zone-simulator': <ZoneSimulatorPage />,
   '/settings/master-data': <MasterDataPage />,
   '/dashboard': <Dashboard />,
   '/portal': <CustomerPortal />,
@@ -153,6 +160,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/warehouse/inventory/check': <InventoryCheck />,
   '/warehouse/inventory/transactions': <InventoryFlow />,
   '/warehouse/replenishment': <ReplenishmentPage />,
+  '/warehouse/vas': <VasWorkOrdersPage />,
   '/warehouse/location': <LocationMap />,
   '/transit/list': <TransitList />,
   '/transit/signout': <TransitSignout />,
@@ -240,6 +248,7 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/warehouse/inventory/transactions', name: 'Stock Ledger', sectionKey: 'inventory', dotTone: 'primary' },
       { path: '/warehouse/inventory/check', name: 'Inventory Count', sectionKey: 'control', dotTone: 'amber' },
       { path: '/warehouse/replenishment', name: 'Replenishment', sectionKey: 'control', dotTone: 'chart2' },
+      { path: '/warehouse/vas', name: 'VAS Work Orders', sectionKey: 'control', dotTone: 'green' },
       { path: '/inventory/supplies', name: 'Packaging & Supplies', sectionKey: 'control', dotTone: 'amber' },
       { path: '/inventory/reports', name: 'Warehouse Reports', sectionKey: 'analytics', dotTone: 'primary' },
     ],
@@ -278,6 +287,7 @@ export const menuRoutes: RouteConfig[] = [
     railGroup: 'ops',
     routes: [
       { path: '/fba/orders', name: 'FBA Orders & Picking', sectionKey: 'fba', dotTone: 'primary' },
+      { path: '/fba/containers', name: 'LPN Pallets & Cartons', sectionKey: 'fba', dotTone: 'green' },
       { path: '/fba/transfers', name: 'FBA Transfers & Issues', sectionKey: 'fba', dotTone: 'amber' },
       { path: '/fba/channels', name: 'FC Addresses & Products', sectionKey: 'fba', dotTone: 'chart2' },
       { path: '/fba/fees', name: 'FBA Fees & Charges', sectionKey: 'fba', dotTone: 'green' },
@@ -299,6 +309,7 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/fee/billing/generate', name: 'Generate Bills', sectionKey: 'financials', dotTone: 'amber' },
       { path: '/finance/receipts', name: 'Receipts & FX Exchange', sectionKey: 'financials', dotTone: 'green' },
       { path: '/finance/ledger-credit', name: 'Manual Charges & Credit', sectionKey: 'financials', dotTone: 'amber' },
+      { path: '/finance/carrier-reconcile', name: 'Carrier Bill Audit & Margin', sectionKey: 'financials', dotTone: 'red' },
       { path: '/customer/account-flow', name: 'Account Ledger', sectionKey: 'financials', dotTone: 'green' },
     ],
   },
@@ -311,6 +322,7 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/logistics/carriers', name: 'Carriers & Products', sectionKey: 'logistics', dotTone: 'primary' },
       { path: '/logistics/rules', name: 'Routing Rules & Address Check', sectionKey: 'logistics', dotTone: 'amber' },
       { path: '/logistics/geo', name: 'ODA & Region Aliases', sectionKey: 'logistics', dotTone: 'chart2' },
+      { path: '/logistics/zone-simulator', name: 'Multi-Node Zone Simulator', sectionKey: 'logistics', dotTone: 'green' },
     ],
   },
   {

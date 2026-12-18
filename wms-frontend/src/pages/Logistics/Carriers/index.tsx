@@ -4,7 +4,28 @@ import { V4Card, V4PageHeader, IconPlus, IconRefresh } from '../../../components
 import { useI18n } from '../../../i18n';
 import { useCan } from '../../../router/permissions';
 import request from '../../../utils/request';
-import { message } from '../../../utils/feedback';
+import { message, modal } from '../../../utils/feedback';
+
+interface CarrierAccountRow {
+  id: string;
+  code: string;
+  name: string;
+  adapterType: 'SANDBOX' | 'SHIPPO' | 'EASYPOST';
+  ownerType: 'WAREHOUSE' | 'CUSTOMER';
+  warehouseId?: string | null;
+  warehouseCode?: string | null;
+  warehouseName?: string | null;
+  customerId?: string | null;
+  customerCode?: string | null;
+  customerName?: string | null;
+  carrierCode: string;
+  tokenHint?: string | null;
+  externalAccountId?: string | null;
+  apiBaseUrl?: string | null;
+  labelFormat: 'ZPL' | 'PDF';
+  isDefault: boolean;
+  isActive: boolean;
+}
 
 interface ProviderRow {
   id: string;
@@ -36,24 +57,38 @@ const LogisticsCarriers: React.FC = () => {
 
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [products, setProducts] = useState<ProductRow[]>([]);
+  const [accounts, setAccounts] = useState<CarrierAccountRow[]>([]);
+  const [warehouses, setWarehouses] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [loading, setLoading] = useState(false);
   const [provModalOpen, setProvModalOpen] = useState(false);
   const [prodModalOpen, setProdModalOpen] = useState(false);
+  const [accModalOpen, setAccModalOpen] = useState(false);
   const [editingProv, setEditingProv] = useState<ProviderRow | null>(null);
   const [editingProd, setEditingProd] = useState<ProductRow | null>(null);
+  const [editingAcc, setEditingAcc] = useState<CarrierAccountRow | null>(null);
   const [saving, setSaving] = useState(false);
   const [provForm] = Form.useForm();
   const [prodForm] = Form.useForm();
+  const [accForm] = Form.useForm();
+  const accOwnerType = Form.useWatch('ownerType', accForm);
+  const accAdapterType = Form.useWatch('adapterType', accForm);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [p1, p2] = await Promise.all([
+      const [p1, p2, a1, whRes, custRes] = await Promise.all([
         request.get('/logistics/providers', { params: { includeInactive: 'true' } }),
         request.get('/logistics/products', { params: { includeInactive: 'true' } }),
+        request.get('/carriers/accounts', { params: { includeInactive: 'true' } }).catch(() => ({ data: [] })),
+        request.get('/warehouses').catch(() => ({ data: [] })),
+        request.get('/customers', { params: { pageSize: 200 } }).catch(() => ({ data: [] })),
       ]);
       setProviders(Array.isArray((p1 as any)?.data) ? (p1 as any).data : []);
       setProducts(Array.isArray((p2 as any)?.data) ? (p2 as any).data : []);
+      setAccounts(Array.isArray((a1 as any)?.data) ? (a1 as any).data : []);
+      setWarehouses(Array.isArray((whRes as any)?.data) ? (whRes as any).data : []);
+      setCustomers(Array.isArray((custRes as any)?.data) ? (custRes as any).data : []);
     } catch {
       // handled by interceptor
     } finally {
@@ -103,6 +138,46 @@ const LogisticsCarriers: React.FC = () => {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveAccount = async () => {
+    const values = await accForm.validateFields();
+    setSaving(true);
+    try {
+      const payload = {
+        ...values,
+        warehouseId: values.warehouseId || null,
+        customerId: values.ownerType === 'CUSTOMER' ? values.customerId || null : null,
+        apiToken: values.apiToken?.trim() || undefined,
+      };
+      if (editingAcc) {
+        await request.put(`/carriers/accounts/${editingAcc.id}`, payload);
+        message.success(tr('Carrier account updated', '打单账号已更新'));
+      } else {
+        await request.post('/carriers/accounts', payload);
+        message.success(tr('Carrier account created', '打单账号已创建'));
+      }
+      setAccModalOpen(false);
+      await loadAll();
+    } catch {
+      // handled by interceptor
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteAccount = (r: CarrierAccountRow) => {
+    modal.confirm({
+      title: tr(`Delete carrier account "${r.code}"?`, `确认删除打单账号「${r.code}」？`),
+      okText: tr('Delete', '删除'),
+      cancelText: tr('Cancel', '取消'),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        await request.delete(`/carriers/accounts/${r.id}`);
+        message.success(tr('Carrier account deleted', '打单账号已删除'));
+        await loadAll();
+      },
+    });
   };
 
   return (
@@ -248,6 +323,119 @@ const LogisticsCarriers: React.FC = () => {
                 </div>
               ),
             },
+            {
+              key: 'accounts',
+              label: tr(`Carrier Accounts (${accounts.length})`, `聚合打单账号池 (${accounts.length})`),
+              children: (
+                <div className="space-y-3">
+                  {canWrite && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingAcc(null);
+                          accForm.resetFields();
+                          accForm.setFieldsValue({
+                            adapterType: 'SANDBOX',
+                            ownerType: 'WAREHOUSE',
+                            carrierCode: 'ALL',
+                            labelFormat: 'ZPL',
+                            isDefault: false,
+                            isActive: true,
+                          });
+                          setAccModalOpen(true);
+                        }}
+                        className="v4-btn-primary"
+                      >
+                        <IconPlus />
+                        <span>{tr('New Carrier Account', '新增打单账号')}</span>
+                      </button>
+                    </div>
+                  )}
+                  <Table
+                    rowKey="id"
+                    size="small"
+                    loading={loading}
+                    dataSource={accounts}
+                    pagination={false}
+                    columns={[
+                      { title: tr('Code', '账号编码'), dataIndex: 'code', render: (v: string) => <span className="font-mono font-bold">{v}</span> },
+                      { title: tr('Name', '账号名称'), dataIndex: 'name' },
+                      {
+                        title: tr('Adapter', '聚合平台'),
+                        dataIndex: 'adapterType',
+                        render: (v: string) => (
+                          <Tag color={v === 'SHIPPO' ? 'purple' : v === 'EASYPOST' ? 'cyan' : 'blue'}>{v}</Tag>
+                        ),
+                      },
+                      {
+                        title: tr('Owner Mode', '归属模式'),
+                        dataIndex: 'ownerType',
+                        render: (v: string, r: CarrierAccountRow) =>
+                          v === 'CUSTOMER' ? (
+                            <Tag color="gold">
+                              {tr('BYOA Customer', '货主自有')} · {r.customerCode || r.customerName || '—'}
+                            </Tag>
+                          ) : (
+                            <Tag color="green">{tr('Warehouse', '仓主账号')}</Tag>
+                          ),
+                      },
+                      { title: tr('Warehouse', '仓库'), render: (_: unknown, r: CarrierAccountRow) => r.warehouseCode || tr('All', '全仓') },
+                      { title: tr('Carrier', '渠道范围'), dataIndex: 'carrierCode', render: (v: string) => <span className="font-mono">{v}</span> },
+                      { title: tr('Format', '面单'), dataIndex: 'labelFormat', render: (v: string) => <Tag>{v}</Tag> },
+                      { title: tr('Token', '密钥凭证'), dataIndex: 'tokenHint', render: (v?: string | null) => (v ? <span className="font-mono text-[12px]">{v}</span> : '—') },
+                      {
+                        title: tr('Status', '状态'),
+                        render: (_: unknown, r: CarrierAccountRow) => (
+                          <Space size={4}>
+                            <Tag color={r.isActive ? 'green' : 'default'}>{r.isActive ? 'ACTIVE' : 'OFF'}</Tag>
+                            {r.isDefault && <Tag color="blue">{tr('Default', '默认')}</Tag>}
+                          </Space>
+                        ),
+                      },
+                      ...(canWrite
+                        ? [
+                            {
+                              title: tr('Action', '操作'),
+                              render: (_: unknown, r: CarrierAccountRow) => (
+                                <Space size={4}>
+                                  <Button
+                                    size="small"
+                                    onClick={() => {
+                                      setEditingAcc(r);
+                                      accForm.resetFields();
+                                      accForm.setFieldsValue({
+                                        code: r.code,
+                                        name: r.name,
+                                        adapterType: r.adapterType,
+                                        ownerType: r.ownerType,
+                                        warehouseId: r.warehouseId || undefined,
+                                        customerId: r.customerId || undefined,
+                                        carrierCode: r.carrierCode,
+                                        externalAccountId: r.externalAccountId || undefined,
+                                        apiBaseUrl: r.apiBaseUrl || undefined,
+                                        labelFormat: r.labelFormat,
+                                        isDefault: r.isDefault,
+                                        isActive: r.isActive,
+                                      });
+                                      setAccModalOpen(true);
+                                    }}
+                                  >
+                                    {tr('Edit', '编辑')}
+                                  </Button>
+                                  <Button size="small" danger onClick={() => handleDeleteAccount(r)}>
+                                    {tr('Delete', '删除')}
+                                  </Button>
+                                </Space>
+                              ),
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
+                </div>
+              ),
+            },
           ]}
         />
       </V4Card>
@@ -331,6 +519,106 @@ const LogisticsCarriers: React.FC = () => {
               <Switch />
             </Form.Item>
           )}
+        </Form>
+      </Modal>
+
+      <Modal
+        open={accModalOpen}
+        title={editingAcc ? tr('Edit Carrier Account', '编辑聚合打单账号') : tr('New Carrier Account', '新增聚合打单账号')}
+        onCancel={() => setAccModalOpen(false)}
+        onOk={handleSaveAccount}
+        confirmLoading={saving}
+        width={600}
+      >
+        <Form form={accForm} layout="vertical">
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="code" label={tr('Account Code', '账号编码')} rules={[{ required: true }]}>
+              <Input disabled={Boolean(editingAcc)} placeholder="SHIPPO_US_MAIN" />
+            </Form.Item>
+            <Form.Item name="name" label={tr('Account Name', '账号名称')} rules={[{ required: true }]}>
+              <Input placeholder={tr('Shippo US Primary', 'Shippo 美西主账号')} />
+            </Form.Item>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <Form.Item name="adapterType" label={tr('Adapter', '聚合平台')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'SANDBOX', label: 'SANDBOX (离线模拟)' },
+                  { value: 'SHIPPO', label: 'SHIPPO (REST v1)' },
+                  { value: 'EASYPOST', label: 'EASYPOST (REST v2)' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="ownerType" label={tr('Owner Mode', '归属模式')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'WAREHOUSE', label: tr('WAREHOUSE (Bill Freight)', '仓主账号（计收运费）') },
+                  { value: 'CUSTOMER', label: tr('CUSTOMER (BYOA · Ops Only)', '货主自有（免运费仅收操作费）') },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="labelFormat" label={tr('Label Format', '面单格式')} rules={[{ required: true }]}>
+              <Select options={[{ value: 'ZPL', label: 'ZPL (4x6)' }, { value: 'PDF', label: 'PDF (4x6)' }]} />
+            </Form.Item>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="warehouseId" label={tr('Warehouse Scope (optional)', '适用仓库（留空=全仓）')}>
+              <Select
+                allowClear
+                placeholder={tr('All warehouses', '全仓通用')}
+                options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))}
+              />
+            </Form.Item>
+            <Form.Item name="carrierCode" label={tr('Carrier Filter', '承运商过滤（ALL=不限）')}>
+              <Input placeholder="ALL / UPS / USPS / FEDEX" />
+            </Form.Item>
+          </div>
+          {accOwnerType === 'CUSTOMER' && (
+            <Form.Item
+              name="customerId"
+              label={tr('Bound Customer (Required for BYOA)', '绑定货主（BYOA 必填）')}
+              rules={[{ required: true, message: tr('Please select customer', '请选择绑定货主') }]}
+            >
+              <Select
+                showSearch
+                optionFilterProp="label"
+                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+              />
+            </Form.Item>
+          )}
+          <Form.Item
+            name="apiToken"
+            label={
+              editingAcc
+                ? tr('API Token (leave blank to keep existing encrypted token)', 'API Token（留空保持原加密密钥不变）')
+                : tr('API Token (encrypted via AES-256-GCM; optional for SANDBOX)', 'API Token（AES-256-GCM 加密入库；SANDBOX 可留空）')
+            }
+            rules={
+              !editingAcc && accAdapterType && accAdapterType !== 'SANDBOX'
+                ? [{ required: true, message: tr('Live adapter requires API token', '实时平台必须填写 API Token') }]
+                : []
+            }
+          >
+            <Input.Password placeholder="shippo_live_... / EZAK..." />
+          </Form.Item>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="externalAccountId" label={tr('External Carrier Account ID (optional)', '聚合平台子账号 ID（可选）')}>
+              <Input placeholder="ca_xxxx / object_id" />
+            </Form.Item>
+            <Form.Item name="apiBaseUrl" label={tr('Custom API Base URL (optional)', '自定义网关地址（可选）')}>
+              <Input placeholder="https://api.goshippo.com" />
+            </Form.Item>
+          </div>
+          <div className="flex gap-6">
+            <Form.Item name="isDefault" label={tr('Default Account', '设为默认')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            {editingAcc && (
+              <Form.Item name="isActive" label={tr('Active', '启用')} valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            )}
+          </div>
         </Form>
       </Modal>
     </div>

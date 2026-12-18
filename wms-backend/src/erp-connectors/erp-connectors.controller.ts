@@ -1,0 +1,88 @@
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { ok } from '../common/api-response';
+import { Roles } from '../common/decorators/roles.decorator';
+import type { Actor } from '../users/users.service';
+import { ErpConnectorsService } from './erp-connectors.service';
+import {
+  CreateChannelSkuMappingDto,
+  CreateErpAppDto,
+  ResolveSkuMappingsDto,
+  UpdateErpAppDto,
+} from './dto/erp-connectors.dto';
+
+@Controller('erp-connectors')
+export class ErpConnectorsController {
+  constructor(private readonly svc: ErpConnectorsService) {}
+
+  // ─── ErpIntegrationApp Management ──────────────────────────────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Get('apps')
+  async listApps(@Query('customerId') customerId?: string, @Query('platform') platform?: string) {
+    return ok(await this.svc.listApps({ customerId, platform }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('apps')
+  async createApp(@Body() body: CreateErpAppDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.createApp(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Put('apps/:id')
+  async updateApp(
+    @Param('id') id: string,
+    @Body() body: UpdateErpAppDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.updateApp(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Delete('apps/:id')
+  async deleteApp(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.deleteApp(id, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('apps/:id/pull-orders')
+  async pullOrders(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.pullShopifyOrders(id, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('shopify/orders/:orderId/push-fulfillment')
+  async pushFulfillment(@Param('orderId') orderId: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.pushShopifyFulfillment(orderId, req.user));
+  }
+
+  // ─── ChannelSkuMapping Management & Bundle Split Preview ───────────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('sku-mappings')
+  async listSkuMappings(
+    @Query('customerId') customerId?: string,
+    @Query('platform') platform?: string,
+    @Query('externalSkuCode') externalSkuCode?: string,
+  ) {
+    return ok(await this.svc.listSkuMappings({ customerId, platform, externalSkuCode }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post('sku-mappings')
+  async createSkuMapping(@Body() body: CreateChannelSkuMappingDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.createSkuMapping(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Delete('sku-mappings/:id')
+  async deleteSkuMapping(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.deleteSkuMapping(id, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('sku-mappings/resolve')
+  async previewResolve(@Body() body: ResolveSkuMappingsDto) {
+    return ok(await this.svc.previewResolve(body));
+  }
+}

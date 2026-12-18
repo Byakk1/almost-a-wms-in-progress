@@ -149,8 +149,9 @@ request.interceptors.response.use(
     return response.data; // Return structural data directly usually { data }
   },
   async (error) => {
+    const originalConfig = error.config as (typeof error.config & { _retry?: boolean; silentError?: boolean }) | undefined;
+    const isSilent = Boolean(originalConfig?.silentError);
     if (error.response) {
-      const originalConfig = error.config as (typeof error.config & { _retry?: boolean }) | undefined;
       const reqUrl = String(originalConfig?.url || '');
       const isAuthEndpoint =
         reqUrl.includes('/auth/login') ||
@@ -169,36 +170,38 @@ request.interceptors.response.use(
         return Promise.reject(error);
       }
 
-      switch (error.response.status) {
-        case 401:
-          if (!isAuthEndpoint) redirectToLoginOnce();
-          else message.error(serverMessage(error) ?? 'Session expired, please login again.');
-          break;
-        case 403:
-          message.error(serverMessage(error) ?? 'Access denied. Insufficient permissions.');
-          if (!reqUrl.includes('/auth/')) syncProfileOnForbidden();
-          break;
-        case 404:
-          message.error(serverMessage(error) ?? 'Resource not found.');
-          break;
-        case 500:
-          showThrottledServerError(
-            serverMessage(error) ?? 'Backend service unavailable or server error (500). Please check API server.'
-          );
-          break;
-        case 400:
-        case 409:
-        case 422:
-        case 429:
-          message.error(serverMessage(error) ?? `Request Failed: ${error.message}`);
-          break;
-        default:
-          showThrottledServerError(`Request Failed: ${error.message}`);
+      if (!isSilent) {
+        switch (error.response.status) {
+          case 401:
+            if (!isAuthEndpoint) redirectToLoginOnce();
+            else message.error(serverMessage(error) ?? 'Session expired, please login again.');
+            break;
+          case 403:
+            message.error(serverMessage(error) ?? 'Access denied. Insufficient permissions.');
+            if (!reqUrl.includes('/auth/')) syncProfileOnForbidden();
+            break;
+          case 404:
+            message.error(serverMessage(error) ?? 'Resource not found.');
+            break;
+          case 500:
+            showThrottledServerError(
+              serverMessage(error) ?? 'Backend service unavailable or server error (500). Please check API server.'
+            );
+            break;
+          case 400:
+          case 409:
+          case 422:
+          case 429:
+            message.error(serverMessage(error) ?? `Request Failed: ${error.message}`);
+            break;
+          default:
+            showThrottledServerError(`Request Failed: ${error.message}`);
+        }
       }
     } else if (error.request) {
-      showThrottledServerError('Network Error. Please check your connection.');
+      if (!isSilent) showThrottledServerError('Network Error. Please check your connection.');
     } else {
-      showThrottledServerError(`Error: ${error.message}`);
+      if (!isSilent) showThrottledServerError(`Error: ${error.message}`);
     }
     return Promise.reject(error);
   }

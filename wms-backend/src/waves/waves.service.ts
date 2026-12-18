@@ -582,6 +582,225 @@ export class WavesService {
     return { waveNo: wave.waveNo, strategy: wave.strategy, routing, estimatedWalkUnits, naiveWalkUnits, savedPct, orders };
   }
 
+  /**
+   * P0-4: Offline-ready PDA Wave Bundle for IndexedDB pre-caching.
+   * Returns S-shape / pickSeq routed pick steps with cart slot assignments,
+   * remaining pick quantities, healthy alternate bin suggestions, and a
+   * local multi-code barcode dictionary (sku / barcode / externalSkuId).
+   */
+  async getPdaBundle(
+    id: string,
+    routingInput?: 'PICK_SEQ' | 'S_SHAPE' | 'NEAREST',
+    pickCartId?: string,
+  ) {
+    const routing: 'PICK_SEQ' | 'S_SHAPE' | 'NEAREST' =
+      routingInput === 'PICK_SEQ' || routingInput === 'NEAREST' ? routingInput : 'S_SHAPE';
+
+    const wave = await this.prisma.wave.findUnique({
+      where: { id },
+      include: {
+        warehouse: { select: { id: true, code: true, name: true } },
+        waveOrders: {
+          orderBy: { id: 'asc' },
+          include: {
+            outboundOrder: {
+              include: {
+                items: {
+                  include: {
+                    product: true,
+                    allocations: { include: { inventory: { include: { location: true } } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
+
+    let pickCart: { id: string; code: string; name: string; slotCount: number } | null = null;
+    if (pickCartId?.trim() && this.prisma.pickCart?.findUnique) {
+      const found = await this.prisma.pickCart.findUnique({
+        where: { id: pickCartId.trim() },
+        select: { id: true, code: true, name: true, slotCount: true, warehouseId: true },
+      });
+      if (!found) throw new NotFoundException('拣货车不存在');
+      if (found.warehouseId !== wave.warehouseId) {
+        throw new BadRequestException('所选拣货车不属于当前波次所在仓库');
+      }
+      pickCart = { id: found.id, code: found.code, name: found.name, slotCount: found.slotCount };
+    }
+
+    // Assign deterministic cart slots (#1, #2, ...) to orders in this wave
+    const orderSlots: Array<{ outboundOrderId: string; orderNo: string; status: string; cartSlotNo: number; cartSlotLabel: string }> = [];
+    const slotByOrderId = new Map<string, { cartSlotNo: number; cartSlotLabel: string }>();
+    wave.waveOrders.forEach((wo, idx) => {
+      const slotNo = idx + 1;
+      const slotLabel = `#${slotNo}`;
+      slotByOrderId.set(wo.outboundOrder.id, { cartSlotNo: slotNo, cartSlotLabel: slotLabel });
+      orderSlots.push({
+        outboundOrderId: wo.outboundOrder.id,
+        orderNo: wo.outboundOrder.orderNo,
+        status: wo.outboundOrder.status,
+        cartSlotNo: slotNo,
+        cartSlotLabel: slotLabel,
+      });
+    });
+
+    // Collect productIds to query healthy alternate locations in a single DB round-trip
+    const productIds = new Set<string>();
+    const barcodeDict: Record<string, { sku: string; productName: string; productId: string }> = {};
+    for (const wo of wave.waveOrders) {
+      for (const item of wo.outboundOrder.items) {
+        if (!item.product) continue;
+        productIds.add(item.product.id);
+        const entry = {
+          sku: item.product.sku,
+          productName: item.product.name,
+          productId: item.product.id,
+        };
+        barcodeDict[item.product.sku.trim().toUpperCase()] = entry;
+        if (item.product.barcode?.trim()) {
+          barcodeDict[item.product.barcode.trim().toUpperCase()] = entry;
+        }
+        if (item.product.externalSkuId?.trim()) {
+          barcodeDict[item.product.externalSkuId.trim().toUpperCase()] = entry;
+        }
+      }
+    }
+
+    const altBinsByProduct = new Map<string, string[]>();
+    if (productIds.size > 0 && this.prisma.inventory?.findMany) {
+      const altRows = await this.prisma.inventory.findMany({
+        where: {
+          warehouseId: wave.warehouseId,
+          productId: { in: [...productIds] },
+          inventoryStatus: 'QUALIFIED',
+          availableQty: { gt: 0 },
+        },
+        include: { location: { select: { code: true } } },
+        take: 500,
+      });
+      for (const r of altRows) {
+        const code = r.location?.code;
+        if (!code) continue;
+        const list = altBinsByProduct.get(r.productId) ?? [];
+        if (!list.includes(code)) list.push(code);
+        altBinsByProduct.set(r.productId, list);
+      }
+    }
+
+    type PdaStep = {
+      stepId: string;
+      outboundOrderId: string;
+      orderNo: string;
+      cartSlotNo: number;
+      cartSlotLabel: string;
+      locationCode: string;
+      zone: string | null;
+      row: string | null;
+      col: number | null;
+      floor: number | null;
+      pickSeq: number | null;
+      productId: string;
+      sku: string;
+      productName: string;
+      barcode: string | null;
+      externalSkuId: string | null;
+      requiredQty: number;
+      pickedQty: number;
+      remainingQty: number;
+      alternateLocationCodes: string[];
+    };
+
+    const rawSteps: PdaStep[] = [];
+    for (const wo of wave.waveOrders) {
+      const o = wo.outboundOrder;
+      if (['CANCELLED', 'SHIPPED', 'SIGNED'].includes(o.status)) continue;
+      const slot = slotByOrderId.get(o.id) ?? { cartSlotNo: 1, cartSlotLabel: '#1' };
+
+      for (const item of o.items) {
+        const totalRemaining = Math.max(0, Number(item.requiredQty) - Number(item.pickedQty ?? 0));
+        if (totalRemaining <= 0) continue;
+
+        let unallocatedRem = totalRemaining;
+        for (const alloc of item.allocations) {
+          if (unallocatedRem <= 0) break;
+          const loc = alloc.inventory?.location;
+          const locCode = loc?.code ?? '';
+          const stepQty = Math.min(unallocatedRem, Number(alloc.qty));
+          if (stepQty <= 0) continue;
+          unallocatedRem -= stepQty;
+
+          const alts = (altBinsByProduct.get(item.productId) ?? []).filter((c) => c !== locCode);
+          rawSteps.push({
+            stepId: `${o.id}:${item.id}:${locCode || 'UNASSIGNED'}`,
+            outboundOrderId: o.id,
+            orderNo: o.orderNo,
+            cartSlotNo: slot.cartSlotNo,
+            cartSlotLabel: slot.cartSlotLabel,
+            locationCode: locCode,
+            zone: loc?.zone ?? null,
+            row: loc?.row ?? null,
+            col: loc?.col ?? null,
+            floor: loc?.floor ?? null,
+            pickSeq: loc?.pickSeq ?? null,
+            productId: item.productId,
+            sku: item.product?.sku ?? '',
+            productName: item.product?.name ?? '',
+            barcode: item.product?.barcode ?? null,
+            externalSkuId: item.product?.externalSkuId ?? null,
+            requiredQty: Number(item.requiredQty),
+            pickedQty: Number(item.pickedQty ?? 0),
+            remainingQty: stepQty,
+            alternateLocationCodes: alts.slice(0, 5),
+          });
+        }
+      }
+    }
+
+    const parseAisle = (row?: string | null): number => {
+      if (!row) return 0;
+      const digits = Number(String(row).replace(/[^0-9]/g, ''));
+      return Number.isFinite(digits) ? digits : row.charCodeAt(0);
+    };
+
+    const sortedSteps = [...rawSteps].sort((a, b) => {
+      if (routing === 'S_SHAPE') {
+        const zCmp = (a.zone ?? '').localeCompare(b.zone ?? '');
+        if (zCmp !== 0) return zCmp;
+        const aNum = parseAisle(a.row);
+        const bNum = parseAisle(b.row);
+        if (aNum !== bNum) return aNum - bNum;
+        const cA = a.col ?? 0;
+        const cB = b.col ?? 0;
+        if (cA !== cB) return aNum % 2 === 0 ? cB - cA : cA - cB;
+        return a.locationCode.localeCompare(b.locationCode) || a.sku.localeCompare(b.sku);
+      }
+      const seqA = a.pickSeq ?? Number.MAX_SAFE_INTEGER;
+      const seqB = b.pickSeq ?? Number.MAX_SAFE_INTEGER;
+      if (seqA !== seqB) return seqA - seqB;
+      return a.locationCode.localeCompare(b.locationCode) || a.sku.localeCompare(b.sku);
+    });
+
+    return {
+      waveId: wave.id,
+      waveNo: wave.waveNo,
+      status: wave.status,
+      strategy: wave.strategy,
+      routing,
+      warehouse: wave.warehouse,
+      pickCart,
+      cachedAt: new Date().toISOString(),
+      orderSlots,
+      totalRemainingUnits: sortedSteps.reduce((s, st) => s + st.remainingQty, 0),
+      steps: sortedSteps,
+      barcodeDict,
+    };
+  }
+
   /** P2-05: Picker UPH (Units Per Hour) & OPH productivity report derived from PICK OperationLogs. */
   async uphReport(days = 30) {
     const windowDays = Math.min(365, Math.max(1, Math.trunc(days) || 30));

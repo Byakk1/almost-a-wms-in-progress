@@ -52,6 +52,8 @@ import { ReportsModule } from './reports/reports.module';
 import { FbaModule } from './fba/fba.module';
 import { FinanceOpsModule } from './finance-ops/finance-ops.module';
 import { OrgSystemModule } from './org-system/org-system.module';
+import { ErpConnectorsModule } from './erp-connectors/erp-connectors.module';
+import { VasModule } from './vas/vas.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ActorContextInterceptor } from './common/interceptors/actor-context.interceptor';
@@ -121,6 +123,8 @@ import { jwtSecret } from './common/secrets';
     FbaModule,
     FinanceOpsModule,
     OrgSystemModule,
+    ErpConnectorsModule,
+    VasModule,
   ],
   controllers: [AppController],
   providers: [

@@ -23,6 +23,9 @@ interface ApiKeyRow {
   warehouseId?: string | null;
   warehouseCode?: string | null;
   warehouseName?: string | null;
+  customerId?: string | null;
+  customerCode?: string | null;
+  customerName?: string | null;
   isActive: boolean;
   expiresAt?: string | null;
   lastUsedAt?: string | null;
@@ -42,7 +45,9 @@ const ApiKeysManage: React.FC = () => {
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [form] = Form.useForm();
+  const selectedRole = Form.useWatch('role', form);
   const [warehouses, setWarehouses] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
 
   const roleOptions = [
@@ -50,6 +55,7 @@ const ApiKeysManage: React.FC = () => {
     { value: 'CUSTOMER_SERVICE', label: tr('CUSTOMER_SERVICE (CS / Order Import)', 'CUSTOMER_SERVICE（客服 / 建单导入）') },
     { value: 'WAREHOUSE_ADMIN', label: tr('WAREHOUSE_ADMIN (Warehouse Admin)', 'WAREHOUSE_ADMIN（仓库管理员）') },
     { value: 'FINANCE', label: tr('FINANCE (Finance)', 'FINANCE（财务）') },
+    { value: 'CUSTOMER', label: tr('CUSTOMER (Tenant Portal Open API)', 'CUSTOMER（货主开放 API · ck_cust_）') },
     { value: 'SUPER_ADMIN', label: tr('SUPER_ADMIN (Super Admin)', 'SUPER_ADMIN（超级管理员）') },
   ];
 
@@ -78,8 +84,12 @@ const ApiKeysManage: React.FC = () => {
   const openCreate = async () => {
     setCreateOpen(true);
     try {
-      const res: any = await request.get('/warehouses');
-      setWarehouses((res?.data ?? []).filter((w: any) => w.isActive !== false));
+      const [whRes, custRes]: any[] = await Promise.all([
+        request.get('/warehouses'),
+        request.get('/customers', { params: { pageSize: 200 } }).catch(() => ({ data: [] })),
+      ]);
+      setWarehouses((whRes?.data ?? []).filter((w: any) => w.isActive !== false));
+      setCustomers(Array.isArray(custRes?.data) ? custRes.data : []);
     } catch {
       // handled by interceptor
     }
@@ -93,6 +103,7 @@ const ApiKeysManage: React.FC = () => {
         name: vals.name,
         role: vals.role,
         warehouseId: vals.warehouseId || undefined,
+        customerId: vals.role === 'CUSTOMER' ? vals.customerId || undefined : undefined,
         expiresAt: vals.expiresAt ? vals.expiresAt.toISOString() : undefined,
       });
       setCreateOpen(false);
@@ -153,6 +164,19 @@ const ApiKeysManage: React.FC = () => {
           </span>
         ) : (
           <V4StatusPill label={tr('All Warehouses', '全仓')} tone="neutral" showDot={false} />
+        ),
+    },
+    {
+      key: 'customer',
+      title: tr('Tenant Customer', '归属货主'),
+      width: 165,
+      render: (r) =>
+        r.customerCode ? (
+          <span>
+            <span className="v4-mono text-[12px] text-v4-muted">{r.customerCode}</span> ({r.customerName ?? ''})
+          </span>
+        ) : (
+          <span className="text-[12px] text-v4-muted">—</span>
         ),
     },
     {
@@ -293,6 +317,20 @@ const ApiKeysManage: React.FC = () => {
           <Form.Item name="role" label={tr('Authorized Role', '授权角色')} rules={[{ required: true }]}>
             <Select options={roleOptions} />
           </Form.Item>
+          {selectedRole === 'CUSTOMER' && (
+            <Form.Item
+              name="customerId"
+              label={tr('Bound Tenant Customer (Required)', '绑定归属货主（必填 · 强隔离 /portal/*）')}
+              rules={[{ required: true, message: tr('Please select bound customer', '请选择绑定的货主') }]}
+            >
+              <Select
+                showSearch
+                optionFilterProp="label"
+                placeholder={tr('Select customer for ck_cust_* key', '选择此密钥所属货主')}
+                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+              />
+            </Form.Item>
+          )}
           <Form.Item
             name="warehouseId"
             label={tr('Bound Warehouse (blank = cross-warehouse per role)', '绑定仓库（留空则按角色跨仓）')}

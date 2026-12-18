@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Form, Input, Modal } from 'antd';
+import { Alert, Form, Input, InputNumber, Modal, Select, Switch } from 'antd';
 import {
   ApiOutlined,
   SafetyCertificateOutlined,
@@ -26,33 +26,53 @@ import {
   type V4Tone,
 } from '../../../components/v4';
 
-type TabKey = 'webhooks' | 'outbox' | 'wcs';
+type TabKey = 'webhooks' | 'outbox' | 'erpApps' | 'skuMappings' | 'wcs';
 
 const IntegrationsPage: React.FC = () => {
   const { tr } = useI18n();
   const [activeTab, setActiveTab] = useState<TabKey>('webhooks');
   const [webhooks, setWebhooks] = useState<any[]>([]);
   const [outbox, setOutbox] = useState<any[]>([]);
+  const [erpApps, setErpApps] = useState<any[]>([]);
+  const [skuMappings, setSkuMappings] = useState<any[]>([]);
   const [wcsTasks, setWcsTasks] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [warehouses, setWarehouses] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [products, setProducts] = useState<Array<{ id: string; sku: string; name: string; customerId: string }>>([]);
   const [reconcile, setReconcile] = useState<any>(null);
   const [chainResult, setChainResult] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [appModalOpen, setAppModalOpen] = useState(false);
+  const [mappingModalOpen, setMappingModalOpen] = useState(false);
   const [form] = Form.useForm();
+  const [appForm] = Form.useForm();
+  const [mappingForm] = Form.useForm();
+  const mappingCustomerId = Form.useWatch('customerId', mappingForm);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [wh, ob, wcs, rec]: any[] = await Promise.all([
+      const [wh, ob, apps, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
         request.get('/integrations/webhooks'),
         request.get('/integrations/outbox', { params: { pageSize: 50 } }),
+        request.get('/erp-connectors/apps').catch(() => ({ data: [] })),
+        request.get('/erp-connectors/sku-mappings').catch(() => ({ data: [] })),
         request.get('/wcs/tasks', { params: { pageSize: 50 } }),
         request.get('/integrations/reconcile'),
+        request.get('/customers', { params: { pageSize: 200 } }).catch(() => ({ data: [] })),
+        request.get('/warehouses').catch(() => ({ data: [] })),
+        request.get('/products', { params: { pageSize: 500 } }).catch(() => ({ data: [] })),
       ]);
       setWebhooks(wh?.data ?? []);
       setOutbox(ob?.data ?? []);
+      setErpApps(Array.isArray(apps?.data) ? apps.data : []);
+      setSkuMappings(Array.isArray(maps?.data) ? maps.data : []);
       setWcsTasks(wcs?.data ?? []);
       setReconcile(rec?.data ?? null);
+      setCustomers(Array.isArray(cust?.data) ? cust.data : []);
+      setWarehouses(Array.isArray(whList?.data) ? whList.data : []);
+      setProducts(Array.isArray(prodList?.data) ? prodList.data : []);
     } catch {
       // handled by interceptor
     } finally {
@@ -110,6 +130,60 @@ const IntegrationsPage: React.FC = () => {
     await loadAll();
   };
 
+  const handleCreateErpApp = async () => {
+    const vals = await appForm.validateFields();
+    await request.post('/erp-connectors/apps', vals);
+    message.success(tr('ERP / Store connector created', '外部店铺/ERP 连接器已创建'));
+    setAppModalOpen(false);
+    appForm.resetFields();
+    await loadAll();
+  };
+
+  const handlePullShopifyOrders = async (app: any) => {
+    const res: any = await request.post(`/erp-connectors/apps/${app.id}/pull-orders`);
+    const d = res?.data;
+    message.success(
+      tr(
+        `Pulled ${d?.pulledCount ?? 0}: ${d?.createdCount ?? 0} created, ${d?.duplicateCount ?? 0} duplicates, ${d?.failedCount ?? 0} failed`,
+        `Shopify 拉单完成：共 ${d?.pulledCount ?? 0} 单，新建 ${d?.createdCount ?? 0}，去重 ${d?.duplicateCount ?? 0}，失败 ${d?.failedCount ?? 0}`,
+      ),
+    );
+    await loadAll();
+  };
+
+  const handleDeleteErpApp = (r: any) => {
+    modal.confirm({
+      title: tr(`Delete connector "${r.shopDomainOrAppId}"?`, `确认删除连接器「${r.shopDomainOrAppId}」？`),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        await request.delete(`/erp-connectors/apps/${r.id}`);
+        message.success(tr('Connector deleted', '连接器已删除'));
+        await loadAll();
+      },
+    });
+  };
+
+  const handleCreateMapping = async () => {
+    const vals = await mappingForm.validateFields();
+    await request.post('/erp-connectors/sku-mappings', vals);
+    message.success(tr('SKU / Bundle mapping created', 'SKU / 组合装映射已创建'));
+    setMappingModalOpen(false);
+    mappingForm.resetFields();
+    await loadAll();
+  };
+
+  const handleDeleteMapping = (r: any) => {
+    modal.confirm({
+      title: tr(`Delete mapping "${r.externalSkuCode}"?`, `确认删除映射「${r.externalSkuCode}」？`),
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        await request.delete(`/erp-connectors/sku-mappings/${r.id}`);
+        message.success(tr('Mapping deleted', '映射已删除'));
+        await loadAll();
+      },
+    });
+  };
+
   const handleSweepWcs = async () => {
     const res: any = await request.post('/wcs/sweep-timeouts', { autoCompensate: true });
     message.success(
@@ -140,6 +214,17 @@ const IntegrationsPage: React.FC = () => {
   const webhookColumns: V4Column<any>[] = [
     { key: 'name', title: tr('Name', '名称'), dataIndex: 'name', width: 165 },
     {
+      key: 'tenant',
+      title: tr('Tenant Scope', '租户隔离'),
+      width: 155,
+      render: (r) =>
+        r.customerCode ? (
+          <V4StatusPill label={`${r.customerCode} · ${r.customerName ?? ''}`} tone="primary" showDot={false} />
+        ) : (
+          <V4StatusPill label={tr('Warehouse Global', '仓主全局')} tone="neutral" showDot={false} />
+        ),
+    },
+    {
       key: 'url',
       title: tr('Target URL', '目标 URL'),
       render: (r) => <span className="v4-mono text-[12px] break-all">{r.url}</span>,
@@ -150,6 +235,17 @@ const IntegrationsPage: React.FC = () => {
 
   const outboxColumns: V4Column<any>[] = [
     { key: 'eventType', title: tr('Event Type', '事件类型'), dataIndex: 'eventType', width: 180, mono: true },
+    {
+      key: 'customerId',
+      title: tr('Tenant', '归属货主'),
+      width: 140,
+      mono: true,
+      render: (r) => {
+        if (!r.customerId) return <span className="text-v4-muted">—</span>;
+        const c = customers.find((x) => x.id === r.customerId);
+        return c ? `${c.code}` : r.customerId.slice(0, 10);
+      },
+    },
     {
       key: 'entity',
       title: tr('Entity', '实体'),
@@ -175,6 +271,29 @@ const IntegrationsPage: React.FC = () => {
       title: tr('Last Error', '最近错误'),
       render: (r) => <span className="text-[12px] text-v4-muted">{r.lastError || '—'}</span>,
     },
+  ];
+
+  const erpAppColumns: V4Column<any>[] = [
+    { key: 'platform', title: tr('Platform', '平台'), width: 125, render: (r) => <V4StatusPill label={r.platform} tone="primary" showDot={false} /> },
+    { key: 'shop', title: tr('Shop Domain / App ID', '店铺域名 / 应用标识'), dataIndex: 'shopDomainOrAppId', mono: true },
+    { key: 'customer', title: tr('Customer', '归属货主'), width: 150, render: (r) => `${r.customerCode ?? ''} ${r.customerName ?? ''}` },
+    { key: 'warehouse', title: tr('Default WH', '默认发货仓'), width: 120, mono: true, render: (r) => r.warehouseCode || '—' },
+    { key: 'token', title: tr('Token / Hook', '凭据 / 验签'), width: 170, mono: true, render: (r) => `${r.credentialHint || '—'} / ${r.webhookSecretHint || '—'}` },
+    {
+      key: 'status',
+      title: tr('Status', '状态'),
+      width: 115,
+      render: (r) => <V4StatusPill label={r.status} tone={r.status === 'ACTIVE' ? 'green' : r.status === 'AUTH_EXPIRED' ? 'red' : 'amber'} />,
+    },
+    { key: 'lastSync', title: tr('Last Sync / Error', '最近同步 / 异常'), render: (r) => r.lastError || (r.lastOrderSyncAt ? String(r.lastOrderSyncAt).slice(0, 19).replace('T', ' ') : '—') },
+  ];
+
+  const skuMappingColumns: V4Column<any>[] = [
+    { key: 'customer', title: tr('Customer', '归属货主'), width: 150, render: (r) => `${r.customerCode ?? ''} ${r.customerName ?? ''}` },
+    { key: 'platform', title: tr('Platform', '平台'), width: 115, render: (r) => <V4StatusPill label={r.platform} tone="neutral" showDot={false} /> },
+    { key: 'ext', title: tr('External / Bundle SKU', '店铺 MSKU / 组合装编码'), dataIndex: 'externalSkuCode', mono: true },
+    { key: 'phys', title: tr('Physical Warehouse SKU', '仓内物理 SKU'), render: (r) => <span><code className="v4-mono font-semibold">{r.productSku}</code> · {r.productName ?? ''}</span> },
+    { key: 'mult', title: tr('Bundle Multiplier', '拆单倍数'), width: 110, mono: true, render: (r) => <V4StatusPill label={`× ${r.bundleMultiplier}`} tone={r.bundleMultiplier > 1 ? 'amber' : 'green'} showDot={false} /> },
   ];
 
   const wcsColumns: V4Column<any>[] = [
@@ -299,6 +418,8 @@ const IntegrationsPage: React.FC = () => {
             options={[
               { value: 'webhooks', label: tr('Webhooks', 'Webhook 订阅'), count: webhooks.length },
               { value: 'outbox', label: tr('Outbox / DLQ', 'Outbox / 死信队列'), count: outbox.length },
+              { value: 'erpApps', label: tr('ERP & Shopify Apps', 'ERP / 店铺连接器'), count: erpApps.length },
+              { value: 'skuMappings', label: tr('SKU & Bundle Map', 'SKU / 组合装映射'), count: skuMappings.length },
               { value: 'wcs', label: tr('WCS / AGV Tasks', 'WCS / AGV 设备任务'), count: wcsTasks.length },
             ]}
           />
@@ -313,6 +434,32 @@ const IntegrationsPage: React.FC = () => {
             <button type="button" onClick={handleDispatch} className="v4-btn-primary h-9 px-4 text-[12.5px]">
               <SendOutlined />
               <span>{tr('Dispatch Batch Now', '立即触发一次投递')}</span>
+            </button>
+          ) : activeTab === 'erpApps' ? (
+            <button
+              type="button"
+              onClick={() => {
+                appForm.resetFields();
+                appForm.setFieldsValue({ platform: 'SHOPIFY', syncOrdersEnabled: true, syncStockEnabled: true });
+                setAppModalOpen(true);
+              }}
+              className="v4-btn-primary h-9 px-4 text-[12.5px]"
+            >
+              <IconPlus />
+              <span>{tr('New Connector', '新建店铺/ERP 连接')}</span>
+            </button>
+          ) : activeTab === 'skuMappings' ? (
+            <button
+              type="button"
+              onClick={() => {
+                mappingForm.resetFields();
+                mappingForm.setFieldsValue({ platform: 'ALL', bundleMultiplier: 1 });
+                setMappingModalOpen(true);
+              }}
+              className="v4-btn-primary h-9 px-4 text-[12.5px]"
+            >
+              <IconPlus />
+              <span>{tr('New SKU Mapping', '新增 SKU/组合装映射')}</span>
             </button>
           ) : (
             <button type="button" onClick={handleSweepWcs} className="v4-btn-ghost h-9 px-4 text-[12.5px]">
@@ -348,6 +495,61 @@ const IntegrationsPage: React.FC = () => {
             columns={outboxColumns}
             pagination={false}
             rowActions={outboxActions}
+          />
+        )}
+
+        {activeTab === 'erpApps' && (
+          <div className="space-y-3">
+            <Alert
+              type="info"
+              showIcon
+              message={tr(
+                'Open ERP Gateway (/api/v1/open/erp/*) supports Dianxiaomi / Lingxing / Mabang custom overseas warehouse templates via X-API-Key: ck_cust_*; Shopify Webhook callback: POST /api/v1/connectors/shopify/webhooks/orders-paid',
+                '通用海外仓 ERP 兼容网关：/api/v1/open/erp/{shipping-methods,skus,inventory,orders}（使用货主 ck_cust_* 密钥鉴权）；Shopify 支付回调地址：POST /api/v1/connectors/shopify/webhooks/orders-paid',
+              )}
+            />
+            <V4DataTable<any>
+              rowKey="id"
+              loading={loading}
+              dataSource={erpApps}
+              columns={erpAppColumns}
+              pagination={false}
+              rowActions={(r) => [
+                ...(r.platform === 'SHOPIFY'
+                  ? [
+                      {
+                        key: 'pull',
+                        label: tr('Pull Orders', '立即拉单'),
+                        onClick: () => void handlePullShopifyOrders(r),
+                      },
+                    ]
+                  : []),
+                {
+                  key: 'del',
+                  label: tr('Delete', '删除'),
+                  danger: true,
+                  onClick: () => handleDeleteErpApp(r),
+                },
+              ]}
+            />
+          </div>
+        )}
+
+        {activeTab === 'skuMappings' && (
+          <V4DataTable<any>
+            rowKey="id"
+            loading={loading}
+            dataSource={skuMappings}
+            columns={skuMappingColumns}
+            pagination={false}
+            rowActions={(r) => [
+              {
+                key: 'del',
+                label: tr('Delete', '删除'),
+                danger: true,
+                onClick: () => handleDeleteMapping(r),
+              },
+            ]}
           />
         )}
 
@@ -391,6 +593,110 @@ const IntegrationsPage: React.FC = () => {
             label={tr('Subscribed Events (comma-separated or *)', '订阅事件（逗号分隔或 *）')}
           >
             <Input />
+          </Form.Item>
+          <Form.Item
+            name="customerId"
+            label={tr('Tenant Customer (blank = Warehouse Global)', '绑定货主（留空 = 仓主全局订阅，指定则严格租户隔离）')}
+          >
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder={tr('Warehouse global (all customers)', '仓主全局（接收所有客户事件）')}
+              options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={tr('New ERP / Shopify Connector', '新建外部 ERP / Shopify 店铺连接器')}
+        open={appModalOpen}
+        onOk={handleCreateErpApp}
+        onCancel={() => setAppModalOpen(false)}
+        destroyOnHidden
+      >
+        <Form form={appForm} layout="vertical">
+          <Form.Item name="customerId" label={tr('Customer', '归属货主')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+          </Form.Item>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="platform" label={tr('Platform', '接入平台')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'SHOPIFY', label: 'SHOPIFY 独立站' },
+                  { value: 'LINGXING', label: '领星 ERP (LINGXING)' },
+                  { value: 'DIANXIAOMI', label: '店小秘 (DIANXIAOMI)' },
+                  { value: 'TEMU_SEMI', label: 'Temu 半托管' },
+                  { value: 'TIKTOK_SHOP', label: 'TikTok Shop' },
+                  { value: 'CUSTOM_ERP', label: '自定义 ERP' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="defaultWarehouseId" label={tr('Default Warehouse', '默认履约仓')} rules={[{ required: true }]}>
+              <Select options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))} />
+            </Form.Item>
+          </div>
+          <Form.Item name="shopDomainOrAppId" label={tr('Shop Domain / App ID', '店铺域名（如 brand.myshopify.com）或 ERP 标识')} rules={[{ required: true }]}>
+            <Input placeholder="my-brand.myshopify.com" />
+          </Form.Item>
+          <Form.Item name="credentials" label={tr('Access Token / App Secret (AES-256-GCM encrypted)', 'Admin Access Token / AppSecret（加密入库）')}>
+            <Input.Password placeholder="shpat_..." />
+          </Form.Item>
+          <Form.Item name="webhookSecret" label={tr('Shopify Webhook Secret (for HMAC verification)', 'Shopify Webhook 签名密钥（可选）')}>
+            <Input.Password placeholder="whsec / shopify webhook signing secret" />
+          </Form.Item>
+          <div className="flex gap-6">
+            <Form.Item name="syncOrdersEnabled" label={tr('Sync Orders', '自动同步订单')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item name="syncStockEnabled" label={tr('Sync Stock', '同步库存')} valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </div>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={tr('New Channel SKU / Bundle Mapping', '新增平台 SKU / 组合装拆单映射')}
+        open={mappingModalOpen}
+        onOk={handleCreateMapping}
+        onCancel={() => setMappingModalOpen(false)}
+        destroyOnHidden
+      >
+        <Form form={mappingForm} layout="vertical">
+          <Form.Item name="customerId" label={tr('Customer', '归属货主')} rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+          </Form.Item>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="platform" label={tr('Platform', '平台')} rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'ALL', label: 'ALL（全平台通用）' },
+                  { value: 'SHOPIFY', label: 'SHOPIFY' },
+                  { value: 'AMAZON', label: 'AMAZON' },
+                  { value: 'TEMU', label: 'TEMU' },
+                  { value: 'LINGXING', label: 'LINGXING' },
+                  { value: 'DIANXIAOMI', label: 'DIANXIAOMI' },
+                  { value: 'TIKTOK_SHOP', label: 'TIKTOK_SHOP' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="bundleMultiplier" label={tr('Bundle Multiplier', '组合倍数（两件装填 2）')} rules={[{ required: true }]}>
+              <InputNumber min={1} className="w-full" />
+            </Form.Item>
+          </div>
+          <Form.Item name="externalSkuCode" label={tr('External SKU / Bundle Code', '店铺 MSKU / FNSKU / 组合装编码')} rules={[{ required: true }]}>
+            <Input placeholder="BUNDLE-2PACK-001" />
+          </Form.Item>
+          <Form.Item name="productId" label={tr('Physical Warehouse Product', '映射仓内物理商品')} rules={[{ required: true }]}>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              options={products
+                .filter((p) => !mappingCustomerId || p.customerId === mappingCustomerId)
+                .map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }))}
+            />
           </Form.Item>
         </Form>
       </Modal>

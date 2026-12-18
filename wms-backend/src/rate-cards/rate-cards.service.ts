@@ -59,13 +59,14 @@ export class RateCardsService {
 
   async list(q: {
     page?: number; pageSize?: number;
-    type?: string; status?: string; carrier?: string; customerId?: string;
+    type?: string; cardRole?: string; status?: string; carrier?: string; customerId?: string;
   }) {
     const page = Number(q.page) || 1;
     const pageSize = Math.min(Number(q.pageSize) || 20, 200);
 
     const where: any = {};
     if (q.type) where.type = q.type;
+    if (q.cardRole) where.cardRole = q.cardRole;
     if (q.status) where.status = q.status;
     if (q.carrier) where.carrier = q.carrier;
     if (q.customerId) where.customers = { some: { customerId: q.customerId } };
@@ -176,8 +177,11 @@ export class RateCardsService {
         data: {
           name: dto.name,
           type: dto.type,
+          cardRole: dto.cardRole ?? 'SELL',
           carrier: dto.carrier ?? null,
           currency: dto.currency ?? 'CAD',
+          dimDivisor: dto.dimDivisor ?? 5000,
+          dimExemptionRatio: dto.dimExemptionRatio ?? null,
           isDefault: dto.isDefault ?? false,
           effectiveAt: new Date(dto.effectiveAt),
           expiredAt: dto.expiredAt ? new Date(dto.expiredAt) : null,
@@ -527,10 +531,11 @@ export class RateCardsService {
    * "no matching item" on a card the caller never asked for.
    */
   private async resolveCandidates(params: {
-    customerId?: string; type: string; carrier?: string; at?: Date;
+    customerId?: string; type: string; cardRole?: string; carrier?: string; at?: Date;
   }) {
     const at = params.at ?? new Date();
-    const cacheKey = `${params.customerId ?? ''}|${params.type}|${params.carrier ?? ''}|${at.getTime()}`;
+    const cardRole = params.cardRole ?? 'SELL';
+    const cacheKey = `${params.customerId ?? ''}|${params.type}|${cardRole}|${params.carrier ?? ''}|${at.getTime()}`;
     const now = Date.now();
     if (this.cacheEnabled()) {
       const hit = this.candidatesCache.get(cacheKey);
@@ -539,6 +544,7 @@ export class RateCardsService {
 
     const dated = {
       type: params.type,
+      cardRole,
       status: 'ACTIVE',
       effectiveAt: { lte: at },
       OR: [{ expiredAt: null }, { expiredAt: { gt: at } }],
@@ -620,7 +626,7 @@ export class RateCardsService {
    * list rather than trusting this one.
    */
   async resolveCard(params: {
-    customerId?: string; type: string; carrier?: string; at?: Date;
+    customerId?: string; type: string; cardRole?: string; carrier?: string; at?: Date;
   }) {
     const candidates = await this.resolveCandidates(params);
     if (!candidates.length) {
@@ -634,11 +640,67 @@ export class RateCardsService {
     return candidates[0];
   }
 
+  /**
+   * P0-1: Resolve effective volumetric weight policy for (customer, carrier, type).
+   * Precedence: Customer.customDimDivisor -> matched RateCard.dimDivisor -> 5000.
+   */
+  async resolveDimPolicy(params: {
+    customerId?: string;
+    customDimDivisor?: number | null;
+    type?: string;
+    cardRole?: string;
+    carrier?: string;
+    at?: Date;
+  }): Promise<{ dimDivisor: number; dimExemptionRatio: number | null }> {
+    let customerDivisor =
+      typeof params.customDimDivisor === 'number' && params.customDimDivisor > 0
+        ? params.customDimDivisor
+        : null;
+    if (customerDivisor === null && params.customerId && this.prisma.customer?.findUnique) {
+      const cust = await this.prisma.customer.findUnique({
+        where: { id: params.customerId },
+        select: { customDimDivisor: true },
+      });
+      if (cust?.customDimDivisor && cust.customDimDivisor > 0) {
+        customerDivisor = cust.customDimDivisor;
+      }
+    }
+
+    let cardDivisor: number | null = null;
+    let dimExemptionRatio: number | null = null;
+    try {
+      const candidates = await this.resolveCandidates({
+        customerId: params.customerId,
+        type: params.type ?? 'SHIPPING',
+        cardRole: params.cardRole ?? 'SELL',
+        carrier: params.carrier,
+        at: params.at,
+      });
+      const firstCard = candidates[0]?.card;
+      if (firstCard) {
+        if (typeof firstCard.dimDivisor === 'number' && firstCard.dimDivisor > 0) {
+          cardDivisor = firstCard.dimDivisor;
+        }
+        if (firstCard.dimExemptionRatio !== null && firstCard.dimExemptionRatio !== undefined) {
+          const r = Number(firstCard.dimExemptionRatio);
+          if (Number.isFinite(r) && r >= 1) dimExemptionRatio = r;
+        }
+      }
+    } catch {
+      // Fall back to default divisor if no card exists yet
+    }
+
+    return {
+      dimDivisor: customerDivisor ?? cardDivisor ?? 5000,
+      dimExemptionRatio,
+    };
+  }
+
   /** What does this cost? Resolves the card, matches the tier, computes the amount. */
   async quote(dto: QuoteDto) {
     const at = dto.at ? new Date(dto.at) : new Date();
     const candidates = await this.resolveCandidates({
-      customerId: dto.customerId, type: dto.type, carrier: dto.carrier, at,
+      customerId: dto.customerId, type: dto.type, cardRole: dto.cardRole, carrier: dto.carrier, at,
     });
     if (!candidates.length) {
       throw new NotFoundException(
@@ -766,7 +828,13 @@ export class RateCardsService {
       throw new BadRequestException(`计费数量不能为负数或无效值: ${dto.quantity}`);
     }
     const head = {
-      rateCardId: card.id, rateCardName: card.name, source, currency: card.currency,
+      rateCardId: card.id, rateCardName: card.name, cardRole: card.cardRole ?? 'SELL',
+      dimDivisor: card.dimDivisor ?? 5000,
+      dimExemptionRatio:
+        card.dimExemptionRatio !== null && card.dimExemptionRatio !== undefined
+          ? Number(card.dimExemptionRatio)
+          : null,
+      source, currency: card.currency,
       zone, itemId: item.id, itemCode: item.itemCode, itemName: item.itemName,
       chargeUnit: item.chargeUnit, tierBasis: item.tierBasis,
       rangeStart: item.rangeStart, rangeEnd: item.rangeEnd,
@@ -826,7 +894,7 @@ export class RateCardsService {
    * cards' itemCode SETS must be disjoint", which no unique index can express.
    */
   private async assertDefaultNamespaceIsClear(card: {
-    id: string; name: string; type: string; carrier: string | null; isDefault: boolean;
+    id: string; name: string; type: string; cardRole?: string; carrier: string | null; isDefault: boolean;
   }) {
     if (!card.isDefault) return;
 
@@ -846,6 +914,7 @@ export class RateCardsService {
           isDefault: true,
           status: 'ACTIVE',
           type: card.type,
+          cardRole: card.cardRole ?? 'SELL',
           carrier: card.carrier,
         },
       },

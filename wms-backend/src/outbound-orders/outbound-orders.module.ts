@@ -4,11 +4,14 @@ import { OutboundOrdersService } from './outbound-orders.service';
 import { SerialsModule } from '../serials/serials.module';
 import { WarehouseConfigModule } from '../warehouse-config/warehouse-config.module';
 import { LogisticsModule } from '../logistics/logistics.module';
+import { RateCardsModule } from '../rate-cards/rate-cards.module';
+import { IntegrationsModule } from '../integrations/integrations.module';
+import { ShopifyFulfillmentService } from '../erp-connectors/shopify-fulfillment.service';
 
 @Module({
-  imports: [SerialsModule, WarehouseConfigModule, LogisticsModule],
+  imports: [SerialsModule, WarehouseConfigModule, LogisticsModule, RateCardsModule, IntegrationsModule],
   controllers: [OutboundOrdersController],
-  providers: [OutboundOrdersService],
+  providers: [OutboundOrdersService, ShopifyFulfillmentService],
   exports: [OutboundOrdersService],
 })
 export class OutboundOrdersModule {}

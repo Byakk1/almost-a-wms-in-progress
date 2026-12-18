@@ -10,9 +10,15 @@ import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../co
 import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
 import { releaseLocationIfEmpty } from '../common/location-status.util';
 import { releaseOrderAllocations } from '../common/return-to-stock.util';
+import { releaseOrderFundsHoldInTx } from '../common/wallet-hold.util';
+import { computeChargeableWeight, DEFAULT_VOLUMETRIC_DIVISOR } from '../billing-charges/dim-weight';
+import { normalizeDestination, parseWarehouseAddress } from '../common/destination';
 import { SerialsService } from '../serials/serials.service';
 import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
 import { LogisticsRulesService } from '../logistics/logistics-rules.service';
+import { RateCardsService } from '../rate-cards/rate-cards.service';
+import { IntegrationsService } from '../integrations/integrations.service';
+import { ShopifyFulfillmentService } from '../erp-connectors/shopify-fulfillment.service';
 import { CreateOutboundOrderDto } from './dto/create-outbound-order.dto';
 import { PickOutboundItemDto } from './dto/pick-outbound-item.dto';
 import { PackOutboundItemDto } from './dto/pack-outbound-item.dto';
@@ -30,8 +36,11 @@ import {
 import type { Actor } from '../users/users.service';
 
 // cm³ → volumetric kg; the divisor BoxesService.measure and billing use.
-const BOX_VOL_DIVISOR = 5000;
+const BOX_VOL_DIVISOR = DEFAULT_VOLUMETRIC_DIVISOR;
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
+const WEIGHT_SCALED_UNITS = new Set(['PER_KG']);
+const QTY_SCALED_UNITS = new Set(['PER_ITEM', 'PER_CARTON', 'PER_PALLET', 'PER_LABEL']);
 
 /** Same roles as POST /outbound-orders/:id/cancel. */
 const ORDER_CANCEL_ROLES = ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'];
@@ -46,6 +55,9 @@ export class OutboundOrdersService {
     @Optional() private readonly serials?: SerialsService,
     @Optional() private readonly warehouseConfig?: WarehouseConfigService,
     @Optional() private readonly logisticsRules?: LogisticsRulesService,
+    @Optional() private readonly rateCards?: RateCardsService,
+    @Optional() private readonly integrations?: IntegrationsService,
+    @Optional() private readonly shopifyFulfillment?: ShopifyFulfillmentService,
   ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
@@ -250,6 +262,22 @@ export class OutboundOrdersService {
           beforeData: {}, afterData: { orderNo, status: 'PENDING', itemCount: items.length },
           description: `出库单 ${orderNo} 创建`,
         });
+
+        if (this.integrations) {
+          await this.integrations.enqueueEvent({
+            eventType: 'ORDER_CREATED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: order.id,
+            warehouseId: order.warehouseId,
+            customerId: order.customerId,
+            payload: {
+              orderNo: order.orderNo,
+              customerRef: order.customerRef ?? null,
+              status: order.status,
+              itemCount: items.length,
+            },
+          });
+        }
 
         return order;
       } catch (e) {
@@ -483,26 +511,345 @@ export class OutboundOrdersService {
     };
   }
 
-  // ─── Action: Allocate (库存分配, FIFO) ──────────────────────────────
+  // ─── Action: Allocate (库存分配, FIFO + P0-1 预付费资金冻结闸门) ────
+
+  private async estimateOrderFreeze(
+    tx: any,
+    order: {
+      customerId: string;
+      carrier?: string | null;
+      recipientCountry?: string | null;
+      recipientProvince?: string | null;
+      recipientZip?: string | null;
+      isOdaRemote?: boolean;
+      totalWeightKg?: unknown;
+      packageActualWeight?: unknown;
+      packageLength?: unknown;
+      packageWidth?: unknown;
+      packageHeight?: unknown;
+      warehouse?: { code?: string | null; address?: string | null } | null;
+      items: Array<{ requiredQty: number; product?: { weight?: unknown; length?: unknown; width?: unknown; height?: unknown } | null }>;
+    },
+    customer: { billingCurrency?: string | null; customDimDivisor?: number | null },
+  ): Promise<{ estimatedAmount: number; currency: string }> {
+    const billCurrency = (customer.billingCurrency || 'CAD').trim().toUpperCase();
+    if (!this.rateCards || typeof this.rateCards.quote !== 'function') {
+      return { estimatedAmount: 0, currency: billCurrency };
+    }
+
+    const now = new Date();
+    const atIso = now.toISOString();
+    const dimPolicy =
+      typeof this.rateCards.resolveDimPolicy === 'function'
+        ? await this.rateCards.resolveDimPolicy({
+            customerId: order.customerId,
+            customDimDivisor: customer.customDimDivisor ?? null,
+            type: 'SHIPPING',
+            carrier: order.carrier ?? undefined,
+            at: now,
+          })
+        : { dimDivisor: customer.customDimDivisor ?? BOX_VOL_DIVISOR, dimExemptionRatio: null };
+
+    const itemActualWeight = order.items.reduce(
+      (s, it) => s + Number(it.product?.weight ?? 0) * Number(it.requiredQty ?? 0),
+      0,
+    );
+    const actualWeight =
+      Number(order.packageActualWeight ?? 0) || Number(order.totalWeightKg ?? 0) || itemActualWeight;
+    const itemVolCm3 = order.items.reduce((s, it) => {
+      const l = Number(it.product?.length ?? 0);
+      const w = Number(it.product?.width ?? 0);
+      const h = Number(it.product?.height ?? 0);
+      return s + (l > 0 && w > 0 && h > 0 ? l * w * h * Number(it.requiredQty ?? 0) : 0);
+    }, 0);
+    const hasPkgDims =
+      Number(order.packageLength ?? 0) > 0 &&
+      Number(order.packageWidth ?? 0) > 0 &&
+      Number(order.packageHeight ?? 0) > 0;
+    const weightKg = computeChargeableWeight({
+      actualWeightKg: actualWeight,
+      lengthCm: hasPkgDims ? Number(order.packageLength) : null,
+      widthCm: hasPkgDims ? Number(order.packageWidth) : null,
+      heightCm: hasPkgDims ? Number(order.packageHeight) : null,
+      volumeCm3: hasPkgDims ? null : itemVolCm3 > 0 ? itemVolCm3 : null,
+      dimDivisor: dimPolicy.dimDivisor,
+      dimExemptionRatio: dimPolicy.dimExemptionRatio,
+    }).chargeableWeightKg;
+
+    if (weightKg <= 0) {
+      return { estimatedAmount: 0, currency: billCurrency };
+    }
+
+    const fxRows = tx?.currency?.findMany
+      ? await tx.currency.findMany({ where: { isActive: true }, select: { code: true, exchangeRateToBase: true } })
+      : [];
+    const fxMap = new Map<string, number>();
+    for (const r of fxRows as Array<{ code: string; exchangeRateToBase: unknown }>) {
+      const rate = Number(r.exchangeRateToBase);
+      if (Number.isFinite(rate) && rate > 0) fxMap.set(r.code.trim().toUpperCase(), rate);
+    }
+    const toBillCurrency = (amt: number, src?: string | null) => {
+      const s = (src || billCurrency).trim().toUpperCase();
+      if (s === billCurrency) return round2(amt);
+      const fr = fxMap.get(s);
+      const tr = fxMap.get(billCurrency);
+      if (!fr || !tr) return round2(amt);
+      return round2(amt * (fr / tr));
+    };
+
+    const quoteScaled = async (dto: Record<string, unknown>, qtyScale: number) => {
+      try {
+        const probe = await this.rateCards!.quote({ ...(dto as any), quantity: 1 });
+        if (probe.quoteOnRequest || probe.amount === null) return 0;
+        let q: Awaited<ReturnType<RateCardsService['quote']>> = probe;
+        if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit) && weightKg !== 1) {
+          q = await this.rateCards!.quote({ ...(dto as any), quantity: weightKg });
+        } else if (QTY_SCALED_UNITS.has(probe.chargeUnit) && qtyScale > 0 && qtyScale !== 1) {
+          q = await this.rateCards!.quote({ ...(dto as any), quantity: qtyScale });
+        }
+        return q.amount !== null ? toBillCurrency(q.amount, q.currency) : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const totalPieces = order.items.reduce((s, it) => s + Number(it.requiredQty ?? 0), 0) || 1;
+    let total = 0;
+
+    // 1. Outbound handling (+ optional extra pick)
+    total += await quoteScaled(
+      {
+        customerId: order.customerId,
+        type: 'FULFILLMENT',
+        itemCode: 'OUTBOUND_HANDLING',
+        tierBasis: 'WEIGHT_KG',
+        value: weightKg,
+        at: atIso,
+      },
+      totalPieces,
+    );
+    if (totalPieces > 1) {
+      try {
+        const extraQty = totalPieces - 1;
+        const ep = await this.rateCards.quote({
+          customerId: order.customerId,
+          type: 'FULFILLMENT',
+          itemCode: 'OUTBOUND_EXTRA_PICK',
+          value: extraQty,
+          quantity: extraQty,
+          at: atIso,
+        });
+        if (!ep.quoteOnRequest && ep.amount !== null) {
+          total += toBillCurrency(ep.amount, ep.currency);
+        }
+      } catch {
+        // Optional extra-pick item not configured
+      }
+    }
+
+    // 2. Freight + live FuelSurchargeRate
+    let freight = 0;
+    if (order.recipientZip) {
+      let origin: string | undefined;
+      if (tx?.dictionary?.findMany && order.warehouse) {
+        const rows = await tx.dictionary.findMany({
+          where: { category: 'SHIPPING_ORIGIN_MAP', isActive: true },
+          select: { code: true, label: true },
+        });
+        const map = new Map<string, string>(
+          (rows as Array<{ code: string; label: string }>).map((r) => [r.code.trim().toUpperCase(), r.label.trim()]),
+        );
+        if (order.warehouse.code) {
+          origin = map.get(order.warehouse.code.trim().toUpperCase());
+        }
+        if (!origin && order.warehouse.address) {
+          const parsed = parseWarehouseAddress(order.warehouse.address);
+          if (parsed.countryCode && parsed.jurisdiction) {
+            origin = map.get(`${parsed.countryCode}/${parsed.jurisdiction}`.toUpperCase());
+          }
+        }
+      }
+      freight = await quoteScaled(
+        {
+          customerId: order.customerId,
+          type: 'SHIPPING',
+          carrier: order.carrier ?? undefined,
+          origin,
+          destination: order.recipientZip,
+          tierBasis: 'WEIGHT_KG',
+          value: weightKg,
+          at: atIso,
+        },
+        1,
+      );
+      total += freight;
+
+      if (freight > 0 && order.carrier && tx?.fuelSurchargeRate?.findFirst) {
+        const fuel = await tx.fuelSurchargeRate.findFirst({
+          where: {
+            carrier: { equals: order.carrier.trim(), mode: 'insensitive' },
+            isActive: true,
+            effectiveFrom: { lte: now },
+            OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+          },
+          orderBy: { effectiveFrom: 'desc' },
+        });
+        if (fuel) {
+          total += round2((freight * Number(fuel.ratePct)) / 100);
+        }
+      }
+    }
+
+    // 3. ODA Remote Area surcharge
+    if (order.isOdaRemote && order.recipientZip && tx?.odaRemoteArea?.findMany) {
+      const dest = normalizeDestination(order.recipientCountry, order.recipientProvince);
+      if (dest.countryCode) {
+        const compactPostal = order.recipientZip.replace(/\s+/g, '').toUpperCase();
+        const carrierKey = (order.carrier ?? '').trim().toUpperCase();
+        const candidates = await tx.odaRemoteArea.findMany({
+          where: {
+            countryCode: dest.countryCode,
+            isActive: true,
+            carrierCode: { in: carrierKey ? [carrierKey, ''] : [''] },
+          },
+        });
+        const matched = (candidates as Array<{
+          postalPrefix: string;
+          carrierCode: string;
+          surchargeAmount: unknown;
+          currency: string;
+        }>)
+          .filter((c) => compactPostal.startsWith(c.postalPrefix.replace(/\s+/g, '').toUpperCase()))
+          .sort((a, b) => {
+            const aSpec = a.carrierCode ? 1 : 0;
+            const bSpec = b.carrierCode ? 1 : 0;
+            if (bSpec !== aSpec) return bSpec - aSpec;
+            return b.postalPrefix.length - a.postalPrefix.length;
+          });
+        if (matched[0]?.surchargeAmount != null) {
+          total += toBillCurrency(Number(matched[0].surchargeAmount), matched[0].currency);
+        }
+      }
+    }
+
+    return { estimatedAmount: round2(total), currency: billCurrency };
+  }
 
   async allocate(id: string) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
-        include: { items: { include: { product: true } } },
+        include: {
+          items: { include: { product: true } },
+          warehouse: { select: { code: true, address: true } },
+        },
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
 
-      // Claim PENDING -> ALLOCATED first to hold the order row lock against concurrent calls.
+      // P0-1: Prepaid / Credit Wallet Hold Gate before locking warehouse inventory.
+      let freezeAmount = 0;
+      let freezeCurrency: string | null = null;
+      if (tx.customer?.findUnique) {
+        if (typeof tx.$executeRaw === 'function') {
+          await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
+        }
+        const customer = await tx.customer.findUnique({
+          where: { id: order.customerId },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            balance: true,
+            frozenBalance: true,
+            creditLimit: true,
+            billingCurrency: true,
+            customDimDivisor: true,
+            enforcePrepaidHold: true,
+          },
+        });
+        if (customer && customer.enforcePrepaidHold !== false) {
+          const est = await this.estimateOrderFreeze(tx, order as any, customer);
+          const balance = round2(Number(customer.balance ?? 0));
+          const frozenBalance = round2(Number(customer.frozenBalance ?? 0));
+          const creditLimit = round2(Number(customer.creditLimit ?? 0));
+          const availableFunds = round2(balance - frozenBalance + creditLimit);
+
+          const insufficient =
+            availableFunds < 0 || (est.estimatedAmount > 0 && availableFunds < est.estimatedAmount);
+          if (insufficient) {
+            const reason =
+              `可用资金不足（余额 ${balance} - 已冻结 ${frozenBalance} + 授信 ${creditLimit} = ${availableFunds} ${est.currency}，` +
+              `本单预估费用 ${est.estimatedAmount} ${est.currency}），已挂起等待充值或调额`;
+            if (order.status !== 'ON_HOLD_FUNDS') {
+              assertTransition(order.status, 'ON_HOLD_FUNDS', OUTBOUND_TRANSITIONS, '出库单');
+            }
+            const held = await tx.outboundOrder.update({
+              where: { id },
+              data: {
+                status: 'ON_HOLD_FUNDS',
+                exceptionReason: reason,
+              },
+            });
+            await this.opLog.log(
+              {
+                entityType: 'OUTBOUND_ORDER',
+                entityId: id,
+                action: 'HOLD_FUNDS',
+                beforeData: { status: order.status },
+                afterData: {
+                  status: 'ON_HOLD_FUNDS',
+                  availableFunds,
+                  requiredAmount: est.estimatedAmount,
+                  currency: est.currency,
+                },
+                description: `出库单 ${order.orderNo} 触发资金风控闸门进入欠费挂起（${reason}）`,
+              },
+              tx,
+            );
+            return {
+              ...held,
+              heldForFunds: true,
+              availableFunds,
+              requiredAmount: est.estimatedAmount,
+              currency: est.currency,
+            };
+          }
+
+          if (est.estimatedAmount > 0) {
+            freezeAmount = est.estimatedAmount;
+            freezeCurrency = est.currency;
+          }
+        }
+      }
+
+      // Claim PENDING / ON_HOLD_FUNDS -> ALLOCATED first to hold the order row lock against concurrent calls.
       const claimed = await tx.outboundOrder.updateMany({
-        where: { id, status: 'PENDING' },
-        data: { status: 'ALLOCATED', allocatedAt: new Date() },
+        where: { id, status: { in: ['PENDING', 'ON_HOLD_FUNDS'] } },
+        data: {
+          status: 'ALLOCATED',
+          allocatedAt: new Date(),
+          exceptionReason: order.status === 'ON_HOLD_FUNDS' ? null : order.exceptionReason,
+          ...(freezeAmount > 0
+            ? {
+                estimatedFreezeAmount: freezeAmount,
+                freezeCurrency,
+                freezeReleasedAt: null,
+              }
+            : {}),
+        },
       });
       if (claimed.count === 0) {
         const latest = await tx.outboundOrder.findUnique({ where: { id }, select: { status: true } });
         assertTransition(latest?.status ?? order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
+      }
+
+      if (freezeAmount > 0 && tx.customer?.update) {
+        await tx.customer.update({
+          where: { id: order.customerId },
+          data: { frozenBalance: { increment: freezeAmount } },
+        });
       }
 
       // Reserve stock for each line item using FEFO (earliest non-expired expiryDate first),
@@ -620,6 +967,24 @@ export class OutboundOrdersService {
 
       return updated;
     });
+  }
+
+  /**
+   * P0-1: Re-check customer funds for an ON_HOLD_FUNDS order and allocate immediately
+   * if balance + creditLimit now covers the estimated charges; throws 400 with exact shortfall otherwise.
+   */
+  async releaseFundsHold(id: string) {
+    const existing = await this.findOrThrow(id);
+    if (existing.status !== 'ON_HOLD_FUNDS') {
+      assertTransition(existing.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
+    }
+    const res: any = await this.allocate(id);
+    if (res?.heldForFunds) {
+      throw new BadRequestException(
+        `资金仍不足，无法释放挂起：可用 ${res.availableFunds} ${res.currency}，需 ${res.requiredAmount} ${res.currency}，请先充值或调整授信额度`,
+      );
+    }
+    return res;
   }
 
   private async assertNoActiveIntercept(db: any, outboundOrderId: string) {
@@ -1175,7 +1540,7 @@ export class OutboundOrdersService {
     const bodyCarrier = body?.carrier?.trim() || null;
     const bodyTracking = body?.trackingNo?.trim() || null;
 
-    return this.prisma.$transaction(async (tx) => {
+    const shippedOrder = await this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
         include: { items: { include: { allocations: true } } },
@@ -1288,8 +1653,39 @@ export class OutboundOrdersService {
         tx,
       );
 
+      if (this.integrations) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'ORDER_SHIPPED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: id,
+            warehouseId: order.warehouseId,
+            customerId: order.customerId,
+            payload: {
+              orderNo: order.orderNo,
+              customerRef: order.customerRef ?? null,
+              carrier,
+              trackingNo,
+              shippedAt: shippedAt.toISOString(),
+            },
+          },
+          tx,
+        );
+      }
+
       return updated;
     });
+
+    // P0-3: Best-effort automatic Shopify fulfillment push outside DB transaction.
+    if (
+      this.shopifyFulfillment &&
+      (shippedOrder.platformCode || '').toUpperCase() === 'SHOPIFY' &&
+      shippedOrder.platformRef
+    ) {
+      await this.shopifyFulfillment.pushOrderFulfillment(shippedOrder.id);
+    }
+
+    return shippedOrder;
   }
 
   // ─── Action: Sign (物流确认) ────────────────────────────────────────
@@ -1398,6 +1794,12 @@ export class OutboundOrdersService {
               });
             }
             releaseRes = await this.releaseAllocations(tx, order);
+            await releaseOrderFundsHoldInTx(tx, this.opLog, {
+              orderId: order.id,
+              orderNo: order.orderNo,
+              customerId: order.customerId,
+              reason: `发运前异常 ${body.type}`,
+            });
           }
 
           // Per-day sequential exceptionNo from the highest existing number for
@@ -1520,6 +1922,26 @@ export class OutboundOrdersService {
             tx,
           );
 
+          if (this.integrations) {
+            await this.integrations.enqueueEvent(
+              {
+                eventType: 'ORDER_EXCEPTION',
+                entityType: 'OUTBOUND_ORDER',
+                entityId: id,
+                warehouseId: order.warehouseId,
+                customerId: order.customerId,
+                payload: {
+                  orderNo: order.orderNo,
+                  exceptionNo,
+                  stage,
+                  type: body.type,
+                  reason: body.reason ?? null,
+                },
+              },
+              tx,
+            );
+          }
+
           return {
             ...updated,
             frozenInventoryIds,
@@ -1556,7 +1978,7 @@ export class OutboundOrdersService {
       assertTransition(order.status, 'CANCELLED', OUTBOUND_TRANSITIONS, '出库单');
 
       const claimed = await tx.outboundOrder.updateMany({
-        where: { id, shippedAt: null, status: { in: ['PENDING', 'ALLOCATED', 'WAVE_ASSIGNED', 'EXCEPTION'] } },
+        where: { id, shippedAt: null, status: { in: ['PENDING', 'ON_HOLD_FUNDS', 'ALLOCATED', 'WAVE_ASSIGNED', 'EXCEPTION'] } },
         data: { status: 'CANCELLED', cancelledAt: new Date() },
       });
       if (claimed.count === 0) {
@@ -1577,8 +1999,14 @@ export class OutboundOrdersService {
         });
       }
 
-      // Release any reservations back to available stock.
+      // Release any reservations back to available stock and release wallet freeze.
       await this.releaseAllocations(tx, order);
+      await releaseOrderFundsHoldInTx(tx, this.opLog, {
+        orderId: order.id,
+        orderNo: order.orderNo,
+        customerId: order.customerId,
+        reason: '出库单取消',
+      });
       if (this.serials) {
         await this.serials.releaseOrderSerialsInTx(tx, id);
       }
@@ -1593,6 +2021,24 @@ export class OutboundOrdersService {
         },
         tx,
       );
+
+      if (this.integrations) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'ORDER_CANCELLED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: id,
+            warehouseId: order.warehouseId,
+            customerId: order.customerId,
+            payload: {
+              orderNo: order.orderNo,
+              customerRef: order.customerRef ?? null,
+              previousStatus: order.status,
+            },
+          },
+          tx,
+        );
+      }
 
       return updated;
     });
@@ -2099,11 +2545,19 @@ export class OutboundOrdersService {
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
+        carrierAccountId: true,
         source: true,
         format: true,
         fileName: true,
         carrier: true,
+        serviceLevel: true,
         trackingNo: true,
+        externalShipmentId: true,
+        carrierQuotedCost: true,
+        costCurrency: true,
+        status: true,
+        voidedAt: true,
+        voidError: true,
         uploadedBy: true,
         createdAt: true,
       },

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, DatePicker, Form, Input, Modal, Select, Space, Switch } from 'antd';
+import { Alert, Button, DatePicker, Form, Input, InputNumber, Modal, Select, Space, Switch } from 'antd';
+import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import RateCardDetail from './Detail';
@@ -20,8 +21,11 @@ interface RateCardRow {
   id: string;
   name: string;
   type: string;
+  cardRole?: 'SELL' | 'COST';
   carrier: string | null;
   currency: string;
+  dimDivisor?: number;
+  dimExemptionRatio?: number | string | null;
   isDefault: boolean;
   status: string;
   effectiveAt: string;
@@ -48,6 +52,7 @@ const STATUS_TONE: Record<string, V4Tone> = {
 
 const RateCardManage: React.FC = () => {
   const { tr } = useI18n();
+  const navigate = useNavigate();
   const canWrite = useCan('rateCard.write');
 
   const [rows, setRows] = useState<RateCardRow[]>([]);
@@ -57,6 +62,7 @@ const RateCardManage: React.FC = () => {
   const [total, setTotal] = useState(0);
 
   const [typeFilter, setTypeFilter] = useState('');
+  const [roleFilter, setRoleFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [carrierFilter, setCarrierFilter] = useState('');
 
@@ -69,7 +75,7 @@ const RateCardManage: React.FC = () => {
   const type = Form.useWatch('type', form);
 
   const fetchList = useCallback(
-    async (p = page, ps = pageSize, t = typeFilter, st = statusFilter, car = carrierFilter) => {
+    async (p = page, ps = pageSize, t = typeFilter, st = statusFilter, car = carrierFilter, rl = roleFilter) => {
       setLoading(true);
       try {
         const res: any = await request.get('/rate-cards', {
@@ -77,6 +83,7 @@ const RateCardManage: React.FC = () => {
             page: p,
             pageSize: ps,
             type: t || undefined,
+            cardRole: rl || undefined,
             status: st || undefined,
             carrier: car.trim() || undefined,
           },
@@ -90,25 +97,26 @@ const RateCardManage: React.FC = () => {
         setLoading(false);
       }
     },
-    [page, pageSize, typeFilter, statusFilter, carrierFilter],
+    [page, pageSize, typeFilter, statusFilter, carrierFilter, roleFilter],
   );
 
   useEffect(() => {
-    void fetchList(page, pageSize, typeFilter, statusFilter, carrierFilter);
+    void fetchList(page, pageSize, typeFilter, statusFilter, carrierFilter, roleFilter);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, typeFilter, statusFilter]);
+  }, [page, pageSize, typeFilter, statusFilter, roleFilter]);
 
   const handleSearch = () => {
     setPage(1);
-    void fetchList(1, pageSize, typeFilter, statusFilter, carrierFilter);
+    void fetchList(1, pageSize, typeFilter, statusFilter, carrierFilter, roleFilter);
   };
 
   const handleReset = () => {
     setTypeFilter('');
+    setRoleFilter('');
     setStatusFilter('');
     setCarrierFilter('');
     setPage(1);
-    void fetchList(1, pageSize, '', '', '');
+    void fetchList(1, pageSize, '', '', '', '');
   };
 
   const submit = async () => {
@@ -196,9 +204,30 @@ const RateCardManage: React.FC = () => {
     },
     {
       key: 'type',
-      title: tr('Type', '类型'),
-      width: 115,
-      render: (r) => <V4StatusPill label={typeLabel(r.type)} tone={TYPE_TONE[r.type] ?? 'neutral'} showDot={false} />,
+      title: tr('Type & Role', '类型 / 角色'),
+      width: 175,
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <V4StatusPill label={typeLabel(r.type)} tone={TYPE_TONE[r.type] ?? 'neutral'} showDot={false} />
+          <V4StatusPill
+            label={r.cardRole === 'COST' ? tr('Cost', '底价卡') : tr('Sell', '报价卡')}
+            tone={r.cardRole === 'COST' ? 'amber' : 'neutral'}
+            showDot={false}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'dimDivisor',
+      title: tr('DIM Rule', '体积重规则'),
+      width: 120,
+      mono: true,
+      render: (r) => (
+        <span className="v4-mono text-[12px]">
+          /{r.dimDivisor ?? 5000}
+          {r.dimExemptionRatio ? ` · ≤${Number(r.dimExemptionRatio)}x` : ''}
+        </span>
+      ),
     },
     {
       key: 'carrier',
@@ -294,15 +323,24 @@ const RateCardManage: React.FC = () => {
           '仓储 / 操作 / 运费 / 增值服务的计费价目，按生效日期分版本',
         )}
         extra={
-          <button
-            type="button"
-            disabled={!canWrite}
-            onClick={() => setCreateOpen(true)}
-            className="v4-btn-primary"
-          >
-            <IconPlus />
-            <span>{tr('New Rate Card', '新建价卡')}</span>
-          </button>
+          <Space>
+            <button
+              type="button"
+              onClick={() => navigate('/finance/carrier-reconcile')}
+              className="v4-btn-ghost"
+            >
+              <span>{tr('Carrier Bill Audit', '尾程核销与毛利审计')}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canWrite}
+              onClick={() => setCreateOpen(true)}
+              className="v4-btn-primary"
+            >
+              <IconPlus />
+              <span>{tr('New Rate Card', '新建价卡')}</span>
+            </button>
+          </Space>
         }
       />
 
@@ -342,6 +380,19 @@ const RateCardManage: React.FC = () => {
                 <option value="FULFILLMENT">{tr('Fulfillment', '操作')}</option>
                 <option value="SHIPPING">{tr('Shipping', '运费')}</option>
                 <option value="EXTRA">{tr('Value-Added', '增值')}</option>
+              </select>
+              <select
+                aria-label={tr('Rate card role', '价卡角色')}
+                value={roleFilter}
+                onChange={(e) => {
+                  setRoleFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All Roles', '全部角色')}</option>
+                <option value="SELL">{tr('Sell (Customer)', '货主报价卡')}</option>
+                <option value="COST">{tr('Cost (Carrier)', '物流商底价卡')}</option>
               </select>
               <select
                 aria-label={tr('Rate card status', '状态')}
@@ -414,7 +465,7 @@ const RateCardManage: React.FC = () => {
             '新卡以草稿状态建立，明细可随后补充；批量价目（尤其是运费的成千上万条）由导入脚本写入，不建议手工录入。',
           )}
         />
-        <Form form={form} layout="vertical" initialValues={{ currency: 'CAD', isDefault: false }}>
+        <Form form={form} layout="vertical" initialValues={{ currency: 'CAD', cardRole: 'SELL', dimDivisor: 5000, isDefault: false }}>
           <Form.Item
             label={tr('Rate Card Name', '价卡名称')}
             name="name"
@@ -422,20 +473,30 @@ const RateCardManage: React.FC = () => {
           >
             <Input placeholder={tr('e.g. Canada Post Expedited 2026H2', '例如：加拿大邮政 Expedited 2026H2')} />
           </Form.Item>
-          <Form.Item
-            label={tr('Type', '类型')}
-            name="type"
-            rules={[{ required: true, message: tr('Please select type', '请选择类型') }]}
-          >
-            <Select
-              options={[
-                { value: 'STORAGE', label: tr('Storage', '仓储') },
-                { value: 'FULFILLMENT', label: tr('Fulfillment', '操作') },
-                { value: 'SHIPPING', label: tr('Shipping', '运费') },
-                { value: 'EXTRA', label: tr('Value-Added', '增值服务') },
-              ]}
-            />
-          </Form.Item>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item
+              label={tr('Type', '类型')}
+              name="type"
+              rules={[{ required: true, message: tr('Please select type', '请选择类型') }]}
+            >
+              <Select
+                options={[
+                  { value: 'STORAGE', label: tr('Storage', '仓储') },
+                  { value: 'FULFILLMENT', label: tr('Fulfillment', '操作') },
+                  { value: 'SHIPPING', label: tr('Shipping', '运费') },
+                  { value: 'EXTRA', label: tr('Value-Added', '增值服务') },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item label={tr('Card Role', '价卡角色')} name="cardRole">
+              <Select
+                options={[
+                  { value: 'SELL', label: tr('Sell (Customer Quote)', '货主报价卡 (SELL)') },
+                  { value: 'COST', label: tr('Cost (Carrier Bottom)', '物流商底价卡 (COST)') },
+                ]}
+              />
+            </Form.Item>
+          </div>
           {type === 'SHIPPING' && (
             <Form.Item
               label={tr('Carrier', '承运商')}
@@ -445,9 +506,25 @@ const RateCardManage: React.FC = () => {
               <Input placeholder={tr('e.g. CANADAPOST', '例如 CANADAPOST')} />
             </Form.Item>
           )}
-          <Form.Item label={tr('Currency', '币种')} name="currency" rules={[{ required: true }]}>
-            <Input />
-          </Form.Item>
+          <div className="grid grid-cols-3 gap-3">
+            <Form.Item label={tr('Currency', '币种')} name="currency" rules={[{ required: true }]}>
+              <Input />
+            </Form.Item>
+            <Form.Item
+              label={tr('DIM Divisor', '体积重除数')}
+              name="dimDivisor"
+              tooltip={tr('5000 for Express / Air, 6000 for Ground', '快递默认 5000，北美陆运常用 6000')}
+            >
+              <InputNumber min={100} max={100000} precision={0} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              label={tr('DIM Exemption Ratio', '免泡比阈值')}
+              name="dimExemptionRatio"
+              tooltip={tr('If volWeight <= actualWeight * ratio, bill actual weight', '如填 1.5：体积重 ≤ 实重 × 1.5 时免计泡')}
+            >
+              <InputNumber min={1} max={20} step={0.1} precision={2} style={{ width: '100%' }} placeholder="—" />
+            </Form.Item>
+          </div>
           <Form.Item
             label={tr('Effective From', '生效日期')}
             name="effectiveAt"

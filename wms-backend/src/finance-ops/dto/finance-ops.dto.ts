@@ -407,7 +407,7 @@ export class CreateManualChargeDto {
   warehouseId?: string;
 
   @IsOptional()
-  @IsIn(['HANDLING', 'STORAGE_ADJ', 'VAS', 'CLAIM_CREDIT', 'OTHER'])
+  @IsIn(['HANDLING', 'STORAGE_ADJ', 'VAS', 'CLAIM_CREDIT', 'CARRIER_CLAWBACK', 'OTHER'])
   chargeType?: string;
 
   @IsString()

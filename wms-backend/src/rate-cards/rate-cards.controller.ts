@@ -59,11 +59,12 @@ export class RateCardsController {
     @Query('page') page?: number,
     @Query('pageSize') pageSize?: number,
     @Query('type') type?: string,
+    @Query('cardRole') cardRole?: string,
     @Query('status') status?: string,
     @Query('carrier') carrier?: string,
     @Query('customerId') customerId?: string,
   ) {
-    const r = await this.svc.list({ page, pageSize, type, status, carrier, customerId });
+    const r = await this.svc.list({ page, pageSize, type, cardRole, status, carrier, customerId });
     return ok(r.data, r.pagination);
   }
 
