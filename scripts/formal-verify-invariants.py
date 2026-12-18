@@ -562,7 +562,7 @@ def verify_i9_state_machines() -> None:
             graph[state] = targets
         machines[name] = graph
 
-    assert len(machines) == 27, f"Expected 27 state machines, parsed {len(machines)}"
+    assert len(machines) == 30, f"Expected 30 state machines, parsed {len(machines)}"
 
     violations: List[str] = []
     for name, g in machines.items():
@@ -629,7 +629,7 @@ def verify_i9_state_machines() -> None:
     if "DRAFT" in rc_seen:
         violations.append("RATE_CARD_TRANSITIONS: ACTIVE can reach DRAFT!")
 
-    # 5. Live codebase enforcement: ALL 14 workflow services MUST route status mutations via assertTransition()
+    # 5. Live codebase enforcement: ALL 17 workflow services MUST route status mutations via assertTransition()
     workflow_services = [
         "receiving-orders/receiving-orders.service.ts",
         "outbound-orders/outbound-orders.service.ts",
@@ -645,6 +645,9 @@ def verify_i9_state_machines() -> None:
         "replenishment/replenishment.service.ts",
         "wcs/wcs.service.ts",
         "common/exception-case.service.ts",
+        "vas/vas.service.ts",
+        "storage/lpn-containers.service.ts",
+        "finance-ops/carrier-reconciliation.service.ts",
     ]
     bypass_services: List[str] = []
     for rel_svc in workflow_services:
@@ -656,13 +659,14 @@ def verify_i9_state_machines() -> None:
         violations.append(f"Services bypassing assertTransition: {bypass_services}")
 
     ok = len(violations) == 0
+    svc_count = len(workflow_services)
     record(
         "I9",
-        f"All {len(machines)} Live State Machines & 14/14 Service Coverage (state-machine.ts)",
+        f"All {len(machines)} Live State Machines & {svc_count}/{svc_count} Service Coverage (state-machine.ts)",
         "FIXED & PROVEN (Q.E.D.)",
         (
             f"All {len(machines)} machines: 0 dangling edges, 100% reachable, 0 livelocks, "
-            f"RATE_CARD ACTIVE-/->DRAFT | 14/14 workflow services enforce assertTransition (0 bypasses)"
+            f"RATE_CARD ACTIVE-/->DRAFT | {svc_count}/{svc_count} workflow services enforce assertTransition (0 bypasses)"
         ),
         ok,
     )

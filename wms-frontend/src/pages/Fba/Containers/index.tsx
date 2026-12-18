@@ -202,7 +202,7 @@ const FbaContainersPage: React.FC = () => {
       containerType: 'PALLET',
       storageType: 'FBA',
       boxCount: 1,
-      enforceAmazonHeightLimit: false,
+      enforceAmazonHeightLimit: true,
       warehouseId: warehouses[0]?.id,
     });
     setCreateOpen(true);

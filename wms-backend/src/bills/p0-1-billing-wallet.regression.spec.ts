@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { computeChargeableWeight } from '../billing-charges/dim-weight';
 import { BillsService } from './bills.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
+import { PortalService } from '../portal/portal.service';
 
 describe('P0-1 Billing Accuracy, DIM Weight & Prepaid Wallet Hold Regressions', () => {
   // ─── 1. Configurable DIM Weight & Exemption Ratio ────────────────────────
@@ -591,6 +592,165 @@ describe('P0-1 Billing Accuracy, DIM Weight & Prepaid Wallet Hold Regressions', 
       expect(txLog[0].amount).toBe(-110);
       expect(txLog[0].balanceBefore).toBe(500);
       expect(txLog[0].balanceAfter).toBe(390);
+    });
+  });
+
+  // ─── 6. Review Follow-up Hardening: PER_ITEM Freight, Missing FX Fail-Closed, Inbound DIM + Over-Receipt Fee, Portal Prepaid 0-Balance Guard ─
+  describe('Review Follow-up Hardening (P0-1 & P1-2 residuals)', () => {
+    it('scales PER_ITEM freight by totalPieces, fails closed on missing FX rate, and bills inbound volumetric weight + OVER_RECEIPT_COUNT fee', async () => {
+      const order = {
+        id: 'ord-per-item',
+        orderNo: 'OB-261218-0001',
+        customerId: 'cust-1',
+        warehouseId: 'wh-tor',
+        status: 'SHIPPED',
+        shippedAt: new Date('2026-12-18T12:00:00Z'),
+        carrier: 'DemoExpress',
+        recipientCountry: 'CA',
+        recipientProvince: 'ON',
+        recipientZip: 'M5V 1E3',
+        multiPackage: false,
+        packageActualWeight: 2,
+        packageBillingWeight: null,
+        totalWeightKg: 2,
+        warehouse: { code: 'WH-CA-TOR', address: 'CA/ON/Toronto//1 Main///M5V 1E3', timezone: 'UTC' },
+        boxes: [],
+        items: [{ requiredQty: 5, packedQty: 5, shippedQty: 5 }],
+      };
+
+      const receipt = {
+        id: 'rc-dim-1',
+        receivingNo: 'IN-261218-0001',
+        customerId: 'cust-1',
+        warehouseId: 'wh-tor',
+        storageType: 'FBA',
+        status: 'COMPLETED',
+        completedAt: new Date('2026-12-18T12:00:00Z'),
+        updatedAt: new Date('2026-12-18T12:00:00Z'),
+        warehouse: { address: 'CA/ON/Toronto//1 Main///M5V 1E3', timezone: 'UTC' },
+        items: [
+          {
+            receivedQty: 2,
+            overReceivedQty: 3,
+            // Actual 5kg each; Volumetric 50*40*30/5000 = 12kg each -> chargeable = 24kg total!
+            product: { weight: 5, length: 50, width: 40, height: 30 },
+          },
+        ],
+      };
+
+      const prisma: any = {
+        customer: { findUnique: jest.fn(async () => ({ billingCurrency: 'CAD', customDimDivisor: null })) },
+        surcharge: { findMany: jest.fn(async () => []) },
+        taxRate: { findMany: jest.fn(async () => []) },
+        dictionary: { findMany: jest.fn(async () => []) },
+        outboundOrder: { findMany: jest.fn(async () => [order]) },
+        receivingOrder: { findMany: jest.fn(async () => [receipt]) },
+        returnOrder: { findMany: jest.fn(async () => []) },
+        packagingConsumption: { findMany: jest.fn(async () => []) },
+        fbaChargeRecord: { findMany: jest.fn(async () => []) },
+        manualCharge: {
+          findMany: jest.fn(async () => [
+            // Cross-currency USD charge with NO USD rate in currency table -> must fail closed (amount = 0 + warning)!
+            {
+              id: 'mc-usd-missing-fx',
+              chargeNo: 'MC-USD-1',
+              chargeDate: new Date('2026-12-18T12:00:00Z'),
+              amount: 100,
+              currency: 'USD',
+              taxable: false,
+              chargeType: 'OTHER',
+              description: 'Unconvertible USD charge',
+              warehouse: null,
+            },
+          ]),
+        },
+        fuelSurchargeRate: { findMany: jest.fn(async () => []) },
+        odaRemoteArea: { findMany: jest.fn(async () => []) },
+        currency: { findMany: jest.fn(async () => [{ code: 'CAD', exchangeRateToBase: 1 }]) },
+        inventorySnapshotRun: { findFirst: jest.fn(async () => null), findMany: jest.fn(async () => []) },
+        inventoryDailySnapshot: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
+        inventoryTransaction: { count: jest.fn(async () => 0) },
+      };
+
+      let inboundQuotedWeight = 0;
+      const rateCards: any = {
+        resolveDimPolicy: jest.fn(async () => ({ dimDivisor: 5000, dimExemptionRatio: null })),
+        quote: jest.fn(async (dto: any) => {
+          if (dto.type === 'SHIPPING') {
+            return {
+              rateCardName: 'Per-Item Freight',
+              currency: 'CAD',
+              chargeUnit: 'PER_ITEM',
+              quoteOnRequest: false,
+              amount: 2.0 * (dto.quantity ?? 1), // 5 pcs * $2.00 = $10.00
+            };
+          }
+          if (dto.itemCode === 'OUTBOUND_HANDLING') {
+            return { rateCardName: 'Std', currency: 'CAD', chargeUnit: 'PER_ORDER', quoteOnRequest: false, amount: 3.0 };
+          }
+          if (dto.itemCode === 'FBA_INBOUND_HANDLING') {
+            inboundQuotedWeight = dto.value;
+            return {
+              rateCardName: 'FBA In',
+              currency: 'CAD',
+              chargeUnit: 'PER_KG',
+              quoteOnRequest: false,
+              amount: 0.5 * (dto.quantity ?? 1), // 24kg * $0.50 = $12.00
+            };
+          }
+          if (dto.itemCode === 'OVER_RECEIPT_COUNT') {
+            return {
+              rateCardName: 'Extra',
+              currency: 'CAD',
+              chargeUnit: 'PER_ITEM',
+              quoteOnRequest: false,
+              amount: 1.5 * (dto.quantity ?? 1), // 3 over-received pcs * $1.50 = $4.50
+            };
+          }
+          throw new Error('No card');
+        }),
+      };
+
+      const svc = new BillsService(prisma, rateCards, { log: jest.fn() } as any);
+      const res = await (svc as any).compute('cust-1', '2026-12', [], []);
+
+      const shipLine = res.lines.find((l: any) => l.feeType === 'SHIPPING');
+      expect(shipLine.totalAmount).toBe(10); // 5 items * $2.00 (was wrongly $2.00 before fix)
+
+      expect(inboundQuotedWeight).toBe(24); // volumetric 12kg * 2 pcs > actual 5kg * 2 pcs
+      const inLine = res.lines.find((l: any) => l.feeType === 'FBA_INBOUND_HANDLING');
+      expect(inLine.totalAmount).toBe(12);
+
+      const overLine = res.lines.find((l: any) => l.feeType === 'OVER_RECEIPT_COUNT');
+      expect(overLine.totalAmount).toBe(4.5);
+
+      // Missing FX USD manual charge MUST NOT silently add 100 USD into CAD total
+      const mcLine = res.lines.find((l: any) => l.feeType === 'MANUAL_RECEIVABLE');
+      expect(mcLine?.totalAmount ?? 0).toBe(0);
+      expect(res.warnings.some((w: string) => w.includes('跨币种汇率缺失（USD → CAD）'))).toBe(true);
+    });
+
+    it('blocks Portal self-service order creation when prepaid customer has 0 available funds (balance=0, creditLimit=0)', async () => {
+      const prisma: any = {
+        customer: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'cust-zero',
+            balance: 0,
+            frozenBalance: 0,
+            creditLimit: 0,
+            billingCurrency: 'CAD',
+            enforcePrepaidHold: true,
+          }),
+        },
+      };
+      const portal = new PortalService(prisma, {} as any, {} as any, {} as any);
+      await expect(
+        portal.createOutboundOrder('cust-zero', {
+          warehouseId: 'wh-1',
+          recipientName: 'Test Buyer',
+          items: [{ productId: 'p-1', requiredQty: 1 }],
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 });

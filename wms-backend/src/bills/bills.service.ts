@@ -156,6 +156,7 @@ const LABEL: Record<string, string> = {
   ODA_REMOTE: '偏远地区附加费 (ODA)',
   INBOUND_HANDLING: '入库操作费',
   FBA_INBOUND_HANDLING: '入库操作费（FBA转运）',
+  OVER_RECEIPT_COUNT: '入库超收清点费',
   RETURN_RECEIVE: '退货回仓处理费',
   PACKAGING_MATERIAL: '包材耗材费',
   FBA_VAS_FEE: 'FBA 增值与手工费',
@@ -932,8 +933,8 @@ export class BillsService {
       const fromRate = currencyRateMap.get(src);
       const toRate = currencyRateMap.get(billCurrency);
       if (!fromRate || !toRate) {
-        bump(`跨币种汇率缺失（${src} → ${billCurrency}），${contextLabel ?? '费用'}无法自动折算`);
-        return { amount: round2(amount), fxRate: 1, converted: false, sourceCurrency: src };
+        bump(`跨币种汇率缺失（${src} → ${billCurrency}），${contextLabel ?? '费用'}无法自动折算，已按 0 阻断合并，请先维护汇率`);
+        return { amount: 0, fxRate: 0, converted: false, sourceCurrency: src };
       }
       const fxRate = Number((fromRate / toRate).toFixed(6));
       return { amount: round2(amount * fxRate), fxRate, converted: true, sourceCurrency: src };
@@ -1403,7 +1404,7 @@ export class BillsService {
               const f = await this.tryQuoteScaled({
                 customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
                 origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-                value: weight, at: atIso, weightForScale: weight, qtyForScale: 1,
+                value: weight, at: atIso, weightForScale: weight, qtyForScale: totalPieces,
               });
               if (f.amount === null) {
                 bump(`基础运费无法计价：${f.reason}`);
@@ -1566,11 +1567,33 @@ export class BillsService {
       (r) => localPeriodOf(r.completedAt ?? r.updatedAt, this.resolveEventTz(r.warehouse)) === period,
     );
 
+    const inboundDimPolicy = await getDimPolicy(null);
     for (const r of receipts) {
-      const weight = r.items.reduce(
-        (s, i) => s + Number(i.product.weight ?? 0) * (i.receivedQty ?? 0), 0,
-      );
+      const weight = r.items.reduce((s, i) => {
+        const qty = Number(i.receivedQty ?? 0);
+        if (qty <= 0) return s;
+        const unitActual = Number(i.product.weight ?? 0);
+        const unitL = Number((i.product as any).length ?? 0);
+        const unitW = Number((i.product as any).width ?? 0);
+        const unitH = Number((i.product as any).height ?? 0);
+        const unitChargeable =
+          unitL > 0 && unitW > 0 && unitH > 0
+            ? computeChargeableWeight({
+                actualWeightKg: unitActual,
+                lengthCm: unitL,
+                widthCm: unitW,
+                heightCm: unitH,
+                dimDivisor: inboundDimPolicy.dimDivisor,
+                dimExemptionRatio: inboundDimPolicy.dimExemptionRatio,
+              }).chargeableWeightKg
+            : unitActual;
+        return s + unitChargeable * qty;
+      }, 0);
       const totalInboundQty = r.items.reduce((s, i) => s + Number(i.receivedQty ?? 0), 0);
+      const totalOverReceivedQty = r.items.reduce(
+        (s, i) => s + Number((i as any).overReceivedQty ?? 0),
+        0,
+      );
       if (weight <= 0) {
         bump('入库单商品未登记重量，无法按重量档计费');
         continue;
@@ -1584,10 +1607,51 @@ export class BillsService {
       if (q.amount === null) { bump(`入库操作费无法计价：${q.reason}`); continue; }
       const convIn = convertCurrency(q.amount, q.currency, `入库操作费 ${r.receivingNo}`);
 
+      // P1-2: Optional Over-Receipt Counting Fee when flexible over-receipt quarantine occurred.
+      const extraInboundLines: Array<{
+        feeType: string;
+        amount: number;
+        card?: string;
+        quantity?: number;
+        unit?: string;
+        unitPrice?: number;
+        description?: string;
+      }> = [];
+      if (totalOverReceivedQty > 0) {
+        try {
+          const ovQ = await this.tryQuoteScaled({
+            customerId,
+            type: 'EXTRA',
+            itemCode: 'OVER_RECEIPT_COUNT',
+            tierBasis: 'NONE',
+            at: atIso,
+            weightForScale: 1,
+            qtyForScale: totalOverReceivedQty,
+          });
+          if (ovQ.amount !== null && ovQ.amount > 0) {
+            const convOv = convertCurrency(ovQ.amount, ovQ.currency, `入库超收清点费 ${r.receivingNo}`);
+            if (convOv.amount > 0) {
+              extraInboundLines.push({
+                feeType: 'OVER_RECEIPT_COUNT',
+                amount: convOv.amount,
+                card: ovQ.card,
+                quantity: totalOverReceivedQty,
+                unit: 'pcs',
+                unitPrice: round4(convOv.amount / totalOverReceivedQty),
+                description: `${LABEL.OVER_RECEIPT_COUNT}（超收 ${totalOverReceivedQty} 件）`,
+              });
+            }
+          }
+        } catch {
+          // Optional fee: skip silently if customer/default EXTRA card has no OVER_RECEIPT_COUNT item
+        }
+      }
+
       const rxDest = parseWarehouseAddress(r.warehouse?.address);
       await fold({
         freight: null,
         handling: { feeType: inboundFeeType, amount: convIn.amount, card: q.card },
+        extraBaseLines: extraInboundLines,
         eventActuals: [],
         originCountry: rxDest.countryCode,
         dest: rxDest,
@@ -1601,7 +1665,11 @@ export class BillsService {
           quantity: round4(weight),
           unit: 'kg',
           unitPrice: round4(convIn.amount),
-          meta: { weightKg: round4(weight), storageType: r.storageType ?? null },
+          meta: {
+            weightKg: round4(weight),
+            storageType: r.storageType ?? null,
+            ...(totalOverReceivedQty > 0 ? { overReceivedQty: totalOverReceivedQty } : {}),
+          },
         },
       });
     }

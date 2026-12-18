@@ -325,7 +325,9 @@ export class PortalService {
       Math.round(
         (Number(customer.balance) - Number(customer.frozenBalance ?? 0) + Number(customer.creditLimit) + Number.EPSILON) * 100,
       ) / 100;
-    if (customer.enforcePrepaidHold !== false && availableFunds < 0) {
+    const prepaidBlock =
+      customer.enforcePrepaidHold === true ? availableFunds <= 0 : availableFunds < 0;
+    if (customer.enforcePrepaidHold !== false && prepaidBlock) {
       throw new BadRequestException(
         `当前可用余额与信用额度不足（余额 ${Number(customer.balance)} - 已冻结 ${Number(customer.frozenBalance ?? 0)} + 额度 ${Number(customer.creditLimit)} = ${availableFunds} ${customer.billingCurrency}），请先提交付款水单充值或申请提升信用额度`,
       );

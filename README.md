@@ -10,9 +10,10 @@ Cherry WMS is built for overseas fulfillment warehouses and third-party logistic
 
 Most open-source WMS projects stop at single-tenant stock tracking. Cherry WMS focuses on the **3PL operating loop**:
 
-- **Multi-Warehouse & Multi-Tenant (Shipper) Isolation**: Warehouse-scoped RBAC, immutable inventory transaction ledger, FIFO allocation with concurrency guards, and a self-service customer portal.
-- **Full Fulfillment + Reverse Flow**: Receiving → Putaway (with variance tracking) → Wave / Picking / Packing (multi-parcel & box measurement) → Order Interception → Short-Pick Freeze & Cycle Count → Return-to-Stock Putaway → RMA Returns.
-- **Rate-Card-Driven 3PL Billing**: Tiered inbound/outbound handling, postal-prefix freight zones (`ShippingZone`), daily storage age snapshots (`STORAGE_DROPSHIP` / `STORAGE_FBA`), surcharges, regional tax rules (CA GST/HST, AU/NZ GST, export 0%), provisional bill review, and customer account ledgers.
+- **Multi-Warehouse & Multi-Tenant (Shipper) Isolation**: Warehouse-scoped RBAC, tenant-isolated `ck_cust_*` OpenAPI keys & Outbox webhooks, immutable inventory transaction ledger, FIFO allocation with `FOR UPDATE` concurrency guards, and a self-service customer portal (orders, VAS requests, billing, payment notices).
+- **Full Fulfillment + Reverse Flow + VAS**: Receiving (with flexible over-receipt quarantine & auto-shortage claims) → Putaway → Wave / Offline PWA PDA 2.0 Picking (`IndexedDB` wave bundle cache, `Idempotency-Key` in-flight lock & FIFO outbox replay) → Multi-Parcel Packing → Order Interception (with best-effort carrier label void) → VAS Work Orders (FNSKU relabel, RMA refurbish, Kitting preserving `inboundDate` & `storageType`) → FBA LPN Pallets/Cartons (182.9 cm height check & daily rent snapshots) → RMA Returns with damaged photo evidence.
+- **Carrier & ERP Connectivity**: `CarrierAdapter` v2 with live REST adapters for **Shippo** & **EasyPost** (rate shopping, ZPL/PDF label purchase, BYOA freight exemption, void on intercept, AES-256-GCM encrypted tokens), standard Open ERP Gateway (`/api/v1/open/erp/*` + 1:N `ChannelSkuMapping` bundle explosion), and **Shopify** HMAC webhook ingest + automatic fulfillment tracking push on ship.
+- **Rate-Card-Driven 3PL Billing, Cost Reconciliation & Zone Skipping**: Tiered inbound/outbound handling (with `PER_KG`/`PER_ITEM` scaling & extra-pick), configurable DIM weight divisor & exemption ratio, `SELL`/`COST` dual-role rate cards, prepaid wallet hold gate (`ON_HOLD_FUNDS`), daily storage & LPN pallet snapshots, regional tax rules (CA GST/HST, AU/NZ GST, export 0%), **Carrier CSV Bill Auto-Reconciliation & Clawback Engine** (`/finance/carrier-reconcile`), and **Multi-Node Zone Skipping Simulator** (`/logistics/zone-simulator`).
 
 ---
 
@@ -58,6 +59,7 @@ Once logged in on `http://localhost:8080`, you can verify the complete 3PL cycle
 
 ```bash
 # 1. Copy environment template and configure DATABASE_URL, JWT_SECRET, JWT_REFRESH_SECRET,
+#    CREDENTIALS_ENCRYPTION_KEY (required for live Shippo/EasyPost/Shopify credentials),
 #    BOOTSTRAP_ADMIN_EMAIL, and BOOTSTRAP_ADMIN_PASSWORD
 cp wms-backend/.env.example wms-backend/.env
 
@@ -84,15 +86,16 @@ cd wms-frontend && npm install && npm run dev
 - Engineering teams looking for an auditable TypeScript/NestJS/PostgreSQL WMS codebase with explicit state machines and inventory-ledger invariants.
 
 **Not a good fit (or out of scope)**
-- Direct live carrier label purchasing (UPS/FedEx/Purolator/Canada Post API integrations are not bundled; labels are uploaded or printed locally).
-- Hardware-coupled automation out of the box (DWS dimensioning scales, real PLC/AGV fleets, CCTV packing video capture).
-- High-frequency offline-first RF handheld queues (the built-in `/pda` workbench requires live connectivity).
+- Hardware-coupled floor automation out of the box (USB/WebSerial scales, DWS dimensioning machines, real PLC/AGV fleets, CCTV packing video capture, or native Android RF APKs).
+- Turnkey marketplace/ERP partner certifications or pre-negotiated carrier discount accounts (Shippo, EasyPost, and Shopify REST adapters are bundled, but operators supply their own API keys, merchant tokens, and carrier contracts).
 
 ## Known Limitations
 
-- **Schema evolution uses additive idempotent SQL** (`wms-backend/prisma/sql/`) rather than `prisma migrate dev` to protect self-hosted PostgreSQL deployments without managed PITR. Always run `scripts/bootstrap-clean-db.mjs` for clean installs.
-- **Storage billing** relies on daily snapshots (`scripts/take-storage-snapshot.ts` via cron/Task Scheduler, or `SNAPSHOT_JOB=on` in single-instance mode).
-- **FBA / WCS modules** are included in the codebase for reference and extensibility, though most core 3PL workflows only need Inbound, Inventory, Outbound, Returns, and Finance.
+- **Schema evolution uses additive idempotent SQL** (`wms-backend/prisma/sql/`) rather than `prisma migrate dev` to protect self-hosted PostgreSQL deployments without managed PITR. Always run `scripts/bootstrap-clean-db.mjs` for clean installs, or replay `p0_1_*.sql` through `p2_2_*.sql` when upgrading existing databases.
+- **Storage billing** relies on daily snapshots (`scripts/take-storage-snapshot.ts` via cron/Task Scheduler, or `SNAPSHOT_JOB=on` in single-instance mode) for both piece-level `Inventory` and FBA `LpnContainer` pallets/cartons.
+- **Offline PWA PDA 2.0** currently covers wave-based picking offline replay (`IndexedDB` + `Idempotency-Key`); receiving, blind cycle count, and return QC remain online flows.
+- **External carrier/ERP sandboxes**: Shippo/EasyPost REST adapters and Shopify HMAC webhook/fulfillment sync are production-structured but require your own live/sandbox credentials (`CREDENTIALS_ENCRYPTION_KEY` must be ≥ 32 chars).
+- **WCS / Enterprise Licensing**: WCS remains an abstract `EquipmentTask` table; the repository ships under **AGPL-3.0-only** without commercial plugins or CLA dual-licensing.
 
 ---
 
