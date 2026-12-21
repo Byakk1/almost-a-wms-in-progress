@@ -448,14 +448,14 @@ export class ReceivingOrdersService {
 
       // Conditional status claim guarantees we never advance a receipt that was already completed concurrently.
       const orderClaimed = await tx.receivingOrder.updateMany({
-        where: { id, status: { in: ['CHECKING', 'RECEIVING'] } },
+        where: { id: order.id, status: { in: ['CHECKING', 'RECEIVING'] } },
         data: {
           actualQuantity: { increment: qty },
           status: 'RECEIVING',
         },
       });
       if (orderClaimed.count === 0) {
-        const latestOrder = await tx.receivingOrder.findUnique({ where: { id } });
+        const latestOrder = await tx.receivingOrder.findUnique({ where: { id: order.id } });
         throw new StaleStateException(
           `收货单当前状态为「${statusLabel(RECEIVING_TRANSITIONS, latestOrder?.status ?? order.status)}」，无法扫码收货。请刷新页面。`,
         );
@@ -502,13 +502,13 @@ export class ReceivingOrdersService {
 
       const [updatedItem, updatedOrder] = await Promise.all([
         tx.receivingItem.findUniqueOrThrow({ where: { id: item.id } }),
-        tx.receivingOrder.findUniqueOrThrow({ where: { id } }),
+        tx.receivingOrder.findUniqueOrThrow({ where: { id: order.id } }),
       ]);
       const prevActualQty = updatedOrder.actualQuantity - qty;
 
       // Audit log
       await this.opLog.log({
-        entityType: 'RECEIVING_ORDER', entityId: id, action: 'RECEIVE',
+        entityType: 'RECEIVING_ORDER', entityId: order.id, action: 'RECEIVE',
         beforeData: { actualQuantity: prevActualQty, status: order.status },
         afterData: {
           actualQuantity: updatedOrder.actualQuantity,

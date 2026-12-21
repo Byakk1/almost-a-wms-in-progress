@@ -164,9 +164,15 @@ const KIND_LABEL_EN: Record<string, string> = {
 };
 
 const FEE_DESC_EN: Record<string, string> = {
+  // Authoritative 1:1 mirror of BillsService LABEL (wms-backend/src/bills/bills.service.ts)
   OUTBOUND_HANDLING: 'Outbound Pick & Pack Handling',
-  OUTBOUND_EXTRA_ITEM: 'Additional Item Picking Fee',
+  OUTBOUND_EXTRA_PICK: 'Outbound Extra-Piece Picking Fee',
+  PLATFORM_LABEL_PRINT_FEE: 'Semi-Managed Platform Label Handling',
+  SHIPPING: 'Last-Mile Carrier Shipping Freight',
+  FUEL_SURCHARGE: 'Carrier Fuel Surcharge',
+  ODA_REMOTE: 'Out-of-Delivery-Area (ODA) Surcharge',
   INBOUND_HANDLING: 'Inbound Receiving & Putaway Handling',
+  FBA_INBOUND_HANDLING: 'Inbound Receiving Handling (FBA Transit)',
   UNLOAD_20GP: '20GP Container Floor Devanning',
   UNLOAD_40HQ: '40HQ Container Floor Devanning',
   UNLOAD_45HQ: '45HQ Container Floor Devanning',
@@ -174,20 +180,19 @@ const FEE_DESC_EN: Record<string, string> = {
   INBOUND_PALLET: 'Inbound Pallet Receiving Fee',
   INBOUND_CARTON: 'Inbound Carton Receiving Fee',
   CONTAINER_SKU_MIX: 'Mixed-SKU Container Sorting Surcharge',
-  STORAGE_FEE: 'Daily Warehouse Storage Fee',
-  FREIGHT_FEE: 'Last-Mile Carrier Shipping Freight',
-  FUEL_SURCHARGE: 'Carrier Fuel Surcharge',
-  ODA_SURCHARGE: 'Out-of-Delivery-Area (ODA) Surcharge',
-  PLATFORM_LABEL_PRINT_FEE: 'Semi-Managed Platform Label Handling',
-  PACKAGING_FEE: 'Packaging Material Consumption',
-  VAS_FEE: 'Value-Added Service (VAS)',
-  FBA_HANDLING: 'FBA Prep & Fulfillment Handling',
+  OVER_RECEIPT_COUNT: 'Inbound Over-Receipt Counting Fee',
+  RETURN_RECEIVE: 'RMA Return Inspection & Restocking',
   TRANSIT_HANDLING: 'Cross-Dock Transit Handling',
   PICKUP_FEE: 'Pickup & Drayage Fee',
-  RETURN_HANDLING: 'RMA Return Inspection & Restocking',
-  MIN_MONTHLY_SHORTFALL: 'Minimum Monthly Charge Shortfall',
+  PACKAGING_MATERIAL: 'Packaging Material Consumption',
+  FBA_VAS_FEE: 'FBA Prep & Value-Added Service Fee',
+  VAS_WORK_ORDER_FEE: 'Value-Added Service (VAS) Work Order Fee',
+  MANUAL_RECEIVABLE: 'Manual Billing Adjustment',
   CARRIER_CLAWBACK: 'Carrier Audit Adjustment / Clawback',
-  MANUAL_CHARGE: 'Manual Billing Adjustment',
+  MIN_MONTHLY_SHORTFALL: 'Minimum Monthly Charge Shortfall',
+  STORAGE_DROPSHIP: 'Daily Warehouse Storage Fee (Dropship)',
+  STORAGE_FBA: 'Daily Warehouse Storage Fee (FBA Transit)',
+  STORAGE_PALLET_FBA: 'Pallet / Container Storage Fee (FBA)',
 };
 
 function localizedFeeDescription(feeType: string, rawDesc: string | null, locale: InvoiceLocale): string {
@@ -201,8 +206,7 @@ function resolveLocaleForBill(
   overrideLocale?: unknown,
 ): InvoiceLocale {
   if (overrideLocale === 'en-US' || overrideLocale === 'zh-CN') return overrideLocale;
-  if (customerLocale === 'en-US') return 'en-US';
-  return 'zh-CN';
+  return customerLocale === 'zh-CN' ? 'zh-CN' : 'en-US';
 }
 
 function round2(n: number): number {
@@ -433,9 +437,9 @@ export class BillExportHandler implements ExportHandler {
     const workbookLocale: InvoiceLocale =
       overrideLocale === 'en-US' || overrideLocale === 'zh-CN'
         ? overrideLocale
-        : bills.length > 0 && bills.every((b) => b.customer.invoiceLocale === 'en-US')
-          ? 'en-US'
-          : 'zh-CN';
+        : bills.length > 0 && bills.every((b) => b.customer.invoiceLocale === 'zh-CN')
+          ? 'zh-CN'
+          : 'en-US';
     const isEn = workbookLocale === 'en-US';
     const statusMap = isEn ? STATUS_LABEL_EN : STATUS_LABEL_ZH;
     const kindMap = isEn ? KIND_LABEL_EN : KIND_LABEL_ZH;

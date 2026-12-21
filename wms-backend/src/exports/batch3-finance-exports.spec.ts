@@ -68,7 +68,7 @@ describe('Batch 3 Financial Export Handlers', () => {
       taxRegistrationNo: 'RT-123456',
       warnings: ['仓储费免收 / Storage waived'],
       createdAt: new Date('2026-12-01T12:00:00Z'),
-      customer: { code: 'C-USD', name: '美元测试客户', email: 'c@example.com', billingCurrency: 'USD' },
+      customer: { code: 'C-USD', name: '美元测试客户', email: 'c@example.com', billingCurrency: 'USD', invoiceLocale: 'zh-CN' },
       items: [],
     };
 
@@ -164,7 +164,7 @@ describe('Batch 3 Financial Export Handlers', () => {
       taxRegistrationNo: null,
       warnings: [],
       createdAt: new Date('2026-12-31T12:00:00Z'),
-      customer: { code: 'C-CAD', name: '加元客户', email: null, billingCurrency: 'CAD' },
+      customer: { code: 'C-CAD', name: '加元客户', email: null, billingCurrency: 'CAD', invoiceLocale: 'zh-CN' },
       items: [
         { kind: 'BASE', feeType: 'SHIPPING', description: '基础运费', qty: 1, unitPrice: 100, totalAmount: 100, isProvisional: false },
         { kind: 'TAX', feeType: 'GST_BC', description: 'GST 5%', qty: 1, unitPrice: 100, totalAmount: 5, isProvisional: false },

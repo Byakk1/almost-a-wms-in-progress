@@ -72,6 +72,10 @@ export class SubmitCountLineDto {
 
   @IsOptional()
   @IsString()
+  batchNo?: string;
+
+  @IsOptional()
+  @IsString()
   note?: string;
 }
 
@@ -113,6 +117,10 @@ export class PdaBlindCountDto {
   @IsInt({ message: '实盘数量必须为非负整数（countedQty）' })
   @Min(0, { message: '实盘数量不能为负（countedQty）' })
   countedQty!: number;
+
+  @IsOptional()
+  @IsString()
+  batchNo?: string;
 
   @IsOptional()
   @IsString()

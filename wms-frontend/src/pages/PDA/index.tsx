@@ -466,8 +466,9 @@ const PdaWorkbench: React.FC = () => {
         locationCode: locationCode.trim(),
         sku: sku.trim(),
         countedQty: qty,
+        ...(lotNo.trim() ? { batchNo: lotNo.trim() } : {}),
       };
-      summary = `BlindCount ${tid} · ${locationCode.trim()} · ${sku.trim()} = ${qty}`;
+      summary = `BlindCount ${tid} · ${locationCode.trim()} · ${sku.trim()}${lotNo.trim() ? ` [${lotNo.trim()}]` : ''} = ${qty}`;
     } else {
       kind = 'REPLENISH';
       method = 'POST';
@@ -1004,6 +1005,22 @@ const PdaWorkbench: React.FC = () => {
                       ]}
                     />
                   </div>
+                </div>
+              )}
+
+              {mode === 'STOCK_COUNT' && (
+                <div>
+                  <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                    {tr('Batch / Lot No (Optional — required for mixed-lot bins)', '批次号（选填，多批次混放库位必填）')}
+                  </label>
+                  <Input
+                    size="large"
+                    placeholder="LOT-2026-12"
+                    value={lotNo}
+                    onChange={(e) => setLotNo(e.target.value)}
+                    allowClear
+                    className="v4-mono"
+                  />
                 </div>
               )}
 

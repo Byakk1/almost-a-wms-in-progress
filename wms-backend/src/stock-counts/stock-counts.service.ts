@@ -537,15 +537,30 @@ export class StockCountsService {
       const lockKey = `stock_count:${count.id}`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
 
-      const line = count.lines.find(
+      let matches = count.lines.filter(
         (l) =>
           (l.location?.code ?? '').trim().toUpperCase() === locCode &&
           ((l.product?.sku ?? '').trim().toUpperCase() === skuCode ||
             (l.product?.barcode ?? '').trim().toUpperCase() === skuCode),
       );
-      if (!line) {
+      if (matches.length === 0) {
         throw new BadRequestException(`盘点单 ${count.countNo} 中未找到库位 ${dto.locationCode} 下的商品 ${dto.sku}`);
       }
+      if (matches.length > 1 && dto.batchNo?.trim()) {
+        const wantBatch = dto.batchNo.trim().toUpperCase();
+        matches = matches.filter((l) => (l.batchNo ?? '').trim().toUpperCase() === wantBatch);
+      }
+      if (matches.length === 0) {
+        throw new BadRequestException(
+          `盘点单 ${count.countNo} 中未找到库位 ${dto.locationCode}、商品 ${dto.sku}、批次 ${dto.batchNo} 对应的明细`,
+        );
+      }
+      if (matches.length > 1) {
+        throw new BadRequestException(
+          `库位 ${dto.locationCode} 下商品 ${dto.sku} 存在 ${matches.length} 条多批次或跨货主盘点明细，请指定批次号（batchNo）或在 PC 端按明细行录入，避免错行覆盖`,
+        );
+      }
+      const line = matches[0];
 
       const now = new Date();
       const isRecount = line.status === 'RECOUNT_REQUIRED' || line.countedQty !== null;

@@ -23,6 +23,7 @@ import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
 import { PrintingService } from '../printing/printing.service';
 import { isValidCronExpression, isWaveTemplateDue } from '../waves/cron-schedule';
 import { WavesService } from '../waves/waves.service';
+import { ReceivingOrdersService } from '../receiving-orders/receiving-orders.service';
 
 describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD-309)', () => {
   // ─── PRD-304: Metric & Imperial Dual Unit Engine ─────────────────────────
@@ -894,6 +895,186 @@ describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD
       expect((res as any).snapshotQty).toBeUndefined();
       expect((res as any).varianceQty).toBeUndefined();
       expect(lineUpdates[0].data).toMatchObject({ countedQty: 40, finalQty: 40, varianceQty: -2, status: 'COUNTED' });
+    });
+
+    it('uses resolved order.id (never receivingNo param) for updates & audit logs when receive() is called by receivingNo', async () => {
+      const opLogMock = { log: jest.fn(async () => undefined) };
+      const orderUpdateManyCalls: any[] = [];
+      const orderFindOrThrowCalls: any[] = [];
+      const tx: any = {
+        receivingOrder: {
+          findUnique: jest.fn(async () => null),
+          findFirst: jest.fn(async () => ({
+            id: 'rec-uuid-001',
+            receivingNo: 'IN-261221-0001',
+            warehouseId: 'wh-1',
+            customerId: 'c-1',
+            status: 'CHECKING',
+            actualQuantity: 0,
+            items: [
+              {
+                id: 'ri-1',
+                productId: 'p-1',
+                expectedQty: 10,
+                receivedQty: 0,
+                overReceivedQty: 0,
+                damagedQty: 0,
+                product: { sku: 'SKU-RCV', isLotControlled: false, isExpiryControlled: false, hasSerialNumber: false },
+              },
+            ],
+          })),
+          updateMany: jest.fn(async (args: any) => {
+            orderUpdateManyCalls.push(args);
+            // Strictly simulate Postgres PK match: only returns count=1 when where.id === 'rec-uuid-001'
+            return { count: args?.where?.id === 'rec-uuid-001' ? 1 : 0 };
+          }),
+          findUniqueOrThrow: jest.fn(async (args: any) => {
+            orderFindOrThrowCalls.push(args);
+            if (args?.where?.id !== 'rec-uuid-001') throw new Error('Wrong PK used');
+            return { id: 'rec-uuid-001', receivingNo: 'IN-261221-0001', actualQuantity: 4 };
+          }),
+        },
+        receivingItem: {
+          updateMany: jest.fn(async () => ({ count: 1 })),
+          findUniqueOrThrow: jest.fn(async () => ({ id: 'ri-1', receivedQty: 4, overReceivedQty: 0, damagedQty: 0 })),
+        },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const svc = new ReceivingOrdersService(prisma, opLogMock as any);
+
+      const res = await svc.receive('IN-261221-0001', { sku: 'SKU-RCV', qty: 4 });
+      expect(res.receivingNo).toBe('IN-261221-0001');
+      expect(res.orderActualQty).toBe(4);
+      expect(orderUpdateManyCalls[0].where.id).toBe('rec-uuid-001');
+      expect(orderFindOrThrowCalls[0].where.id).toBe('rec-uuid-001');
+      expect(opLogMock.log).toHaveBeenCalledWith(
+        expect.objectContaining({ entityId: 'rec-uuid-001' }),
+        tx,
+      );
+    });
+
+    it('refuses ambiguous multi-batch PDA blind count without batchNo and disambiguates cleanly when batchNo is provided', async () => {
+      const updatedLineIds: string[] = [];
+      const tx: any = {
+        $executeRaw: jest.fn(async () => 1),
+        stockCount: {
+          findUnique: jest.fn(async () => ({
+            id: 'sc-mix',
+            countNo: 'SC-261221-MIX',
+            warehouseId: 'wh-1',
+            status: 'COUNTING',
+            lines: [
+              {
+                id: 'line-lot-a',
+                status: 'PENDING',
+                countedQty: null,
+                snapshotQty: 10,
+                batchNo: 'LOT-A',
+                location: { code: 'A-01' },
+                product: { sku: 'SKU-MIX', barcode: null },
+              },
+              {
+                id: 'line-lot-b',
+                status: 'PENDING',
+                countedQty: null,
+                snapshotQty: 20,
+                batchNo: 'LOT-B',
+                location: { code: 'A-01' },
+                product: { sku: 'SKU-MIX', barcode: null },
+              },
+            ],
+          })),
+        },
+        stockCountLine: {
+          update: jest.fn(async (args: any) => {
+            updatedLineIds.push(args.where.id);
+            return {};
+          }),
+        },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const svc = new StockCountsService(prisma, { log: jest.fn(async () => undefined) } as any, {} as any);
+
+      // Ambiguous call without batchNo MUST throw BadRequestException (never silently overwrite line 1)
+      await expect(
+        svc.submitPdaBlindCount('sc-mix', { locationCode: 'A-01', sku: 'SKU-MIX', countedQty: 18 }),
+      ).rejects.toThrow(BadRequestException);
+      expect(updatedLineIds).toHaveLength(0);
+
+      // Providing batchNo disambiguates and updates ONLY line-lot-b
+      const okRes = await svc.submitPdaBlindCount('sc-mix', {
+        locationCode: 'A-01',
+        sku: 'SKU-MIX',
+        batchNo: 'LOT-B',
+        countedQty: 18,
+      });
+      expect(okRes.lineId).toBe('line-lot-b');
+      expect(updatedLineIds).toEqual(['line-lot-b']);
+    });
+
+    it('maps authoritative BillsService feeType codes to English descriptions and defaults omitted invoiceLocale to en-US', async () => {
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wms-en-feetypes-'));
+      try {
+        const bill = {
+          id: 'bill-en-2',
+          billNo: 'BILL-202612-EN02',
+          period: '2026-12',
+          currency: 'USD',
+          status: 'unpaid',
+          isProvisional: false,
+          amount: 250,
+          paidAmount: 0,
+          dueDate: new Date('2027-01-15T00:00:00Z'),
+          paidAt: null,
+          finalizedAt: null,
+          taxRegistrationNo: null,
+          warnings: [],
+          createdAt: new Date('2026-12-21T00:00:00Z'),
+          // Omit invoiceLocale -> must default to en-US matching schema.prisma
+          customer: { code: 'C-DEF', name: 'Default Locale Corp', email: null, billingCurrency: 'USD' },
+          items: [
+            { kind: 'BASE', feeType: 'SHIPPING', description: '基础运费', qty: 1, unitPrice: 100, totalAmount: 100, isProvisional: false },
+            { kind: 'BASE', feeType: 'STORAGE_DROPSHIP', description: '仓储费（一件代发）', qty: 1, unitPrice: 50, totalAmount: 50, isProvisional: false },
+            { kind: 'SURCHARGE', feeType: 'ODA_REMOTE', description: '偏远地区附加费 (ODA)', qty: 1, unitPrice: 25, totalAmount: 25, isProvisional: false },
+            { kind: 'BASE', feeType: 'PACKAGING_MATERIAL', description: '包材耗材费', qty: 1, unitPrice: 15, totalAmount: 15, isProvisional: false },
+            { kind: 'BASE', feeType: 'OVER_RECEIPT_COUNT', description: '入库超收清点费', qty: 1, unitPrice: 10, totalAmount: 10, isProvisional: false },
+            { kind: 'BASE', feeType: 'MANUAL_RECEIVABLE', description: '手工应收/调账费', qty: 1, unitPrice: 50, totalAmount: 50, isProvisional: false },
+          ],
+        };
+        const prismaMock: any = {
+          customerBill: { findMany: jest.fn(async () => [bill]) },
+          billTemplate: { findFirst: jest.fn(async () => null) },
+          systemBranding: { findUnique: jest.fn(async () => null) },
+          billChargeDetail: { groupBy: jest.fn(async () => []), findMany: jest.fn(async () => []) },
+        };
+        const handler = new BillExportHandler(prismaMock);
+        const xlsxPath = path.join(tmpDir, 'en-feetypes.xlsx');
+        await handler.writeToFile(
+          { filters: { billId: 'bill-en-2' } },
+          'XLSX',
+          { actorId: 'u-fin', actorRole: 'FINANCE', visibility: 'STAFF', customerId: null, warehouseId: null, timezone: 'UTC' },
+          xlsxPath,
+          async () => undefined,
+        );
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.readFile(xlsxPath);
+        expect(wb.worksheets.map((w) => w.name)).toEqual(['Invoice Summary', 'Fee Summary']);
+        const feeSheet = wb.getWorksheet('Fee Summary')!;
+        const descriptions: string[] = [];
+        feeSheet.eachRow((row, rowNumber) => {
+          if (rowNumber >= 2) descriptions.push(String(row.getCell(7).value ?? ''));
+        });
+        expect(descriptions).toEqual([
+          'Last-Mile Carrier Shipping Freight',
+          'Daily Warehouse Storage Fee (Dropship)',
+          'Out-of-Delivery-Area (ODA) Surcharge',
+          'Packaging Material Consumption',
+          'Inbound Over-Receipt Counting Fee',
+          'Manual Billing Adjustment',
+        ]);
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });
