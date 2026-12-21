@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -92,15 +92,13 @@ async function wipe(prisma: PrismaService) {
   if (rxIds.length) await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: rxIds } } });
   if (rxIds.length) await prisma.receivingOrder.deleteMany({ where: { id: { in: rxIds } } });
   if (wh || custIds.length || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(wh ? [{ warehouseId: wh.id }] : []),
           ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
   if (invIds.length) await prisma.inventory.deleteMany({ where: { id: { in: invIds } } });
   if (prodIds.length) await prisma.product.deleteMany({ where: { id: { in: prodIds } } });
@@ -366,16 +364,20 @@ async function main() {
     );
 
     // ── 5. Historical Review Fixes Verification ─────────────────────────
-    // (a) Product bulkImport blocks cross-customer SKU takeover
+    // (a) S1-T1: Product bulkImport is customer-scoped — Customer B importing the same SKU
+    // creates its own isolated product row without overwriting or taking over Customer A's product.
     const hijackRes = await post(wa.token, '/products/bulk-import', {
       customerId: custB.id,
-      items: [{ sku: SKU_A, customerId: custB.id, nameZh: 'Hijacked', nameEn: 'Hijacked' }],
+      items: [{ sku: SKU_A, customerId: custB.id, nameZh: 'CustB Isolated', nameEn: 'CustB Isolated' }],
     });
     const prodAAfterHijack = await prisma.product.findUniqueOrThrow({ where: { id: prodA.id } });
+    const prodBScoped = await prisma.product.findUnique({
+      where: { customerId_sku: { customerId: custB.id, sku: SKU_A } },
+    });
     push(
-      'Product bulkImport: blocks cross-customer SKU overwrite and preserves original customerId',
-      hijackRes.status < 300 && hijackRes.body?.data?.updated === 0 && hijackRes.body?.data?.created === 0 &&
-        (hijackRes.body?.data?.errors ?? []).length === 1 && prodAAfterHijack.customerId === custA.id,
+      'Product bulkImport: shipper-scoped (customerId, sku) creates isolated row for custB and preserves custA product untouched',
+      hijackRes.status < 300 && hijackRes.body?.data?.updated === 0 && hijackRes.body?.data?.created === 1 &&
+        prodAAfterHijack.customerId === custA.id && !!prodBScoped && prodBScoped.id !== prodA.id,
     );
 
     // (b) OPERATOR can read /products/customer-options (minimal fields) while /customers stays 403

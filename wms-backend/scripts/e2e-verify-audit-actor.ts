@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ValidationPipe } from '@nestjs/common';
@@ -76,7 +76,7 @@ async function wipe(prisma: PrismaService, custId: string, whId: string) {
   await prisma.waveOrder.deleteMany({ where: { outboundOrderId: { in: orderIds } } });
   await prisma.wave.deleteMany({ where: { id: { in: waveIds } } });
   await prisma.outboundOrder.deleteMany({ where: { id: { in: orderIds } } });
-  await prisma.inventoryTransaction.deleteMany({ where: { customerId: custId } });
+  await deleteInventoryTransactionsForTest(prisma, { customerId: custId });
   await prisma.inventory.deleteMany({ where: { customerId: custId } });
   await prisma.putawayTask.deleteMany({ where: { id: { in: taskIds } } });
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: receiptIds } } });
@@ -100,11 +100,11 @@ async function main() {
     where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Audit Actor E2E Warehouse' },
   });
   const product = await prisma.product.upsert({
-    where: { sku: SKU }, update: { customerId: cust.id },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } }, update: { customerId: cust.id },
     create: { sku: SKU, name: 'Audit Actor E2E Product', customerId: cust.id },
   });
   const bin = await prisma.location.upsert({
-    where: { code: LOC }, update: { warehouseId: wh.id, status: 'EMPTY' },
+    where: { warehouseId_code: { warehouseId: wh.id, code: LOC } }, update: { warehouseId: wh.id, status: 'EMPTY' },
     create: { code: LOC, warehouseId: wh.id, zone: 'E2E', status: 'EMPTY' },
   });
   await wipe(prisma, cust.id, wh.id);

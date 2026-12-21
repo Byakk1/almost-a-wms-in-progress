@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
@@ -46,7 +46,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   // Audit rows have no FK, so nothing else would remove them.
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
-  await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
+  await deleteInventoryTransactionsForTest(prisma, { warehouseId: whId });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
   await prisma.rateCard.deleteMany({ where: { id: { in: cardIds } } }); // cascades items + zones
@@ -73,7 +73,7 @@ async function main() {
     create: { code: CUST_CODE, name: 'FIFO E2E Customer' },
   });
   const prod = await prisma.product.upsert({
-    where: { sku: SKU },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } },
     update: { customerId: cust.id },
     create: { sku: SKU, name: 'FIFO 测试商品', customerId: cust.id },
   });

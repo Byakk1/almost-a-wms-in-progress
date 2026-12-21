@@ -63,6 +63,11 @@ export class CreateErpAppDto {
   webhookSecret?: string;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  shopifyLocationId?: string;
+
+  @IsOptional()
   @IsBoolean()
   syncOrdersEnabled?: boolean;
 
@@ -85,6 +90,11 @@ export class UpdateErpAppDto {
   @IsString()
   @MaxLength(256)
   webhookSecret?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  shopifyLocationId?: string;
 
   @IsOptional()
   @IsBoolean()
@@ -122,6 +132,11 @@ export class CreateChannelSkuMappingDto {
   @IsInt()
   @Min(1, { message: '组合倍数必须 ≥ 1' })
   bundleMultiplier?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  externalInventoryItemId?: string;
 }
 
 export class ResolveSkuItemDto {

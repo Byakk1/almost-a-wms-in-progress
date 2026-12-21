@@ -93,7 +93,7 @@ async function main() {
     create: { isActive: false,  code: WH, name: 'Billing E2E Warehouse', address: 'CA/ON/Test//1 Test Rd///M1M1M1' },
   });
   const product = await prisma.product.upsert({
-    where: { sku: 'SKU-BILL-E2E' }, update: { weight: 2 },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-BILL-E2E' } }, update: { weight: 2 },
     create: { sku: 'SKU-BILL-E2E', name: 'Billing E2E Product', customerId: cust.id, weight: 2 },
   });
   await wipe(prisma, cust.id);

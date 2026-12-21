@@ -156,6 +156,8 @@ model Warehouse {
   erpIntegrationApps    ErpIntegrationApp[]
   vasWorkOrders         VasWorkOrder[]
   lpnContainers         LpnContainer[]
+  evidenceFiles         EvidenceFile[]
+  receivingDiscrepancies ReceivingDiscrepancy[]
   createdAt             DateTime            @default(now())
   updatedAt         DateTime           @updatedAt
 }
@@ -213,6 +215,9 @@ model Customer {
   channelSkuMappings    ChannelSkuMapping[]
   vasWorkOrders         VasWorkOrder[]
   lpnContainers         LpnContainer[]
+  evidenceFiles         EvidenceFile[]
+  receivingDiscrepancies ReceivingDiscrepancy[]
+  surcharges            Surcharge[]
 
   @@index([salesOwnerId])
   @@index([departmentId])
@@ -238,7 +243,7 @@ model CustomerTransaction {
 
 model Product {
   id            String   @id @default(cuid())
-  sku           String   @unique
+  sku           String
   externalSkuId String? // Phase 1B: 外部系统/平台 SKU ID (不暴露内部 CUID)
   name          String // display name (legacy compat, auto-filled from nameZh or nameEn)
   nameZh     String? // 品名(中文)
@@ -287,8 +292,10 @@ model Product {
   prop65          Boolean @default(false) // Prop65
   isFood          Boolean @default(false) // 食品
   isRefrigerated  Boolean @default(false) // 冷藏
-  hasSerialNumber Boolean @default(false) // 序列号管理
-  isLotControlled Boolean @default(false) // 批次管理
+  hasSerialNumber    Boolean @default(false) // 序列号管理
+  isLotControlled    Boolean @default(false) // 批次管理
+  isExpiryControlled Boolean @default(false) // S1-T2: 效期管理
+  minShelfLifeDays   Int? // S1-T2: 最小剩余效期天数（入库隔离 & 出库 FEFO 拦截阈值）
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -305,9 +312,12 @@ model Product {
   replenishmentTasks ReplenishmentTask[]
   serials            ProductSerial[]
   fbaOrderItems      FbaOrderItem[]
-  channelSkuMappings ChannelSkuMapping[]
-  vasWorkOrderLines  VasWorkOrderLine[]
+  channelSkuMappings     ChannelSkuMapping[]
+  vasWorkOrderLines      VasWorkOrderLine[]
+  receivingDiscrepancies ReceivingDiscrepancy[]
 
+  @@unique([customerId, sku])
+  @@index([sku])
   @@index([externalSkuId])
 }
 
@@ -335,7 +345,7 @@ model ProductBattery {
 
 model Location {
   id          String         @id @default(cuid())
-  code        String         @unique
+  code        String
   warehouseId String
   warehouse   Warehouse      @relation(fields: [warehouseId], references: [id])
   zone        String?
@@ -344,6 +354,8 @@ model Location {
   floor        Int?
   pickSeq      Int?
   locationType String         @default("STORAGE") // PICK | STORAGE (P2-06)
+  locationTypeConfigId String? // S3-T3: Bin dimensions / maxWeightKg / maxVolumeCbm / allowMixedSku
+  locationTypeConfig   LocationTypeConfig? @relation(fields: [locationTypeConfigId], references: [id], onDelete: SetNull)
   minQty       Int            @default(0) // P2-06: min threshold for PICK bin replenishment
   maxQty       Int            @default(0) // P2-06: target max qty for PICK bin replenishment
   status       LocationStatus @default(EMPTY)
@@ -359,8 +371,11 @@ model Location {
   replenishToTasks        ReplenishmentTask[] @relation("ReplenishToLocation")
   vasTargetLines          VasWorkOrderLine[]
   lpnContainers           LpnContainer[]
+  reservations            LocationReservation[]
 
+  @@unique([warehouseId, code])
   @@index([warehouseId, locationType])
+  @@index([locationTypeConfigId])
 }
 
 model Inventory {
@@ -419,25 +434,111 @@ model ReceivingOrder {
   remark           String?
   // M10: service line the stock is stored under — DROPSHIP | FBA. Picks the storage rate.
   storageType        String               @default("DROPSHIP")
+  blindReceipt       Boolean              @default(false) // S2-T2: 盲收模式（对 OPERATOR 隐藏预期数量）
+  containerNo        String? // S2-T2: 集装箱号 / 柜号
+  sealNo             String? // S2-T2: 铅封号
+  externalAsnNo      String? // S2-T2: 外部系统 ASN 单号
+  discrepancyStatus  String               @default("NONE") // S2-T2: NONE | OPEN | RESOLVED（不阻断良品上架与月结入库计费）
   arrivedAt          DateTime?
   completedAt        DateTime?
   putawayCompletedAt DateTime?
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
 
-  items        ReceivingItem[]
-  putawayTasks PutawayTask[]
+  items         ReceivingItem[]
+  putawayTasks  PutawayTask[]
+  discrepancies ReceivingDiscrepancy[]
 }
 
 model ReceivingItem {
+  id               String                 @id @default(cuid())
+  receivingOrderId String
+  receivingOrder   ReceivingOrder         @relation(fields: [receivingOrderId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product                @relation(fields: [productId], references: [id])
+  expectedQty      Int                    @default(0)
+  receivedQty      Int                    @default(0)
+  overReceivedQty  Int                    @default(0) // P1-2: 柔性超收暂存数量（不拒收海运柜）
+  damagedQty       Int                    @default(0) // S2-T2: 收货残损隔离数量
+  isUnplanned      Boolean                @default(false) // S2-T2: 计划外到货 SKU 标记
+  lotNo            String? // S1-T2: 最近一次扫码批次号快照
+  expiryDate       DateTime? // S1-T2: 最近一次扫码效期快照
+  lots             ReceivingLot[]
+  discrepancies    ReceivingDiscrepancy[]
+}
+
+model ReceivingLot {
+  id              String        @id @default(cuid())
+  receivingItemId String
+  receivingItem   ReceivingItem @relation(fields: [receivingItemId], references: [id], onDelete: Cascade)
+  lotNo           String        @default("") // S1-T2: 非空批次号（空串表示无批次），兼容 Prisma 原生 upsert
+  expiryKey       String        @default("") // S1-T2: UTC YYYY-MM-DD 或空串，构成复合唯一键
+  expiryDate      DateTime? // S1-T2: 实际效期时间戳（用于 FEFO 排序与范围比较）
+  qty             Int           @default(0)
+  overQty         Int           @default(0)
+  damagedQty      Int           @default(0) // S2-T2: 该批次破损数量
+  isExpired       Boolean       @default(false) // S1-T2: 过期或不足 minShelfLifeDays -> 隔离上架
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([receivingItemId, lotNo, expiryKey])
+  @@index([receivingItemId])
+}
+
+model ReceivingDiscrepancy {
   id               String         @id @default(cuid())
+  discrepancyNo    String         @unique // DISC-YYMMDD-NNNN
   receivingOrderId String
   receivingOrder   ReceivingOrder @relation(fields: [receivingOrderId], references: [id], onDelete: Cascade)
-  productId        String
-  product          Product        @relation(fields: [productId], references: [id])
-  expectedQty      Int
-  receivedQty      Int            @default(0)
-  overReceivedQty  Int            @default(0) // P1-2: 柔性超收暂存数量（不拒收海运柜）
+  receivingItemId  String?
+  receivingItem    ReceivingItem? @relation(fields: [receivingItemId], references: [id], onDelete: SetNull)
+  warehouseId      String
+  warehouse        Warehouse      @relation(fields: [warehouseId], references: [id])
+  customerId       String
+  customer         Customer       @relation(fields: [customerId], references: [id])
+  productId        String?
+  product          Product?       @relation(fields: [productId], references: [id], onDelete: SetNull)
+  exceptionCaseId  String?
+  type             String // SHORTAGE | OVERAGE | DAMAGED | UNEXPECTED_SKU | LABEL_MISMATCH | EXPIRED
+  expectedQty      Int            @default(0)
+  actualQty        Int            @default(0)
+  affectedQty      Int
+  status           String         @default("OPEN") // OPEN | WAITING_CUSTOMER | APPROVED | REJECTED | RESOLVED | CLOSED
+  customerDecision String? // ACCEPT_TO_STOCK | RETURN_TO_SUPPLIER | SCRAP | CLAIM_CARRIER | HOLD
+  decidedBy        String?
+  decidedAt        DateTime?
+  resolvedBy       String?
+  resolvedAt       DateTime?
+  resolutionNote   String?
+  billableFee      Decimal?       @db.Decimal(10, 2)
+  manualChargeId   String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([receivingOrderId])
+  @@index([warehouseId, status])
+  @@index([customerId, status])
+}
+
+model EvidenceFile {
+  id          String    @id @default(cuid())
+  warehouseId String
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id])
+  customerId  String?
+  customer    Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  entityType  String // RECEIVING_DISCREPANCY | RECEIVING_EXCEPTION | RETURN_ITEM | VAS | UNCLAIMED | PACK
+  entityId    String
+  objectKey   String    @unique
+  sha256      String
+  mediaType   String
+  sizeBytes   Int
+  fileName    String?
+  capturedBy  String?
+  capturedAt  DateTime  @default(now())
+
+  @@index([entityType, entityId])
+  @@index([warehouseId, capturedAt])
+  @@index([customerId, entityType])
 }
 
 model PutawayTask {
@@ -447,10 +548,11 @@ model PutawayTask {
   receivingOrder    ReceivingOrder?   @relation(fields: [receivingOrderId], references: [id])
   outboundOrderId   String?
   outboundOrder     OutboundOrder?    @relation(fields: [outboundOrderId], references: [id], onDelete: SetNull)
-  sourceType        String            @default("RECEIVING") // RECEIVING | RETURN_TO_STOCK
+  sourceType        String            @default("RECEIVING") // RECEIVING | OVER_RECEIPT_QUARANTINE | EXPIRED_QUARANTINE | RETURN_TO_STOCK
   storageType       String?
   originInboundDate DateTime?
   originBatchNo     String?
+  expiryDate        DateTime? // S1-T2: 透传自 ReceivingLot，上架写入 Inventory.expiryDate
   productId         String
   product           Product           @relation(fields: [productId], references: [id])
   warehouseId       String
@@ -462,6 +564,7 @@ model PutawayTask {
   completedAt       DateTime?
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
+  reservation       LocationReservation?
 
   @@index([outboundOrderId])
   @@index([sourceType, status])
@@ -704,20 +807,29 @@ model TaxRate {
 // data (enter via UI/import, never committed). PASS_THROUGH carries no value by
 // design — the amount arrives on the carrier's bill and is entered at finalize.
 model Surcharge {
-  id            String    @id @default(cuid())
-  code          String    @unique
-  name          String
-  calcType      String // FLAT | PERCENT_OF_BASE | PASS_THROUGH
-  value         Decimal?  @db.Decimal(12, 4)
-  taxable       Boolean   @default(true)
-  carrier       String? // NULL = applies to all carriers
-  appliesTo     String    @default("ALL") // SHIPPING | HANDLING | ALL
-  note          String?
-  effectiveFrom DateTime
-  effectiveTo   DateTime?
-  isActive      Boolean   @default(true)
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  id             String    @id @default(cuid())
+  code           String
+  name           String
+  calcType       String // FLAT | PERCENT_OF_BASE | PASS_THROUGH
+  value          Decimal?  @db.Decimal(12, 4)
+  taxable        Boolean   @default(true)
+  carrier        String? // NULL = applies to all carriers
+  appliesTo      String    @default("ALL") // SHIPPING | HANDLING | ALL
+  note           String?
+  effectiveFrom  DateTime
+  effectiveTo    DateTime?
+  isActive       Boolean   @default(true)
+  conditionsJson String    @default("{}") // S3-T2: JSON rule predicate
+  customerId     String?
+  customer       Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerScope  String    @default("") // S3-T2: '' for global, customerId for per-customer override
+  priority       Int       @default(100)
+  perUnit        String    @default("ORDER") // ORDER | PARCEL | ITEM | KG
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([code, customerScope])
+  @@index([customerId, isActive])
 }
 
 model OutboundException {
@@ -841,6 +953,7 @@ model InventoryTransaction {
   refType      String? // RECEIVING_ORDER | OUTBOUND_ORDER | PUTAWAY_TASK | MANUAL_ADJUST | TRANSIT_ORDER
   refId        String? // ID of the source document
   refNo        String? // Human-readable ref number (e.g. IN-260228-0001)
+  sourceKey    String?  @unique // S1-T3: 单次入账事件幂等键（NULL 互不冲突，零漂移）
   reason       String?
   operatorId   String?
   operatorName String?
@@ -942,10 +1055,31 @@ model PutawayRule {
   productCategory String? // matched vs Product.itemType; '*' or NULL = catch-all
   priority        Int       @default(0) // higher priority wins when multiple rules match
   isActive        Boolean   @default(true)
+  effectiveFrom   DateTime? // S3-T3: optional rule validity start
+  effectiveTo     DateTime? // S3-T3: optional rule validity end
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
   @@index([warehouseId, isActive, priority])
+}
+
+// S3-T3: Concurrency-safe bin reservation for active putaway tasks
+model LocationReservation {
+  id                 String      @id @default(cuid())
+  locationId         String
+  location           Location    @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  putawayTaskId      String      @unique
+  putawayTask        PutawayTask @relation(fields: [putawayTaskId], references: [id], onDelete: Cascade)
+  activeLocationLock String?     @unique // Set to locationId while ACTIVE on exclusive (non-mixed) bins; NULL otherwise
+  reservedQty        Int
+  reservedCbm        Decimal     @default(0) @db.Decimal(10, 4)
+  reservedWeightKg   Decimal     @default(0) @db.Decimal(10, 3)
+  expiresAt          DateTime
+  status             String      @default("ACTIVE") // ACTIVE | CONSUMED | EXPIRED | RELEASED
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  @@index([locationId, status, expiresAt])
 }
 
 // ─── Sprint 5: Wave Management (波次) ───────────────────────────────
@@ -1332,6 +1466,7 @@ model WebhookSubscription {
   createdBy   String?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  deliveries  OutboxDelivery[]
 
   @@index([isActive])
   @@index([customerId, isActive])
@@ -1353,10 +1488,53 @@ model OutboxEvent {
   deliveredAt DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  deliveries  OutboxDelivery[]
 
   @@index([status, nextRetryAt])
   @@index([customerId, status, nextRetryAt])
   @@index([entityType, entityId])
+}
+
+// S3-T1: Per-subscriber webhook delivery queue (isolates failing endpoints from healthy ones)
+model OutboxDelivery {
+  id             String              @id @default(cuid())
+  outboxEventId  String
+  outboxEvent    OutboxEvent         @relation(fields: [outboxEventId], references: [id], onDelete: Cascade)
+  subscriptionId String
+  subscription   WebhookSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  status         String              @default("PENDING") // PENDING | DELIVERED | FAILED | DEAD_LETTER
+  attempts       Int                 @default(0)
+  maxAttempts    Int                 @default(5)
+  nextRetryAt    DateTime            @default(now())
+  httpStatus     Int?
+  lastError      String?
+  deliveredAt    DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  @@unique([outboxEventId, subscriptionId])
+  @@index([status, nextRetryAt])
+  @@index([subscriptionId, status])
+}
+
+// S3-T1: PgBouncer-safe distributed lease lock for scheduled background jobs
+model JobLock {
+  job         String   @id
+  ownerId     String
+  lockedUntil DateTime
+  updatedAt   DateTime @updatedAt
+}
+
+model JobRun {
+  id         String    @id @default(cuid())
+  job        String
+  ownerId    String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  ok         Boolean?
+  detail     String?
+
+  @@index([job, startedAt])
 }
 
 // ─── P0-3: Cross-Border ERP Connectors & Channel SKU Bundle Mapping ─────
@@ -1373,6 +1551,7 @@ model ErpIntegrationApp {
   credentialHint         String? // Masked token hint for UI display
   webhookSecretEncrypted String? // AES-256-GCM encrypted Shopify webhook secret
   webhookSecretHint      String?
+  shopifyLocationId      String? // S3-T1: Shopify Inventory Location ID for inventory_levels/set.json
   syncOrdersEnabled      Boolean   @default(true)
   syncStockEnabled       Boolean   @default(true)
   lastOrderSyncAt        DateTime?
@@ -1396,6 +1575,7 @@ model ChannelSkuMapping {
   productId        String
   product          Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
   bundleMultiplier Int      @default(1) // 1 = alias; >=2 or multi-row same externalSkuCode = combo bundle split
+  externalInventoryItemId String? // S3-T1: Cached Shopify numeric inventory_item_id for stock push
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
@@ -1694,7 +1874,8 @@ model OrderLabel {
   source             String          @default("UPLOADED") // UPLOADED | CARRIER_API
   format             String          @default("PDF") // PDF | ZPL | PNG
   fileName           String
-  contentBase64      String
+  contentBase64      String?
+  objectKey          String? // S2-T1: S3/MinIO object key when LABEL_STORAGE=s3
   carrier            String?
   serviceLevel       String?
   trackingNo         String?
@@ -1900,6 +2081,7 @@ model LocationTypeConfig {
   isActive      Boolean   @default(true)
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
+  locations     Location[]
 
   @@unique([warehouseId, code])
   @@index([warehouseId, isActive])

@@ -28,6 +28,28 @@ export class PutawayDto {
   @IsString()
   @MaxLength(500, { message: '差异原因不能超过 500 字' })
   diffReason?: string;
+
+  /** S3-T3: Admin-only override to bypass bin capacity / mixed-SKU / temperature checks (audited). */
+  @IsOptional()
+  @IsBoolean()
+  forceOverride?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500, { message: '特批原因不能超过 500 字' })
+  overrideReason?: string;
+}
+
+export class ReservePutawayBinDto {
+  @IsOptional()
+  @IsString()
+  locationId?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  ttlMinutes?: number;
 }
 
 export class ResolvePutawayDiffDto {

@@ -9,8 +9,19 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { isUniqueViolation } from '../common/doc-no';
 import {
-  CreateSurchargeDto, ListSurchargesQueryDto, UpdateSurchargeDto,
+  CreateSurchargeDto,
+  ListSurchargesQueryDto,
+  SimulateSurchargeDto,
+  UpdateSurchargeDto,
 } from './dto/surcharge.dto';
+import {
+  evaluateSurchargeRule,
+  extractOrderDimensionsCm,
+  parseSurchargeConditions,
+  resolveEffectiveSurcharges,
+  scaleSurchargeValue,
+  type SurchargeOrderContext,
+} from './surcharge-rules';
 
 const ENTITY = 'Surcharge';
 
@@ -37,13 +48,14 @@ export class SurchargesService {
     if (q.code) where.code = q.code;
     if (q.calcType) where.calcType = q.calcType;
     if (q.carrier) where.carrier = q.carrier;
+    if (q.customerId) where.customerId = q.customerId;
     if (q.isActive !== undefined) where.isActive = q.isActive === 'true';
 
     const [data, total] = await this.prisma.$transaction([
       this.prisma.surcharge.findMany({
         where,
-        // `code` is unique, so ordering by it alone is total.
-        orderBy: [{ code: 'asc' }],
+        include: { customer: { select: { id: true, code: true, name: true } } },
+        orderBy: [{ priority: 'desc' }, { code: 'asc' }, { customerScope: 'asc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
@@ -63,9 +75,11 @@ export class SurchargesService {
     const value = dto.value ?? null;
     this.assertValueForType(dto.calcType, value);
 
-    // No overlap guard here (unlike TaxRate): `code` is globally unique, so there can
-    // never be two windows for the same surcharge — end-dating + a new code is the
-    // supported way to change a surcharge's nature.
+    const customerId = dto.customerId?.trim() || null;
+    const customerScope = customerId ?? '';
+    const parsedConditions = parseSurchargeConditions(dto.conditions ?? dto.conditionsJson);
+    const conditionsJson = JSON.stringify(parsedConditions);
+
     let row;
     try {
       row = await this.prisma.surcharge.create({
@@ -80,11 +94,21 @@ export class SurchargesService {
           note: dto.note ?? null,
           effectiveFrom,
           effectiveTo,
+          customerId,
+          customerScope,
+          conditionsJson,
+          priority: dto.priority ?? 100,
+          perUnit: dto.perUnit ?? 'ORDER',
         },
+        include: { customer: { select: { id: true, code: true, name: true } } },
       });
     } catch (e) {
       if (isUniqueViolation(e)) {
-        throw new ConflictException(`附加费代码已存在：${dto.code}（请改用其他代码或修改原记录）`);
+        throw new ConflictException(
+          customerId
+            ? `该客户已存在附加费覆盖规则：${dto.code}（请直接编辑原记录）`
+            : `全局附加费代码已存在：${dto.code}（请改用其他代码、修改原记录或配置客户专属覆盖规则）`,
+        );
       }
       throw e;
     }
@@ -118,6 +142,11 @@ export class SurchargesService {
         : dto.value;
     this.assertValueForType(before.calcType, value);
 
+    const nextConditionsJson =
+      dto.conditions !== undefined || dto.conditionsJson !== undefined
+        ? JSON.stringify(parseSurchargeConditions(dto.conditions ?? dto.conditionsJson))
+        : undefined;
+
     let after;
     try {
       after = await this.prisma.surcharge.update({
@@ -131,7 +160,11 @@ export class SurchargesService {
           ...(dto.note !== undefined ? { note: dto.note } : {}),
           ...(dto.effectiveTo !== undefined ? { effectiveTo } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          ...(nextConditionsJson !== undefined ? { conditionsJson: nextConditionsJson } : {}),
+          ...(dto.priority !== undefined ? { priority: dto.priority } : {}),
+          ...(dto.perUnit !== undefined ? { perUnit: dto.perUnit } : {}),
         },
+        include: { customer: { select: { id: true, code: true, name: true } } },
       });
     } catch (e) {
       if (isUniqueViolation(e)) {
@@ -149,6 +182,123 @@ export class SurchargesService {
       description: `更新附加费 ${after.code}（${before.name} → ${after.name}，value ${before.value ?? '—'} → ${after.value ?? '—'}）`,
     });
     return after;
+  }
+
+  /** S3-T2: Simulate which surcharge rules match a given outbound order (by id or orderNo). */
+  async simulateForOrder(dto: SimulateSurchargeDto) {
+    const key = dto.orderId?.trim() || dto.orderNo?.trim();
+    if (!key) throw new BadRequestException('请提供 orderId 或 orderNo');
+
+    const order = await this.prisma.outboundOrder.findFirst({
+      where: { OR: [{ id: key }, { orderNo: key }] },
+      include: {
+        customer: { select: { id: true, code: true, name: true } },
+        warehouse: { select: { id: true, code: true, timezone: true } },
+        boxes: { orderBy: { createdAt: 'asc' } },
+        items: {
+          include: {
+            product: { select: { sku: true, isHazardous: true, batteryConfig: true } },
+          },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException(`出库单不存在：${key}`);
+
+    const eventDate = order.shippedAt ?? order.createdAt;
+    const rawSurcharges = await this.prisma.surcharge.findMany({
+      where: {
+        isActive: true,
+        customerScope: { in: ['', order.customerId] },
+        effectiveFrom: { lte: eventDate },
+        OR: [{ effectiveTo: null }, { effectiveTo: { gt: eventDate } }],
+      },
+    });
+    const effectiveRules = resolveEffectiveSurcharges(rawSurcharges, order.customerId);
+
+    const dims = extractOrderDimensionsCm(order);
+    const totalPieces =
+      order.items.reduce(
+        (s, it) => s + Number(it.shippedQty || it.packedQty || it.requiredQty || 0),
+        0,
+      ) || 1;
+    const hasHazmat = order.items.some((it) => Boolean(it.product?.isHazardous));
+    const hasBattery = order.items.some((it) => {
+      const cfg = (it.product?.batteryConfig ?? '').trim();
+      return Boolean(cfg && cfg !== '不含电池' && cfg.toUpperCase() !== 'NONE');
+    });
+    const actualKg =
+      order.packageActualWeight != null ? Number(order.packageActualWeight) : null;
+    const billableKg =
+      order.packageBillingWeight != null ? Number(order.packageBillingWeight) : actualKg;
+
+    const ctx: SurchargeOrderContext = {
+      longestSideCm: dims.longestSideCm,
+      girthCm: dims.girthCm,
+      actualKg,
+      billableKg,
+      hasHazmat,
+      hasBattery,
+      isResidential: (order.addressType ?? '').toUpperCase() === 'RESIDENTIAL',
+      isOdaRemote: Boolean(order.isOdaRemote),
+      eventDate,
+      timezone: order.warehouse?.timezone || 'UTC',
+      countryCode: order.recipientCountry ?? null,
+      carrier: order.carrier ?? null,
+      storageType: 'DROPSHIP',
+      parcelCount: dims.parcelCount,
+      totalPieces,
+    };
+
+    const matched: Array<{
+      id: string;
+      code: string;
+      name: string;
+      scope: 'CUSTOMER' | 'GLOBAL';
+      calcType: string;
+      perUnit: string;
+      baseValue: number | null;
+      multiplier: number;
+      estimatedValue: number | null;
+      matchedConditions: string[];
+    }> = [];
+    const warnings: string[] = [];
+
+    for (const rule of effectiveRules) {
+      if (rule.carrier && rule.carrier !== order.carrier) continue;
+      const conds = parseSurchargeConditions(rule.conditionsJson);
+      const evalRes = evaluateSurchargeRule(conds, ctx);
+      if (evalRes.missingDimsWarning) {
+        warnings.push(`订单 ${order.orderNo} 缺少实测尺寸，无法判定尺寸类附加费 ${rule.code}（${rule.name}）`);
+        continue;
+      }
+      if (!evalRes.matched) continue;
+      const baseValue = rule.value !== null ? Number(rule.value) : null;
+      const scaled =
+        baseValue !== null
+          ? scaleSurchargeValue(baseValue, rule.calcType, rule.perUnit, ctx)
+          : { effectiveValue: 0, multiplier: 1 };
+      matched.push({
+        id: rule.id,
+        code: rule.code,
+        name: rule.name,
+        scope: rule.customerScope ? 'CUSTOMER' : 'GLOBAL',
+        calcType: rule.calcType,
+        perUnit: rule.perUnit,
+        baseValue,
+        multiplier: scaled.multiplier,
+        estimatedValue: baseValue !== null ? scaled.effectiveValue : null,
+        matchedConditions: evalRes.matchedConditions,
+      });
+    }
+
+    return {
+      orderId: order.id,
+      orderNo: order.orderNo,
+      customer: order.customer,
+      context: ctx,
+      matched,
+      warnings,
+    };
   }
 
   // ─── helpers ─────────────────────────────────────────────────────────

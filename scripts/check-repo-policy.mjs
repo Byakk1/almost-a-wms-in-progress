@@ -449,6 +449,23 @@ check('public-repo-hygiene', () => {
   }
 });
 
+// ── Rule 24: Scoped SKU & bin uniqueness (never query product/location globally by bare sku/code) ─
+check('scoped-sku-and-bin-uniqueness', () => {
+  const srcFiles = walkFiles('wms-backend/src', ['.ts']).filter((f) => !f.endsWith('.spec.ts'));
+  const forbidden = [
+    { re: /product\.findUnique\s*\(\s*\{\s*where\s*:\s*\{\s*sku\b/, label: 'product.findUnique({ where: { sku } })' },
+    { re: /location\.findUnique\s*\(\s*\{\s*where\s*:\s*\{\s*code\b/, label: 'location.findUnique({ where: { code } })' },
+  ];
+  for (const rel of srcFiles) {
+    const content = read(rel);
+    for (const rule of forbidden) {
+      if (rule.re.test(content)) {
+        throw new Error(`${rel}: forbidden unscoped lookup ${rule.label}; use composite (customerId, sku) / (warehouseId, code)`);
+      }
+    }
+  }
+});
+
 if (failures.length > 0) {
   console.error(`POLICY CHECK FAILED (${failures.length} failure(s) across ${checksRun} checks):`);
   for (const f of failures) console.error(`  ✗ ${f}`);

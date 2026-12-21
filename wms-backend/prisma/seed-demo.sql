@@ -13,12 +13,7 @@ VALUES
   ('demo_loc_a0102', 'A-01-02', 'wh_ca_tor', 'A', '01', 2, 1, 20, 'PICK',    5,  100, 'EMPTY'::"LocationStatus", NOW(), NOW()),
   ('demo_loc_b0101', 'B-01-01', 'wh_ca_tor', 'B', '01', 1, 1, 30, 'STORAGE', 0,  500, 'EMPTY'::"LocationStatus", NOW(), NOW()),
   ('demo_loc_b0102', 'B-01-02', 'wh_ca_tor', 'B', '01', 2, 1, 40, 'STORAGE', 0,  500, 'EMPTY'::"LocationStatus", NOW(), NOW())
-ON CONFLICT ("code") DO UPDATE SET
-  "warehouseId"  = EXCLUDED."warehouseId",
-  "zone"         = EXCLUDED."zone",
-  "pickSeq"      = EXCLUDED."pickSeq",
-  "locationType" = EXCLUDED."locationType",
-  "updatedAt"    = NOW();
+ON CONFLICT DO NOTHING;
 
 -- 2) Synthetic default Fulfillment rate card (inbound + outbound handling)
 INSERT INTO "RateCard" (

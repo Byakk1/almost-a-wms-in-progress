@@ -58,12 +58,12 @@ async function main() {
     where: { code: WH }, update: { isActive: false }, create: { isActive: false,  code: WH, name: 'Transit E2E Warehouse' },
   });
   const p1 = await prisma.product.upsert({
-    where: { sku: `SKU-${TAG}-1` },
+    where: { customerId_sku: { customerId: cust.id, sku: `SKU-${TAG}-1` } },
     update: {},
     create: { sku: `SKU-${TAG}-1`, name: 'Transit SKU 1', customerId: cust.id },
   });
   const pOther = await prisma.product.upsert({
-    where: { sku: `SKU-${TAG}-OTHER` },
+    where: { customerId_sku: { customerId: otherCust.id, sku: `SKU-${TAG}-OTHER` } },
     update: {},
     create: { sku: `SKU-${TAG}-OTHER`, name: 'Other Customer SKU', customerId: otherCust.id },
   });

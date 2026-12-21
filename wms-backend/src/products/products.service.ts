@@ -1,9 +1,10 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { isUniqueViolation } from '../common/doc-no';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { BatteryDto } from './dto/battery.dto';
@@ -73,6 +74,8 @@ const EXCEL_HEADER_MAP: Record<string, string> = {
   '冷藏': 'isRefrigerated',
   '序列号': 'hasSerialNumber',
   '批次管理': 'isLotControlled',
+  '效期管理': 'isExpiryControlled',
+  '最小剩余效期(天)': 'minShelfLifeDays',
   '备注': 'remark',
   '商品链接': 'salesUrl',
   '销售链接': 'salesUrl',
@@ -105,6 +108,7 @@ const NUMERIC_FIELDS = new Set([
   'height',
   'declaredValue',
   'actualValue',
+  'minShelfLifeDays',
 ]);
 
 const BATTERY_NUMERIC = new Set([
@@ -123,6 +127,7 @@ const BOOLEAN_FIELDS = new Set([
   'isRefrigerated',
   'hasSerialNumber',
   'isLotControlled',
+  'isExpiryControlled',
 ]);
 
 @Injectable()
@@ -204,56 +209,66 @@ export class ProductsService {
 
     const { battery, customerName: _customerName, ...productData } = body;
 
-    const row = await this.prisma.product.create({
-      data: {
-        sku: productData.sku,
-        externalSkuId: productData.externalSkuId?.trim() || null,
-        name: productData.name || productData.nameZh || productData.nameEn || productData.sku,
-        nameZh: productData.nameZh,
-        nameEn: productData.nameEn,
-        customerId: productData.customerId,
-        barcode: productData.barcode,
-        unit: productData.unit ?? 'pcs',
-        safetyStock: productData.safetyStock ?? 0,
-        weight: productData.weight,
-        weightUnit: productData.weightUnit ?? 'kg',
-        length: productData.length,
-        width: productData.width,
-        height: productData.height,
-        dimensionUnit: productData.dimensionUnit ?? 'cm',
-        hsCode: productData.hsCode,
-        originCountry: productData.originCountry?.toUpperCase(),
-        declaredValue: productData.declaredValue,
-        actualValue: productData.actualValue,
-        currency: (productData.currency ?? 'USD').toUpperCase(),
-        material: productData.material,
-        usage: productData.usage,
-        brand: productData.brand,
-        supplier: productData.supplier,
-        model: productData.model,
-        itemType: productData.itemType,
-        hasShippingBag: productData.hasShippingBag ?? false,
-        packagingAttr: productData.packagingAttr,
-        salesUrl: productData.salesUrl,
-        catalogue: productData.catalogue,
-        warehouseCodes: productData.warehouseCodes,
-        remark: productData.remark,
-        imageUrl: productData.imageUrl,
-        batteryConfig: productData.batteryConfig,
-        otherAttrs: productData.otherAttrs,
-        isHazardous: productData.isHazardous ?? false,
-        hazardCode: productData.hazardCode,
-        prop65: productData.prop65 ?? false,
-        isFood: productData.isFood ?? false,
-        isRefrigerated: productData.isRefrigerated ?? false,
-        hasSerialNumber: productData.hasSerialNumber ?? false,
-        isLotControlled: productData.isLotControlled ?? false,
-        ...(battery
-          ? { battery: { create: this.cleanBattery(battery) } }
-          : {}),
-      },
-      include: { customer: true, battery: true },
-    });
+    let row;
+    try {
+      row = await this.prisma.product.create({
+        data: {
+          sku: productData.sku,
+          externalSkuId: productData.externalSkuId?.trim() || null,
+          name: productData.name || productData.nameZh || productData.nameEn || productData.sku,
+          nameZh: productData.nameZh,
+          nameEn: productData.nameEn,
+          customerId: productData.customerId,
+          barcode: productData.barcode,
+          unit: productData.unit ?? 'pcs',
+          safetyStock: productData.safetyStock ?? 0,
+          weight: productData.weight,
+          weightUnit: productData.weightUnit ?? 'kg',
+          length: productData.length,
+          width: productData.width,
+          height: productData.height,
+          dimensionUnit: productData.dimensionUnit ?? 'cm',
+          hsCode: productData.hsCode,
+          originCountry: productData.originCountry?.toUpperCase(),
+          declaredValue: productData.declaredValue,
+          actualValue: productData.actualValue,
+          currency: (productData.currency ?? 'USD').toUpperCase(),
+          material: productData.material,
+          usage: productData.usage,
+          brand: productData.brand,
+          supplier: productData.supplier,
+          model: productData.model,
+          itemType: productData.itemType,
+          hasShippingBag: productData.hasShippingBag ?? false,
+          packagingAttr: productData.packagingAttr,
+          salesUrl: productData.salesUrl,
+          catalogue: productData.catalogue,
+          warehouseCodes: productData.warehouseCodes,
+          remark: productData.remark,
+          imageUrl: productData.imageUrl,
+          batteryConfig: productData.batteryConfig,
+          otherAttrs: productData.otherAttrs,
+          isHazardous: productData.isHazardous ?? false,
+          hazardCode: productData.hazardCode,
+          prop65: productData.prop65 ?? false,
+          isFood: productData.isFood ?? false,
+          isRefrigerated: productData.isRefrigerated ?? false,
+          hasSerialNumber: productData.hasSerialNumber ?? false,
+          isLotControlled: productData.isLotControlled ?? false,
+          isExpiryControlled: productData.isExpiryControlled ?? false,
+          minShelfLifeDays: productData.minShelfLifeDays ?? null,
+          ...(battery
+            ? { battery: { create: this.cleanBattery(battery) } }
+            : {}),
+        },
+        include: { customer: true, battery: true },
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`该客户下已存在相同 SKU：${productData.sku}`);
+      }
+      throw err;
+    }
 
     await this.opLog?.log({
       entityType: 'PRODUCT',
@@ -317,11 +332,19 @@ export class ProductsService {
       }
     }
 
-    const row = await this.prisma.product.update({
-      where: { id },
-      data,
-      include: { customer: true, battery: true },
-    });
+    let row;
+    try {
+      row = await this.prisma.product.update({
+        where: { id },
+        data,
+        include: { customer: true, battery: true },
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`该客户下已存在相同 SKU：${data.sku ?? exists.sku}`);
+      }
+      throw err;
+    }
 
     await this.opLog?.log({
       entityType: 'PRODUCT',
@@ -385,11 +408,10 @@ export class ProductsService {
 
     for (const item of items) {
       try {
-        const existing = await this.prisma.product.findUnique({ where: { sku: item.sku } });
+        const existing = await this.prisma.product.findUnique({
+          where: { customerId_sku: { customerId, sku: item.sku } },
+        });
         if (existing) {
-          if (existing.customerId !== customerId) {
-            throw new BadRequestException('SKU 已被其他客户占用，禁止跨客户覆盖');
-          }
           await this.update(existing.id, { ...item, customerId });
           updated++;
         } else {

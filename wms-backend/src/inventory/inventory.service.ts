@@ -1,10 +1,12 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { AdjustInventoryDto } from './dto/adjust-inventory.dto';
 import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
 import { releaseLocationIfEmpty } from '../common/location-status.util';
+import { isCheckViolation } from '../common/doc-no';
+import { StaleStateException } from '../common/stale-state.exception';
 
 interface ListInventoryQuery {
   page?: number;
@@ -18,8 +20,11 @@ interface ListInventoryQuery {
 // Flattened row shape consumed by the frontend (matches the legacy InventoryRecord).
 function toRow(r: {
   id: string;
+  warehouseId?: string;
+  customerId?: string;
   productId?: string;
   batchNo: string | null;
+  expiryDate?: Date | null;
   availableQty: number;
   frozenQty: number;
   totalQty: number;
@@ -28,18 +33,23 @@ function toRow(r: {
   inventoryStatus?: string;
   updatedAt: Date;
   product?: { id?: string; sku: string; name: string; safetyStock?: number } | null;
+  customer?: { id?: string; name: string } | null;
   location?: { code: string } | null;
   warehouse?: { code: string } | null;
 }) {
   const skuSafety = r.product?.safetyStock ?? 0;
   return {
     id: r.id,
+    warehouseId: r.warehouseId ?? '',
+    customerId: r.customer?.id ?? r.customerId ?? '',
+    customerName: r.customer?.name ?? '',
     productId: r.product?.id ?? r.productId ?? '',
     sku: r.product?.sku ?? '',
     productName: r.product?.name ?? '',
     warehouseCode: r.warehouse?.code ?? '',
     locationCode: r.location?.code ?? '',
     batchNo: r.batchNo ?? '',
+    expiryDate: r.expiryDate ? r.expiryDate.toISOString().slice(0, 10) : null,
     inventoryStatus: r.inventoryStatus ?? 'QUALIFIED',
     availableQty: r.availableQty,
     frozenQty: r.frozenQty,
@@ -52,6 +62,7 @@ function toRow(r: {
 
 const ROW_INCLUDE = {
   product: { select: { id: true, sku: true, name: true, safetyStock: true } },
+  customer: { select: { id: true, name: true } },
   location: { select: { code: true } },
   warehouse: { select: { code: true } },
 } as const;
@@ -366,19 +377,46 @@ export class InventoryService {
           include: ROW_INCLUDE,
         });
       } else {
+        const effectiveWh = wh ?? body.warehouseId?.trim();
         const where: any = {
-          ...(wh ? { warehouseId: wh } : {}),
-          product: { sku: body.sku },
+          ...(effectiveWh ? { warehouseId: effectiveWh } : {}),
+          ...(body.customerId?.trim() ? { customerId: body.customerId.trim() } : {}),
+          ...(body.productId?.trim()
+            ? { productId: body.productId.trim() }
+            : { product: { sku: body.sku } }),
           location: { code: body.locationCode },
         };
         if (body.batchNo !== undefined) {
           where.batchNo = body.batchNo;
         }
-        row = await tx.inventory.findFirst({
+        const candidates = await tx.inventory.findMany({
           where,
           orderBy: { inboundDate: 'asc' },
           include: ROW_INCLUDE,
+          take: 20,
         });
+        const distinctScopes = new Set(
+          candidates.map((c) => `${c.warehouseId}:${c.customerId}:${c.productId}:${c.locationId}`),
+        );
+        if (distinctScopes.size > 1) {
+          throw new ConflictException({
+            message:
+              '命中多条同名 SKU 或跨仓同名库位库存记录，请明确指定 inventoryId（或同时传入 customerId 与 warehouseId）',
+            candidates: candidates.map((c) => ({
+              inventoryId: c.id,
+              warehouseId: c.warehouseId,
+              customerId: c.customerId,
+              customerName: c.customer?.name ?? '',
+              productId: c.productId,
+              sku: c.product?.sku ?? '',
+              locationId: c.locationId,
+              locationCode: c.location?.code ?? '',
+              batchNo: c.batchNo ?? null,
+              availableQty: c.availableQty,
+            })),
+          });
+        }
+        row = candidates[0] ?? null;
       }
       if (!row) {
         throw new NotFoundException('未找到匹配的库存记录');
@@ -441,6 +479,7 @@ export class InventoryService {
           qtyChange: deltaQty,
           qtyAfter: updated.availableQty,
           refType: 'MANUAL_ADJUST',
+          refId: updated.id,
           reason,
         },
         tx,
@@ -459,6 +498,150 @@ export class InventoryService {
       );
 
       return { ...toRow(updated), reasonCode, reason };
+    }).catch((err) => {
+      if (isCheckViolation(err)) {
+        throw new StaleStateException('库存并发状态已变更，操作违反非负/守恒约束，请刷新后重试');
+      }
+      throw err;
     });
+  }
+
+  /**
+   * S1-T3: Audit Inventory row conservation (availableQty >= 0, frozenQty >= 0,
+   * totalQty === availableQty + frozenQty) and compare on-hand totalQty against
+   * physical ledger net change (excluding FREEZE/UNFREEZE internal reservations).
+   */
+  async reconcile(warehouseId?: string) {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) {
+      return {
+        checkedInventoryRows: 0,
+        conservationViolationCount: 0,
+        conservationViolations: [],
+        ledgerDriftCount: 0,
+        ledgerDrifts: [],
+        readyToValidateConstraint: true,
+      };
+    }
+    const effectiveWh = wh ?? (warehouseId?.trim() || undefined);
+    const invWhere = effectiveWh ? { warehouseId: effectiveWh } : {};
+
+    const [rows, ledgerAgg] = await Promise.all([
+      this.prisma.inventory.findMany({
+        where: invWhere,
+        include: ROW_INCLUDE,
+        orderBy: [{ warehouseId: 'asc' }, { productId: 'asc' }, { locationId: 'asc' }],
+      }),
+      this.prisma.inventoryTransaction.groupBy({
+        by: ['warehouseId', 'productId', 'locationId'],
+        where: {
+          ...invWhere,
+          // FREEZE/UNFREEZE shift stock between availableQty and frozenQty without changing totalQty.
+          type: { notIn: ['FREEZE', 'UNFREEZE'] },
+        },
+        _sum: { qtyChange: true },
+        _count: { id: true },
+      }),
+    ]);
+
+    const conservationViolations = rows
+      .filter((r) => r.availableQty < 0 || r.frozenQty < 0 || r.totalQty !== r.availableQty + r.frozenQty)
+      .map((r) => ({
+        inventoryId: r.id,
+        warehouseCode: r.warehouse?.code ?? r.warehouseId,
+        sku: r.product?.sku ?? r.productId,
+        locationCode: r.location?.code ?? r.locationId,
+        batchNo: r.batchNo ?? '',
+        availableQty: r.availableQty,
+        frozenQty: r.frozenQty,
+        totalQty: r.totalQty,
+        delta: r.totalQty - (r.availableQty + r.frozenQty),
+      }));
+
+    // Sum totalQty per (warehouseId, productId, locationId) to compare against ledger buckets.
+    const onHandByKey = new Map<
+      string,
+      {
+        warehouseId: string;
+        warehouseCode: string;
+        productId: string;
+        sku: string;
+        locationId: string;
+        locationCode: string;
+        totalQty: number;
+      }
+    >();
+    for (const r of rows) {
+      const key = `${r.warehouseId}::${r.productId}::${r.locationId}`;
+      const cur = onHandByKey.get(key);
+      if (cur) {
+        cur.totalQty += r.totalQty;
+      } else {
+        onHandByKey.set(key, {
+          warehouseId: r.warehouseId,
+          warehouseCode: r.warehouse?.code ?? r.warehouseId,
+          productId: r.productId,
+          sku: r.product?.sku ?? r.productId,
+          locationId: r.locationId,
+          locationCode: r.location?.code ?? r.locationId,
+          totalQty: r.totalQty,
+        });
+      }
+    }
+
+    const ledgerByKey = new Map<string, { netQty: number; txCount: number }>();
+    for (const g of ledgerAgg) {
+      if (!g.locationId) continue;
+      const key = `${g.warehouseId}::${g.productId}::${g.locationId}`;
+      ledgerByKey.set(key, {
+        netQty: g._sum.qtyChange ?? 0,
+        txCount: g._count.id,
+      });
+    }
+
+    const allKeys = new Set([...onHandByKey.keys(), ...ledgerByKey.keys()]);
+    const ledgerDrifts: Array<{
+      warehouseId: string;
+      warehouseCode: string;
+      productId: string;
+      sku: string;
+      locationId: string;
+      locationCode: string;
+      onHandTotalQty: number;
+      ledgerNetQty: number;
+      driftQty: number;
+      txCount: number;
+    }> = [];
+
+    for (const key of allKeys) {
+      const onHand = onHandByKey.get(key);
+      const led = ledgerByKey.get(key);
+      const onHandTotalQty = onHand?.totalQty ?? 0;
+      const ledgerNetQty = led?.netQty ?? 0;
+      if (onHandTotalQty !== ledgerNetQty) {
+        const [wId, pId, lId] = key.split('::');
+        ledgerDrifts.push({
+          warehouseId: wId,
+          warehouseCode: onHand?.warehouseCode ?? wId,
+          productId: pId,
+          sku: onHand?.sku ?? pId,
+          locationId: lId,
+          locationCode: onHand?.locationCode ?? lId,
+          onHandTotalQty,
+          ledgerNetQty,
+          driftQty: onHandTotalQty - ledgerNetQty,
+          txCount: led?.txCount ?? 0,
+        });
+      }
+    }
+
+    return {
+      checkedInventoryRows: rows.length,
+      conservationViolationCount: conservationViolations.length,
+      conservationViolations,
+      ledgerDriftCount: ledgerDrifts.length,
+      ledgerDrifts,
+      readyToValidateConstraint: conservationViolations.length === 0,
+    };
   }
 }

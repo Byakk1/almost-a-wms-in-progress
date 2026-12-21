@@ -1,8 +1,9 @@
 import {
-  IsBoolean, IsDateString, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString,
+  IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString,
   Matches, MaxLength, Min,
 } from 'class-validator';
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+import { PER_UNIT_VALUES, type PerUnitValue, type SurchargeConditions } from '../surcharge-rules';
 
 /**
  * Mirrors the `calcType` comment on `model Surcharge` — the DTO must never accept a
@@ -73,6 +74,30 @@ export class CreateSurchargeDto {
   @IsOptional()
   @IsDateString({}, { message: '失效日期格式无效（effectiveTo）' })
   effectiveTo?: string | null;
+
+  /** S3-T2: Optional customer ID for per-customer override of the same code (null = global). */
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  conditionsJson?: string;
+
+  @IsOptional()
+  @IsObject()
+  conditions?: SurchargeConditions;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  priority?: number;
+
+  @IsOptional()
+  @Transform(upper)
+  @IsIn(PER_UNIT_VALUES, { message: `计费单位必须为 ${PER_UNIT_VALUES.join(' / ')}` })
+  perUnit?: PerUnitValue;
 }
 
 /**
@@ -114,6 +139,25 @@ export class UpdateSurchargeDto {
 
   @IsOptional() @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  conditionsJson?: string;
+
+  @IsOptional()
+  @IsObject()
+  conditions?: SurchargeConditions;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  priority?: number;
+
+  @IsOptional()
+  @Transform(upper)
+  @IsIn(PER_UNIT_VALUES, { message: `计费单位必须为 ${PER_UNIT_VALUES.join(' / ')}` })
+  perUnit?: PerUnitValue;
 }
 
 export class ListSurchargesQueryDto {
@@ -122,6 +166,12 @@ export class ListSurchargesQueryDto {
   /** Arrives as a query string; "true"/"false" only. */
   @IsOptional() @IsIn(['true', 'false']) isActive?: 'true' | 'false';
   @IsOptional() @IsString() carrier?: string;
+  @IsOptional() @IsString() customerId?: string;
   @IsOptional() page?: number;
   @IsOptional() pageSize?: number;
+}
+
+export class SimulateSurchargeDto {
+  @IsOptional() @IsString() orderId?: string;
+  @IsOptional() @IsString() orderNo?: string;
 }

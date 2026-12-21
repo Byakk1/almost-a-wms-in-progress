@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -37,7 +37,7 @@ async function wipe(prisma: PrismaService) {
 
   const wh = await prisma.warehouse.findUnique({ where: { code: WH_CODE }, select: { id: true } });
   const cust = await prisma.customer.findUnique({ where: { code: CUST_CODE }, select: { id: true } });
-  const prod = await prisma.product.findUnique({ where: { sku: SKU_CODE }, select: { id: true } });
+  const prod = await prisma.product.findFirst({ where: { sku: SKU_CODE }, select: { id: true } });
 
   await prisma.fbaFcAddress.deleteMany({ where: { fcCode: FC_CODE } });
   await prisma.fbaLogisticsProduct.deleteMany({ where: { code: LPROD_CODE } });
@@ -47,7 +47,7 @@ async function wipe(prisma: PrismaService) {
     await prisma.fbaChargeRecord.deleteMany({ where: { warehouseId: wh.id } });
     await prisma.fbaTransfer.deleteMany({ where: { warehouseId: wh.id } });
     await prisma.fbaOrder.deleteMany({ where: { warehouseId: wh.id } });
-    await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: wh.id } });
+    await deleteInventoryTransactionsForTest(prisma, { warehouseId: wh.id });
   }
   if (cust) {
     await prisma.customerBill.deleteMany({ where: { customerId: cust.id } });

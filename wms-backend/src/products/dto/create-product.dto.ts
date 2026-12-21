@@ -240,6 +240,16 @@ export class CreateProductDto {
   @IsBoolean()
   isLotControlled?: boolean;
 
+  @IsOptional()
+  @IsBoolean()
+  isExpiryControlled?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  minShelfLifeDays?: number;
+
   // ─── Battery sub-table ───────────────────────────
   @IsOptional()
   @ValidateNested()

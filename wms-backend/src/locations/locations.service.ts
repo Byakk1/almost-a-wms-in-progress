@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { isUniqueViolation } from '../common/doc-no';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
 import type { LocationStatus } from '@prisma/client';
 
@@ -27,6 +28,7 @@ export class LocationsService {
 
     return this.prisma.location.findMany({
       where,
+      include: { locationTypeConfig: true },
       orderBy: [{ pickSeq: 'asc' }, { zone: 'asc' }, { row: 'asc' }, { col: 'asc' }],
     });
   }
@@ -41,6 +43,7 @@ export class LocationsService {
     pickSeq?: number;
     status?: LocationStatus;
     locationType?: 'PICK' | 'STORAGE';
+    locationTypeConfigId?: string | null;
     minQty?: number;
     maxQty?: number;
   }) {
@@ -48,43 +51,51 @@ export class LocationsService {
     if (!warehouseId) {
       throw new BadRequestException('warehouseId is required');
     }
-    return this.prisma.$transaction(async (tx) => {
-      const created = await tx.location.create({
-        data: {
-          code: body.code,
-          warehouseId,
-          zone: body.zone,
-          row: body.row,
-          col: Number(body.col),
-          floor: body.floor !== undefined ? Number(body.floor) : undefined,
-          pickSeq: body.pickSeq !== undefined ? Number(body.pickSeq) : undefined,
-          status: body.status ?? 'EMPTY',
-          locationType: body.locationType ?? 'STORAGE',
-          minQty: body.minQty !== undefined ? Number(body.minQty) : 0,
-          maxQty: body.maxQty !== undefined ? Number(body.maxQty) : 0,
-        },
-      });
-      await this.opLog?.log(
-        {
-          entityType: 'LOCATION',
-          entityId: created.id,
-          action: 'CREATE',
-          afterData: {
-            code: created.code,
-            warehouseId: created.warehouseId,
-            zone: created.zone,
-            row: created.row,
-            col: created.col,
-            floor: created.floor,
-            pickSeq: created.pickSeq,
-            status: created.status,
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const created = await tx.location.create({
+          data: {
+            code: body.code,
+            warehouseId,
+            zone: body.zone,
+            row: body.row,
+            col: Number(body.col),
+            floor: body.floor !== undefined ? Number(body.floor) : undefined,
+            pickSeq: body.pickSeq !== undefined ? Number(body.pickSeq) : undefined,
+            status: body.status ?? 'EMPTY',
+            locationType: body.locationType ?? 'STORAGE',
+            locationTypeConfigId: body.locationTypeConfigId || null,
+            minQty: body.minQty !== undefined ? Number(body.minQty) : 0,
+            maxQty: body.maxQty !== undefined ? Number(body.maxQty) : 0,
           },
-          description: `新建库位 ${created.code}`,
-        },
-        tx,
-      );
-      return created;
-    });
+        });
+        await this.opLog?.log(
+          {
+            entityType: 'LOCATION',
+            entityId: created.id,
+            action: 'CREATE',
+            afterData: {
+              code: created.code,
+              warehouseId: created.warehouseId,
+              zone: created.zone,
+              row: created.row,
+              col: created.col,
+              floor: created.floor,
+              pickSeq: created.pickSeq,
+              status: created.status,
+            },
+            description: `新建库位 ${created.code}`,
+          },
+          tx,
+        );
+        return created;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`当前仓库下已存在相同库位编码：${body.code}`);
+      }
+      throw err;
+    }
   }
 
   async update(
@@ -102,40 +113,47 @@ export class LocationsService {
       maxQty: number;
     }>,
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      const existing = await tx.location.findUnique({ where: { id } });
-      if (!existing) throw new NotFoundException('库位不存在');
-      assertWarehouseAccess(existing.warehouseId);
-      const updated = await tx.location.update({ where: { id }, data: body });
-      await this.opLog?.log(
-        {
-          entityType: 'LOCATION',
-          entityId: id,
-          action: 'UPDATE',
-          beforeData: {
-            code: existing.code,
-            zone: existing.zone,
-            row: existing.row,
-            col: existing.col,
-            floor: existing.floor,
-            pickSeq: existing.pickSeq,
-            status: existing.status,
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.location.findUnique({ where: { id } });
+        if (!existing) throw new NotFoundException('库位不存在');
+        assertWarehouseAccess(existing.warehouseId);
+        const updated = await tx.location.update({ where: { id }, data: body });
+        await this.opLog?.log(
+          {
+            entityType: 'LOCATION',
+            entityId: id,
+            action: 'UPDATE',
+            beforeData: {
+              code: existing.code,
+              zone: existing.zone,
+              row: existing.row,
+              col: existing.col,
+              floor: existing.floor,
+              pickSeq: existing.pickSeq,
+              status: existing.status,
+            },
+            afterData: {
+              code: updated.code,
+              zone: updated.zone,
+              row: updated.row,
+              col: updated.col,
+              floor: updated.floor,
+              pickSeq: updated.pickSeq,
+              status: updated.status,
+            },
+            description: `更新库位 ${updated.code}`,
           },
-          afterData: {
-            code: updated.code,
-            zone: updated.zone,
-            row: updated.row,
-            col: updated.col,
-            floor: updated.floor,
-            pickSeq: updated.pickSeq,
-            status: updated.status,
-          },
-          description: `更新库位 ${updated.code}`,
-        },
-        tx,
-      );
-      return updated;
-    });
+          tx,
+        );
+        return updated;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new ConflictException(`当前仓库下已存在相同库位编码：${body.code ?? ''}`);
+      }
+      throw err;
+    }
   }
 
   async remove(id: string) {

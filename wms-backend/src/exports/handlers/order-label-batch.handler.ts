@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import * as archiver from 'archiver';
 import { PDFDocument } from 'pdf-lib';
 import { PrismaService } from '../../prisma/prisma.service';
+import { EvidenceStorageService } from '../../evidence/evidence-storage.service';
 import { approxBase64Bytes, decodeBase64Strict, sanitizeBase64Payload } from '../../common/base64.util';
 import {
   extensionForFormat,
@@ -90,7 +91,27 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
     return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_MAX_BYTES;
   }
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly evidenceStorage?: EvidenceStorageService,
+  ) {}
+
+  private async resolveLabelBuffer(label: {
+    contentBase64: string | null;
+    objectKey?: string | null;
+  }): Promise<Buffer | null> {
+    if (label.contentBase64) {
+      return decodeBase64Strict(label.contentBase64);
+    }
+    if (label.objectKey && this.evidenceStorage) {
+      try {
+        return await this.evidenceStorage.getBuffer(label.objectKey);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 
   private async resolveWaveIfSpecified(
     payload: ExportJobPayload,
@@ -208,7 +229,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
           SELECT DISTINCT ON ("outboundOrderId")
             "outboundOrderId",
             UPPER("format") AS fmt,
-            octet_length("contentBase64") AS b64_len
+            COALESCE(octet_length("contentBase64"), 0) AS b64_len
           FROM "OrderLabel"
           WHERE "outboundOrderId" = ANY(${activeOrderIds})
           ORDER BY "outboundOrderId", "createdAt" DESC, "id" DESC
@@ -255,7 +276,9 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
       const eligible = format === 'PDF' ? fmt === 'PDF' || fmt === 'PNG' : true;
       if (eligible) {
         exportableCount += 1;
-        approxBytes += approxBase64Bytes(sanitizeBase64Payload(lbl.contentBase64));
+        approxBytes += lbl.contentBase64
+          ? approxBase64Bytes(sanitizeBase64Payload(lbl.contentBase64))
+          : 0;
       }
     }
     return { totalWithLabel, exportableCount, approxBytes };
@@ -437,7 +460,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
       const label = await this.prisma.orderLabel.findFirst({
         where: { outboundOrderId: order.id },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        select: { format: true, contentBase64: true },
+        select: { format: true, contentBase64: true, objectKey: true },
       });
       if (!label) {
         recordSkip(order.orderNo, 'NO_LABEL');
@@ -452,7 +475,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
         continue;
       }
 
-      const buf = decodeBase64Strict(label.contentBase64);
+      const buf = await this.resolveLabelBuffer(label);
       if (!buf) {
         recordSkip(order.orderNo, 'CORRUPT');
         if (processed % 10 === 0) await onProgress(processed);
@@ -544,7 +567,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
         const label = await this.prisma.orderLabel.findFirst({
           where: { outboundOrderId: order.id },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          select: { format: true, contentBase64: true, trackingNo: true },
+          select: { format: true, contentBase64: true, objectKey: true, trackingNo: true },
         });
         if (!label) {
           recordSkip(order.orderNo, 'NO_LABEL');
@@ -559,7 +582,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
           continue;
         }
 
-        const buf = decodeBase64Strict(label.contentBase64);
+        const buf = await this.resolveLabelBuffer(label);
         if (!buf) {
           recordSkip(order.orderNo, 'CORRUPT');
           if (processed % 10 === 0) await onProgress(processed);

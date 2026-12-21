@@ -138,7 +138,7 @@ async function main() {
       currency: p.currency, weight: p.weight, weightUnit: p.weightUnit,
       hasShippingBag: p.hasShippingBag, warehouseCodes: p.warehouseCodes,
     };
-    const row = await prisma.product.upsert({ where: { sku: p.sku }, update: data, create: { sku: p.sku, customerId: custId.get(p.customerCode)!, ...data } });
+    const row = await prisma.product.upsert({ where: { customerId_sku: { customerId: custId.get(p.customerCode)!, sku: p.sku } }, update: data, create: { sku: p.sku, customerId: custId.get(p.customerCode)!, ...data } });
     prodId.set(p.sku, row.id);
   }
   console.log(`upserted: ${custId.size} customers, ${whId.size} warehouses, ${prodId.size} products`);

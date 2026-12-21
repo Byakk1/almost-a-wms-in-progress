@@ -12,6 +12,7 @@ import { ExportsModule } from '../exports/exports.module';
 import { IntegrationsModule } from '../integrations/integrations.module';
 import { ErpConnectorsModule } from '../erp-connectors/erp-connectors.module';
 import { VasModule } from '../vas/vas.module';
+import { EvidenceModule } from '../evidence/evidence.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { VasModule } from '../vas/vas.module';
     IntegrationsModule,
     ErpConnectorsModule,
     VasModule,
+    EvidenceModule,
   ],
   controllers: [PortalController],
   providers: [PortalService, CustomerPortalGuard],

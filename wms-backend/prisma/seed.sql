@@ -75,12 +75,25 @@ VALUES
   NOW(),
   NOW()
 )
-ON CONFLICT ("sku") DO UPDATE SET
-  "name" = EXCLUDED."name",
-  "customerId" = EXCLUDED."customerId",
-  "unit" = EXCLUDED."unit",
-  "weight" = COALESCE("Product"."weight", EXCLUDED."weight"),
-  "length" = COALESCE("Product"."length", EXCLUDED."length"),
-  "width" = COALESCE("Product"."width", EXCLUDED."width"),
-  "height" = COALESCE("Product"."height", EXCLUDED."height"),
-  "updatedAt" = NOW();
+ON CONFLICT DO NOTHING;
+
+-- Backfill baseline product dimensions/weights if missing on existing rows (index-agnostic).
+UPDATE "Product"
+SET
+  "weight" = COALESCE("weight", 0.350),
+  "length" = COALESCE("length", 15.0),
+  "width"  = COALESCE("width", 10.0),
+  "height" = COALESCE("height", 6.0),
+  "updatedAt" = NOW()
+WHERE "sku" = 'SKU-ALPHA-001'
+  AND "customerId" = (SELECT "id" FROM "Customer" WHERE "code" = 'CUST001');
+
+UPDATE "Product"
+SET
+  "weight" = COALESCE("weight", 0.150),
+  "length" = COALESCE("length", 12.0),
+  "width"  = COALESCE("width", 8.0),
+  "height" = COALESCE("height", 3.0),
+  "updatedAt" = NOW()
+WHERE "sku" = 'SKU-BETA-001'
+  AND "customerId" = (SELECT "id" FROM "Customer" WHERE "code" = 'CUST002');

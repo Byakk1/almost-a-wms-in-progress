@@ -29,6 +29,9 @@ interface BackendTask {
   receivingNo?: string;
   recommendedLocationId?: string | null;
   recommendedLocationCode?: string | null;
+  reservedLocationId?: string | null;
+  reservedLocationCode?: string | null;
+  reservationExpiresAt?: string | null;
 }
 
 interface BackendLocation {
@@ -49,6 +52,7 @@ interface PutawayItem {
   diffReason: string;
   recommendedLocationId: string | null;
   recommendedLocationCode: string | null;
+  reservationExpiresAt: string | null;
   actualLocationCode: string | null;
   actualLocationId: string | null;
   status: 'PENDING' | 'DONE';
@@ -131,8 +135,9 @@ const PutawayWorkbench: React.FC = () => {
       qty: task.qty,
       actualQty: task.qty,
       diffReason: '',
-      recommendedLocationId: task.recommendedLocationId ?? null,
-      recommendedLocationCode: task.recommendedLocationCode ?? null,
+      recommendedLocationId: task.reservedLocationId ?? task.recommendedLocationId ?? null,
+      recommendedLocationCode: task.reservedLocationCode ?? task.recommendedLocationCode ?? null,
+      reservationExpiresAt: task.reservationExpiresAt ?? null,
       actualLocationCode: assignedLoc?.code ?? null,
       actualLocationId: assignedLoc?.id ?? null,
       status: assignedLoc ? 'DONE' : 'PENDING',
@@ -146,6 +151,37 @@ const PutawayWorkbench: React.FC = () => {
       }`,
     );
     setScanValue('');
+  };
+
+  const handleReserveBin = async (item: PutawayItem) => {
+    try {
+      const res: any = await request.post(`/putaway-tasks/${item.taskId}/reserve`, {
+        ttlMinutes: 15,
+      });
+      const r = res?.data;
+      if (r?.locationId && r?.locationCode) {
+        setItems((prev) =>
+          prev.map((i) =>
+            i.key === item.key
+              ? {
+                  ...i,
+                  recommendedLocationId: r.locationId,
+                  recommendedLocationCode: r.locationCode,
+                  reservationExpiresAt: r.expiresAt ?? null,
+                  actualLocationId: r.locationId,
+                  actualLocationCode: r.locationCode,
+                  status: 'DONE',
+                }
+              : i,
+          ),
+        );
+        message.success(
+          tr(`Reserved bin ${r.locationCode} for 15 min`, `已并发预占库位 ${r.locationCode}（15 分钟有效）`),
+        );
+      }
+    } catch {
+      // request.ts interceptor surfaces errors
+    }
   };
 
   const handleAssignLocation = (itemKey: string, locationId: string) => {
@@ -313,29 +349,49 @@ const PutawayWorkbench: React.FC = () => {
     },
     {
       key: 'recommendedLocationCode',
-      title: tr('Suggested Bin', '建议库位'),
-      width: 145,
+      title: tr('Suggested / Reserved Bin', '建议 / 预占库位'),
+      width: 215,
       render: (record) => {
-        if (!record.recommendedLocationCode) return <span className="text-v4-muted">—</span>;
         const stillEmpty = locations.some((l) => l.id === record.recommendedLocationId);
         const adopted = record.actualLocationId === record.recommendedLocationId;
+        const minsLeft = record.reservationExpiresAt
+          ? Math.max(0, Math.ceil((new Date(record.reservationExpiresAt).getTime() - Date.now()) / 60_000))
+          : null;
         return (
-          <Space size={6}>
-            <V4StatusPill
-              showDot={false}
-              tone="primary"
-              label={<span className="v4-mono">{record.recommendedLocationCode}</span>}
-            />
-            {!adopted && stillEmpty && (
+          <div className="flex flex-col gap-1">
+            <Space size={6}>
+              {record.recommendedLocationCode ? (
+                <V4StatusPill
+                  showDot={false}
+                  tone={minsLeft !== null ? 'amber' : 'primary'}
+                  label={
+                    <span className="v4-mono">
+                      {record.recommendedLocationCode}
+                      {minsLeft !== null ? ` (${minsLeft}m)` : ''}
+                    </span>
+                  }
+                />
+              ) : (
+                <span className="text-v4-muted">—</span>
+              )}
+              {!adopted && stillEmpty && record.recommendedLocationId && (
+                <button
+                  type="button"
+                  className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer"
+                  onClick={() => handleAssignLocation(record.key, record.recommendedLocationId!)}
+                >
+                  {tr('Apply', '采用')}
+                </button>
+              )}
               <button
                 type="button"
-                className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-primary hover:underline cursor-pointer"
-                onClick={() => handleAssignLocation(record.key, record.recommendedLocationId!)}
+                className="border-0 bg-transparent p-0 text-[12px] font-semibold text-v4-amber hover:underline cursor-pointer"
+                onClick={() => void handleReserveBin(record)}
               >
-                {tr('Apply', '采用')}
+                {tr('Lock Bin', '锁位预占')}
               </button>
-            )}
-          </Space>
+            </Space>
+          </div>
         );
       },
     },

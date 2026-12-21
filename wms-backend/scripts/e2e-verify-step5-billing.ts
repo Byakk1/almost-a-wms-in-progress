@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OperationLogService } from '../src/common/operation-log.service';
 import { InventoryTransactionService } from '../src/common/inventory-transaction.service';
@@ -45,7 +45,7 @@ async function wipe(prisma: PrismaService, custId: string, whIds: string[]) {
   ];
 
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
-  await prisma.inventoryTransaction.deleteMany({ where: { customerId: custId } });
+  await deleteInventoryTransactionsForTest(prisma, { customerId: custId });
   await prisma.customerTransaction.deleteMany({ where: { customerId: custId } });
   await prisma.billItem.deleteMany({ where: { billId: { in: bills.map((b) => b.id) } } });
   await prisma.customerBill.deleteMany({ where: { id: { in: bills.map((b) => b.id) } } });
@@ -83,12 +83,12 @@ async function main() {
   });
 
   const p1 = await prisma.product.upsert({
-    where: { sku: `SKU-${TAG}-1` },
+    where: { customerId_sku: { customerId: cust.id, sku: `SKU-${TAG}-1` } },
     update: { weight: 2, customerId: cust.id },
     create: { sku: `SKU-${TAG}-1`, name: 'Step5 Prod 1', customerId: cust.id, weight: 2 },
   });
   const p2 = await prisma.product.upsert({
-    where: { sku: `SKU-${TAG}-2` },
+    where: { customerId_sku: { customerId: cust.id, sku: `SKU-${TAG}-2` } },
     update: { weight: 3, customerId: cust.id },
     create: { sku: `SKU-${TAG}-2`, name: 'Step5 Prod 2', customerId: cust.id, weight: 3 },
   });

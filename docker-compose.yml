@@ -72,8 +72,10 @@ services:
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-CherryDemo123!}
       BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Demo Admin}
       EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
     volumes:
       - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
     ports:
       - "127.0.0.1:${WMS_API_PORT:-3001}:3001"
     healthcheck:
@@ -100,6 +102,22 @@ services:
     ports:
       - "127.0.0.1:${WMS_HTTP_PORT:-8080}:80"
 
+  minio:
+    image: minio/minio:latest
+    profiles: ["storage"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin123}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+
 volumes:
   pg_data:
   export_data:
+  evidence_data:
+  minio_data:

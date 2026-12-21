@@ -2,7 +2,7 @@ import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/com
 import { ok } from '../common/api-response';
 import { PutawayTasksService } from './putaway-tasks.service';
 import { Roles } from '../common/decorators/roles.decorator';
-import { PutawayDto, ResolvePutawayDiffDto } from './dto/putaway.dto';
+import { PutawayDto, ReservePutawayBinDto, ResolvePutawayDiffDto } from './dto/putaway.dto';
 import type { Actor } from '../users/users.service';
 
 @Controller('putaway-tasks')
@@ -40,6 +40,22 @@ export class PutawayTasksController {
     @Req() req: { user: Actor },
   ) {
     return ok(await this.putawayTasksService.resolveDiff(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post(':id/reserve')
+  async reserveBin(
+    @Param('id') id: string,
+    @Body() body: ReservePutawayBinDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.putawayTasksService.reserveBin(id, body ?? {}, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post(':id/release-reservation')
+  async releaseReservation(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.putawayTasksService.releaseReservation(id, req.user));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')

@@ -43,6 +43,7 @@ interface InventoryItem {
   warehouseCode: string;
   locationCode: string;
   batchNo: string;
+  expiryDate?: string | null;
   availableQty: number;
   frozenQty: number;
   totalQty: number;
@@ -379,6 +380,18 @@ const InventoryQuery: React.FC = () => {
       render: (record) => (
         <span className="v4-mono text-[12px] text-v4-muted">
           {record.batchNo || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'expiryDate',
+      title: tr('Expiry Date', '效期'),
+      dataIndex: 'expiryDate',
+      mono: true,
+      width: 118,
+      render: (record) => (
+        <span className="v4-mono text-[12px] text-v4-muted">
+          {record.expiryDate || '—'}
         </span>
       ),
     },

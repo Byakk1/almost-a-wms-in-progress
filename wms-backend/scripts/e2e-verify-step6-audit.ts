@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -88,14 +88,12 @@ async function wipe(prisma: PrismaService) {
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (custIds.length || prodIds.length || (wh ? true : false)) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
   if (invIds.length) {
     await prisma.inventory.deleteMany({ where: { id: { in: invIds } } });

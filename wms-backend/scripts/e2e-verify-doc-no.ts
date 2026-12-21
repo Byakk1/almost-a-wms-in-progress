@@ -64,7 +64,7 @@ async function main() {
     create: { code: CUST_CODE, name: 'DocNo E2E Customer' },
   });
   const product = await prisma.product.upsert({
-    where: { sku: 'SKU-DOCNO-E2E' },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-DOCNO-E2E' } },
     update: { customerId: cust.id },
     create: { sku: 'SKU-DOCNO-E2E', name: 'DocNo E2E Product', customerId: cust.id },
     select: { id: true },

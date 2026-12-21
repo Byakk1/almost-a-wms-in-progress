@@ -42,10 +42,13 @@ interface ReceivingItem {
   receivingNo: string;
   customerName: string;
   trackingNo: string;
-  expectedQuantity: number;
+  expectedQuantity: number | null;
   actualQuantity: number;
   status: ReceivingStatus;
   storageType?: string;
+  blindReceipt?: boolean;
+  containerNo?: string | null;
+  discrepancyStatus?: 'NONE' | 'OPEN' | 'RESOLVED';
   createdAt: string;
 }
 
@@ -304,7 +307,11 @@ const ReceivingList: React.FC = () => {
       align: 'right',
       sortable: true,
       mono: true,
-      render: (row) => <span className="v4-mono font-medium text-v4-ink">{row.expectedQuantity}</span>,
+      render: (row) => (
+        <span className="v4-mono font-medium text-v4-ink">
+          {row.expectedQuantity === null ? tr('Blind', '盲收') : row.expectedQuantity}
+        </span>
+      ),
     },
     {
       key: 'actualQuantity',
@@ -317,12 +324,39 @@ const ReceivingList: React.FC = () => {
       render: (row) => (
         <span
           className={`v4-mono font-semibold ${
-            row.actualQuantity < row.expectedQuantity ? 'text-v4-amber' : 'text-v4-green'
+            row.expectedQuantity !== null && row.actualQuantity < row.expectedQuantity
+              ? 'text-v4-amber'
+              : 'text-v4-green'
           }`}
         >
           {row.actualQuantity}
         </span>
       ),
+    },
+    {
+      key: 'discrepancyStatus',
+      title: tr('Discrepancy', '差异状态'),
+      width: 115,
+      render: (row) => {
+        if (row.discrepancyStatus === 'OPEN') {
+          return (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigate(`/inbound/discrepancies?receivingOrderId=${row.id}`);
+              }}
+              className="border-0 bg-transparent p-0 cursor-pointer"
+            >
+              <V4StatusPill label={tr('Open Issue', '差异待处理')} tone="red" />
+            </button>
+          );
+        }
+        if (row.discrepancyStatus === 'RESOLVED') {
+          return <V4StatusPill label={tr('Resolved', '差异已闭环')} tone="green" showDot={false} />;
+        }
+        return <span className="text-[12px] text-v4-muted">—</span>;
+      },
     },
     {
       key: 'status',
@@ -420,6 +454,14 @@ const ReceivingList: React.FC = () => {
         badge={<V4StatusPill label={`${total} ${tr('orders', '单')}`} tone="primary" showDot={false} />}
         extra={
           <>
+            <button
+              type="button"
+              onClick={() => navigate('/inbound/discrepancies')}
+              className="v4-btn-ghost"
+            >
+              <IconAlert size={15} />
+              <span>{tr('Discrepancies', '入库差异工单')}</span>
+            </button>
             <Authorized action="receiving.receive">
               <button
                 type="button"

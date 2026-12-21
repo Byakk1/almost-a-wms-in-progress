@@ -1,18 +1,25 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { ExceptionStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PutawayRulesService, Recommendation } from '../putaway-rules/putaway-rules.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { OperationLogService } from '../common/operation-log.service';
-import { dailyPrefix, nextDocNo } from '../common/doc-no';
+import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import {
   assertTransition,
   EXCEPTION_CASE_TRANSITIONS,
   PUTAWAY_TASK_TRANSITIONS,
   RECEIVING_TRANSITIONS,
 } from '../common/state-machine';
-import { PutawayDto, ResolvePutawayDiffDto } from './dto/putaway.dto';
+import { PutawayDto, ReservePutawayBinDto, ResolvePutawayDiffDto } from './dto/putaway.dto';
 import { assertWarehouseAccess, scopedWarehouseId } from '../common/warehouse-scope';
+import { currentActor } from '../common/actor-context';
+import { unitVolumeCbm } from '../storage/storage-types';
 
 interface ListPutawayQuery {
   page?: number;
@@ -55,6 +62,9 @@ export class PutawayTasksService {
           location: true,
           receivingOrder: { select: { receivingNo: true } },
           outboundOrder: { select: { orderNo: true } },
+          reservation: {
+            include: { location: { select: { id: true, code: true } } },
+          },
         },
         orderBy: { createdAt: 'desc' },
       }),
@@ -88,8 +98,12 @@ export class PutawayTasksService {
       );
     }
 
+    const now = new Date();
     const data = rows.map((t) => {
       const rec = recommendations.get(t.id);
+      const resv = (t as any).reservation;
+      const activeResv =
+        resv && resv.status === 'ACTIVE' && new Date(resv.expiresAt) > now ? resv : null;
       return {
         id: t.id,
         taskNo: t.taskNo,
@@ -98,17 +112,444 @@ export class PutawayTasksService {
         outboundOrderNo: t.outboundOrder?.orderNo ?? null,
         sku: t.product?.sku,
         productName: t.product?.name,
+        originBatchNo: t.originBatchNo ?? null,
+        expiryDate: (t as { expiryDate?: Date | null }).expiryDate
+          ? (t as { expiryDate?: Date | null }).expiryDate!.toISOString().slice(0, 10)
+          : null,
         qty: t.qty,
         locationId: t.locationId,
         locationCode: t.location?.code ?? null,
-        recommendedLocationId: rec?.recommendedLocationId ?? null,
-        recommendedLocationCode: rec?.recommendedLocationCode ?? null,
+        recommendedLocationId: activeResv?.locationId ?? rec?.recommendedLocationId ?? null,
+        recommendedLocationCode: activeResv?.location?.code ?? rec?.recommendedLocationCode ?? null,
+        reservedLocationId: activeResv?.locationId ?? null,
+        reservedLocationCode: activeResv?.location?.code ?? null,
+        reservationExpiresAt: activeResv?.expiresAt ?? null,
         status: t.status,
         createdAt: t.createdAt,
       };
     });
 
     return { data, pagination: { page, pageSize, total } };
+  }
+
+  // ─── S3-T3: Bin Capacity, Temperature & Mixed-SKU Validator + Concurrent Reservation ──
+
+  private computeTaskMetrics(
+    product: {
+      length?: unknown;
+      width?: unknown;
+      height?: unknown;
+      dimensionUnit?: string | null;
+      weight?: unknown;
+    },
+    qty: number,
+  ): { cbm: number; weightKg: number } {
+    const unitCbm = unitVolumeCbm({
+      length: product.length != null ? Number(product.length) : null,
+      width: product.width != null ? Number(product.width) : null,
+      height: product.height != null ? Number(product.height) : null,
+      dimensionUnit: product.dimensionUnit ?? 'cm',
+    });
+    const cbm = unitCbm !== null ? Math.round(unitCbm * qty * 10000) / 10000 : 0;
+    const weightKg = Math.round(Number(product.weight ?? 0) * qty * 1000) / 1000;
+    return { cbm, weightKg };
+  }
+
+  private async validateBinFitInTx(
+    tx: any,
+    params: {
+      location: {
+        id: string;
+        code: string;
+        warehouseId: string;
+        zone: string | null;
+        locationTypeConfigId?: string | null;
+      };
+      product: {
+        id: string;
+        sku: string;
+        isRefrigerated?: boolean;
+        length?: unknown;
+        width?: unknown;
+        height?: unknown;
+        dimensionUnit?: string | null;
+        weight?: unknown;
+      };
+      qty: number;
+      excludePutawayTaskId?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    violations: string[];
+    allowMixedSku: boolean;
+    hasTypeConfig: boolean;
+    taskCbm: number;
+    taskWeightKg: number;
+  }> {
+    const { location, product, qty, excludePutawayTaskId } = params;
+    const { cbm: taskCbm, weightKg: taskWeightKg } = this.computeTaskMetrics(product, qty);
+    const violations: string[] = [];
+
+    // 1. Zone temperature check (WarehouseZone.temperatureType vs Product.isRefrigerated)
+    if (location.zone && typeof tx.warehouseZone?.findFirst === 'function') {
+      const zoneRow = await tx.warehouseZone.findFirst({
+        where: { warehouseId: location.warehouseId, code: location.zone, isActive: true },
+        select: { code: true, temperatureType: true },
+      });
+      if (zoneRow) {
+        const temp = (zoneRow.temperatureType || 'AMBIENT').toUpperCase();
+        if (product.isRefrigerated && temp === 'AMBIENT') {
+          violations.push(
+            `温层不符：冷藏商品 ${product.sku} 不可上架至常温库区 ${zoneRow.code}（需 COLD / FROZEN 库区）`,
+          );
+        } else if (!product.isRefrigerated && temp === 'FROZEN') {
+          violations.push(
+            `温层不符：常温商品 ${product.sku} 不可上架至冷冻库区 ${zoneRow.code}`,
+          );
+        }
+      }
+    }
+
+    // 2. LocationTypeConfig checks (allowMixedSku, maxVolumeCbm, maxWeightKg)
+    let typeConfig: {
+      maxVolumeCbm: unknown;
+      maxWeightKg: unknown;
+      allowMixedSku: boolean;
+    } | null = null;
+    if (
+      location.locationTypeConfigId &&
+      typeof tx.locationTypeConfig?.findUnique === 'function'
+    ) {
+      typeConfig = await tx.locationTypeConfig.findUnique({
+        where: { id: location.locationTypeConfigId },
+        select: { maxVolumeCbm: true, maxWeightKg: true, allowMixedSku: true },
+      });
+    }
+
+    const allowMixedSku = typeConfig ? Boolean(typeConfig.allowMixedSku) : true;
+    const now = new Date();
+
+    if (typeConfig && typeof tx.inventory?.findMany === 'function') {
+      const existingInv = await tx.inventory.findMany({
+        where: { locationId: location.id, totalQty: { gt: 0 } },
+        include: {
+          product: {
+            select: { id: true, weight: true, length: true, width: true, height: true, dimensionUnit: true },
+          },
+        },
+      });
+      const activeResvs =
+        typeof tx.locationReservation?.findMany === 'function'
+          ? await tx.locationReservation.findMany({
+              where: {
+                locationId: location.id,
+                status: 'ACTIVE',
+                expiresAt: { gt: now },
+                ...(excludePutawayTaskId ? { putawayTaskId: { not: excludePutawayTaskId } } : {}),
+              },
+              include: { putawayTask: { select: { productId: true } } },
+            })
+          : [];
+
+      if (!allowMixedSku) {
+        const hasOtherSkuInv = existingInv.some((r: any) => r.productId !== product.id);
+        const hasOtherResv = activeResvs.length > 0;
+        if (hasOtherSkuInv) {
+          violations.push(`库位 ${location.code} 配置为禁止混放（allowMixedSku=false），已存放其他 SKU`);
+        } else if (hasOtherResv) {
+          violations.push(`库位 ${location.code} 禁止混放且已被其他上架任务并发预占`);
+        }
+      }
+
+      const maxCbm = typeConfig.maxVolumeCbm != null ? Number(typeConfig.maxVolumeCbm) : null;
+      const maxKg = typeConfig.maxWeightKg != null ? Number(typeConfig.maxWeightKg) : null;
+
+      if (maxCbm !== null || maxKg !== null) {
+        let occupiedCbm = 0;
+        let occupiedKg = 0;
+        for (const r of existingInv) {
+          const m = this.computeTaskMetrics(r.product ?? {}, Number(r.totalQty ?? 0));
+          occupiedCbm += m.cbm;
+          occupiedKg += m.weightKg;
+        }
+        const reservedCbm = activeResvs.reduce(
+          (s: number, r: any) => s + Number(r.reservedCbm ?? 0),
+          0,
+        );
+        const reservedKg = activeResvs.reduce(
+          (s: number, r: any) => s + Number(r.reservedWeightKg ?? 0),
+          0,
+        );
+
+        if (maxCbm !== null && occupiedCbm + reservedCbm + taskCbm > maxCbm + 1e-6) {
+          violations.push(
+            `库位 ${location.code} 容积超限：已用+预占 ${(occupiedCbm + reservedCbm).toFixed(4)} + 本次 ${taskCbm.toFixed(4)} > 上限 ${maxCbm.toFixed(4)} CBM`,
+          );
+        }
+        if (maxKg !== null && occupiedKg + reservedKg + taskWeightKg > maxKg + 1e-4) {
+          violations.push(
+            `库位 ${location.code} 承重超限：已用+预占 ${(occupiedKg + reservedKg).toFixed(2)} + 本次 ${taskWeightKg.toFixed(2)} > 上限 ${maxKg.toFixed(2)} kg`,
+          );
+        }
+      }
+    }
+
+    return {
+      ok: violations.length === 0,
+      violations,
+      allowMixedSku,
+      hasTypeConfig: Boolean(typeConfig),
+      taskCbm,
+      taskWeightKg,
+    };
+  }
+
+  /**
+   * S3-T3: Concurrency-safe bin recommendation & reservation (15-min TTL by default).
+   * Acquires `SELECT id FROM "Location" WHERE id = $1 FOR UPDATE` on candidate bin(s)
+   * before evaluating remaining volume/weight/mixed-SKU/temperature, and sets
+   * `activeLocationLock = locationId` on exclusive (non-mixed) bins.
+   */
+  async reserveBin(
+    idOrNo: string,
+    dto: ReservePutawayBinDto = {},
+    actor?: { sub?: string; email?: string },
+  ) {
+    const ref = idOrNo.trim();
+    const ttlMinutes = Math.min(120, Math.max(1, Number(dto.ttlMinutes ?? 15)));
+
+    return this.prisma.$transaction(async (tx) => {
+      let task = await tx.putawayTask.findUnique({
+        where: { id: ref },
+        include: { product: true, reservation: true },
+      });
+      if (!task) {
+        task = await tx.putawayTask.findFirst({
+          where: { taskNo: ref },
+          include: { product: true, reservation: true },
+        });
+      }
+      if (!task) throw new NotFoundException('上架任务不存在');
+      assertWarehouseAccess(task.warehouseId);
+      if (task.status !== 'PENDING' && task.status !== 'IN_PROGRESS') {
+        throw new BadRequestException(`上架任务 ${task.taskNo} 当前状态为 ${task.status}，不可预占库位`);
+      }
+
+      const now = new Date();
+      // Expire overdue reservations inside this warehouse first so freed bins are immediately reusable.
+      await tx.locationReservation.updateMany({
+        where: {
+          status: 'ACTIVE',
+          expiresAt: { lte: now },
+          location: { warehouseId: task.warehouseId },
+        },
+        data: { status: 'EXPIRED', activeLocationLock: null },
+      });
+
+      // Return existing active reservation idempotently if no explicit location change requested
+      if (
+        task.reservation &&
+        task.reservation.status === 'ACTIVE' &&
+        task.reservation.expiresAt > now &&
+        !dto.locationId?.trim()
+      ) {
+        const loc = await tx.location.findUnique({
+          where: { id: task.reservation.locationId },
+          select: { id: true, code: true, zone: true },
+        });
+        return {
+          ...task.reservation,
+          locationCode: loc?.code ?? null,
+          zone: loc?.zone ?? null,
+        };
+      }
+
+      // If task had a previous reservation record (expired/released/different bin), remove it cleanly before re-reserving.
+      if (task.reservation) {
+        await tx.locationReservation.delete({ where: { id: task.reservation.id } });
+      }
+
+      // Build ordered candidate locations
+      let candidates: Array<{
+        id: string;
+        code: string;
+        warehouseId: string;
+        zone: string | null;
+        status: string;
+        locationTypeConfigId: string | null;
+      }> = [];
+
+      if (dto.locationId?.trim()) {
+        const target = await tx.location.findFirst({
+          where: {
+            warehouseId: task.warehouseId,
+            OR: [{ id: dto.locationId.trim() }, { code: dto.locationId.trim() }],
+          },
+          select: {
+            id: true,
+            code: true,
+            warehouseId: true,
+            zone: true,
+            status: true,
+            locationTypeConfigId: true,
+          },
+        });
+        if (!target) throw new NotFoundException('指定预占库位不存在');
+        if (target.status === 'DISABLED' || target.status === 'RESERVED') {
+          throw new BadRequestException(`库位 ${target.code} 状态为 ${target.status}，不可预占`);
+        }
+        candidates = [target];
+      } else {
+        const [rules, allLocs] = await Promise.all([
+          tx.putawayRule.findMany({
+            where: {
+              warehouseId: task.warehouseId,
+              isActive: true,
+              AND: [
+                { OR: [{ effectiveFrom: null }, { effectiveFrom: { lte: now } }] },
+                { OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }] },
+              ],
+            },
+            orderBy: { priority: 'desc' },
+          }),
+          tx.location.findMany({
+            where: {
+              warehouseId: task.warehouseId,
+              status: { in: ['EMPTY', 'OCCUPIED'] },
+            },
+            select: {
+              id: true,
+              code: true,
+              warehouseId: true,
+              zone: true,
+              status: true,
+              locationTypeConfigId: true,
+            },
+            orderBy: [{ status: 'asc' }, { zone: 'asc' }, { code: 'asc' }],
+          }),
+        ]);
+
+        const cat = task.product?.itemType ?? null;
+        const preferredZones: string[] = [];
+        for (const r of rules) {
+          if (r.productCategory === cat || r.productCategory === '*' || r.productCategory === null) {
+            if (!preferredZones.includes(r.zone)) preferredZones.push(r.zone);
+          }
+        }
+        const preferred = allLocs.filter((l) => l.zone && preferredZones.includes(l.zone));
+        const rest = allLocs.filter((l) => !l.zone || !preferredZones.includes(l.zone));
+        candidates = [...preferred, ...rest];
+      }
+
+      const lastViolations: string[] = [];
+      for (const cand of candidates) {
+        // Row-level lock serializes concurrent capacity & exclusivity checks on the same bin
+        if (typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function') {
+          await tx.$queryRaw`SELECT "id" FROM "Location" WHERE "id" = ${cand.id} FOR UPDATE`;
+        }
+
+        const fit = await this.validateBinFitInTx(tx, {
+          location: cand,
+          product: task.product,
+          qty: Math.max(1, task.qty),
+          excludePutawayTaskId: task.id,
+        });
+        if (!fit.ok) {
+          lastViolations.push(...fit.violations);
+          continue;
+        }
+
+        // Exclusive (non-mixed) bins set activeLocationLock = cand.id; mixed bins rely on Location FOR UPDATE + capacity check.
+        const activeLocationLock = !fit.hasTypeConfig || !fit.allowMixedSku ? cand.id : null;
+        const expiresAt = new Date(Date.now() + ttlMinutes * 60_000);
+
+        try {
+          const created = await tx.locationReservation.create({
+            data: {
+              locationId: cand.id,
+              putawayTaskId: task.id,
+              activeLocationLock,
+              reservedQty: Math.max(1, task.qty),
+              reservedCbm: fit.taskCbm,
+              reservedWeightKg: fit.taskWeightKg,
+              expiresAt,
+              status: 'ACTIVE',
+            },
+          });
+
+          await this.opLog.log(
+            {
+              entityType: 'PUTAWAY_TASK',
+              entityId: task.id,
+              action: 'RESERVE_BIN',
+              afterData: {
+                reservationId: created.id,
+                locationId: cand.id,
+                locationCode: cand.code,
+                reservedQty: created.reservedQty,
+                reservedCbm: Number(created.reservedCbm),
+                reservedWeightKg: Number(created.reservedWeightKg),
+                expiresAt: created.expiresAt.toISOString(),
+              },
+              description: `上架任务 ${task.taskNo} 预占库位 ${cand.code}（${ttlMinutes} 分钟有效）`,
+              operatorId: actor?.sub,
+            },
+            tx,
+          );
+
+          return {
+            ...created,
+            reservedCbm: Number(created.reservedCbm),
+            reservedWeightKg: Number(created.reservedWeightKg),
+            locationCode: cand.code,
+            zone: cand.zone,
+          };
+        } catch (err) {
+          if (isUniqueViolation(err)) {
+            // Another worker grabbed this exclusive bin concurrently — continue to next candidate
+            lastViolations.push(`库位 ${cand.code} 刚被其他上架任务预占`);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      throw new BadRequestException(
+        lastViolations.length > 0
+          ? `无可预占库位：${Array.from(new Set(lastViolations)).slice(0, 3).join('；')}`
+          : '当前仓库暂无满足容积、承重与温层要求的可预占库位',
+      );
+    });
+  }
+
+  async releaseReservation(idOrNo: string, actor?: { sub?: string }) {
+    const ref = idOrNo.trim();
+    return this.prisma.$transaction(async (tx) => {
+      const task =
+        (await tx.putawayTask.findUnique({ where: { id: ref }, include: { reservation: true } })) ??
+        (await tx.putawayTask.findFirst({ where: { taskNo: ref }, include: { reservation: true } }));
+      if (!task) throw new NotFoundException('上架任务不存在');
+      assertWarehouseAccess(task.warehouseId);
+      if (!task.reservation || task.reservation.status !== 'ACTIVE') {
+        return { released: false, taskId: task.id };
+      }
+      const updated = await tx.locationReservation.update({
+        where: { id: task.reservation.id },
+        data: { status: 'RELEASED', activeLocationLock: null },
+      });
+      await this.opLog.log(
+        {
+          entityType: 'PUTAWAY_TASK',
+          entityId: task.id,
+          action: 'RELEASE_BIN',
+          afterData: { reservationId: updated.id, locationId: updated.locationId },
+          description: `上架任务 ${task.taskNo} 手动释放库位预占`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+      return { released: true, reservation: updated };
+    });
   }
 
   /**
@@ -185,6 +626,50 @@ export class PutawayTasksService {
         throw new BadRequestException('差异上架必须填写差异原因（diffReason）');
       }
 
+      // S3-T3: Acquire Location row lock and enforce bin capacity / mixed-SKU / temperature rules.
+      // Strict block by default; SUPER_ADMIN / WAREHOUSE_ADMIN may pass forceOverride + overrideReason.
+      if (qty > 0) {
+        if (typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function') {
+          await tx.$queryRaw`SELECT "id" FROM "Location" WHERE "id" = ${location.id} FOR UPDATE`;
+        }
+        const fit = await this.validateBinFitInTx(tx, {
+          location,
+          product: task.product,
+          qty,
+          excludePutawayTaskId: task.id,
+        });
+        if (!fit.ok) {
+          if (body.forceOverride) {
+            const role = (actor as { role?: string })?.role ?? currentActor()?.role ?? '';
+            if (role !== 'SUPER_ADMIN' && role !== 'WAREHOUSE_ADMIN') {
+              throw new ForbiddenException('仅仓库管理员或超级管理员可强制越权上架');
+            }
+            const overrideReason = (body.overrideReason ?? '').trim();
+            if (!overrideReason) {
+              throw new BadRequestException('管理员特批强制上架必须填写特批原因（overrideReason）');
+            }
+            await this.opLog.log(
+              {
+                entityType: 'PUTAWAY_TASK',
+                entityId: task.id,
+                action: 'PUTAWAY_CAPACITY_OVERRIDE',
+                afterData: {
+                  locationId: location.id,
+                  locationCode: location.code,
+                  violations: fit.violations,
+                  overrideReason,
+                },
+                description: `管理员特批强制上架 ${task.taskNo} -> ${location.code}：${overrideReason}（越过规则：${fit.violations.join('；')}）`,
+                operatorId: actor.sub,
+              },
+              tx,
+            );
+          } else {
+            throw new BadRequestException(fit.violations.join('；'));
+          }
+        }
+      }
+
       const now = new Date();
       // The status check above ran before any lock was held, so two submissions of
       // one task can both pass it. This conditional update is the real guard: the
@@ -196,6 +681,14 @@ export class PutawayTasksService {
       if (claimed.count === 0) {
         const latest = await tx.putawayTask.findUnique({ where: { id }, select: { status: true } });
         assertTransition(latest?.status ?? task.status, 'COMPLETED', PUTAWAY_TASK_TRANSITIONS, '上架任务');
+      }
+
+      // S3-T3: Consume active LocationReservation and immediately release activeLocationLock.
+      if (typeof (tx as { locationReservation?: { updateMany?: unknown } }).locationReservation?.updateMany === 'function') {
+        await tx.locationReservation.updateMany({
+          where: { putawayTaskId: task.id, status: 'ACTIVE' },
+          data: { status: 'CONSUMED', activeLocationLock: null },
+        });
       }
 
       if (qty > 0) {
@@ -218,14 +711,28 @@ export class PutawayTasksService {
         const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
         const storageType = task.receivingOrder?.storageType ?? task.storageType ?? 'DROPSHIP';
         const isOverReceiptQuarantine = task.sourceType === 'OVER_RECEIPT_QUARANTINE';
-        const targetInventoryStatus = isOverReceiptQuarantine ? 'PENDING_CHECK' : 'QUALIFIED';
+        const isExpiredQuarantine = task.sourceType === 'EXPIRED_QUARANTINE';
+        const isDamagedQuarantine = task.sourceType === 'DAMAGED_QUARANTINE';
+        const isQuarantinePutaway =
+          isOverReceiptQuarantine || isExpiredQuarantine || isDamagedQuarantine;
+        const targetInventoryStatus = isDamagedQuarantine
+          ? 'DAMAGED'
+          : isQuarantinePutaway
+            ? 'PENDING_CHECK'
+            : 'QUALIFIED';
+        const targetBatchNo = task.originBatchNo?.trim() || null;
+        const targetExpiryDate = (task as { expiryDate?: Date | null }).expiryDate ?? null;
+
+        // S1-T2: Never merge rows with different inventoryStatus, batchNo, or expiryDate.
         const existing = await tx.inventory.findFirst({
           where: {
             warehouseId: task.warehouseId,
             productId: task.productId,
             locationId: location.id,
             storageType,
-            ...(isOverReceiptQuarantine ? { inventoryStatus: targetInventoryStatus } : {}),
+            inventoryStatus: targetInventoryStatus,
+            expiryDate: targetExpiryDate,
+            ...(targetBatchNo ? { batchNo: targetBatchNo } : {}),
             inboundDate: { gte: dayStart, lt: dayEnd },
           },
         });
@@ -236,7 +743,7 @@ export class PutawayTasksService {
           // above: an allocation or adjustment that commits in between must survive.
           stock = await tx.inventory.update({
             where: { id: existing.id },
-            data: isOverReceiptQuarantine
+            data: isQuarantinePutaway
               ? {
                   frozenQty: { increment: qty },
                   totalQty: { increment: qty },
@@ -248,7 +755,7 @@ export class PutawayTasksService {
           });
         } else {
           const batchNo =
-            task.originBatchNo ||
+            targetBatchNo ||
             `BATCH-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${task.id.slice(-4)}`;
           stock = await tx.inventory.create({
             data: {
@@ -257,8 +764,9 @@ export class PutawayTasksService {
               productId: task.productId,
               locationId: location.id,
               batchNo,
-              availableQty: isOverReceiptQuarantine ? 0 : qty,
-              ...(isOverReceiptQuarantine ? { frozenQty: qty, inventoryStatus: targetInventoryStatus } : {}),
+              expiryDate: targetExpiryDate,
+              availableQty: isQuarantinePutaway ? 0 : qty,
+              ...(isQuarantinePutaway ? { frozenQty: qty, inventoryStatus: targetInventoryStatus } : {}),
               totalQty: qty,
               inboundDate: effectiveInboundDate,
               storageType,
@@ -267,14 +775,18 @@ export class PutawayTasksService {
         }
 
         const isReturnToStock = (task.sourceType ?? 'RECEIVING') === 'RETURN_TO_STOCK';
-        const sourceLabel = isOverReceiptQuarantine
-          ? `超收暂存上架 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`
-          : isReturnToStock
-            ? `回库上架 出库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`
-            : `上架入库 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`;
+        const sourceLabel = isDamagedQuarantine
+          ? `破损隔离上架 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`
+          : isOverReceiptQuarantine
+            ? `超收暂存上架 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`
+            : isExpiredQuarantine
+              ? `临期/过期隔离上架 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`
+              : isReturnToStock
+                ? `回库上架 出库单 ${task.outboundOrder?.orderNo ?? task.taskNo}`
+                : `上架入库 收货单 ${task.receivingOrder?.receivingNo ?? task.taskNo}`;
 
         // qtyBefore/qtyAfter track availableQty (or frozenQty for quarantine putaway).
-        const trackedAfter = isOverReceiptQuarantine ? stock.frozenQty : stock.availableQty;
+        const trackedAfter = isQuarantinePutaway ? stock.frozenQty : stock.availableQty;
         await this.invTx.record(
           {
             warehouseId: stock.warehouseId,
@@ -289,6 +801,7 @@ export class PutawayTasksService {
             refType: 'PUTAWAY_TASK',
             refId: task.id,
             refNo: task.taskNo,
+            sourceKey: `PUTAWAY:${task.id}`,
             reason: isDiff
               ? `差异${sourceLabel}（计划 ${task.qty}，实收 ${qty}：${diffReason}）`
               : sourceLabel,

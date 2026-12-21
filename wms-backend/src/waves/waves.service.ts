@@ -367,6 +367,7 @@ export class WavesService {
     // Flatten member orders to location-enriched tuples from OutboundAllocation.
     type Tuple = {
       orderNo: string;
+      productId: string;
       sku: string;
       productName: string;
       locationCode: string;
@@ -385,6 +386,7 @@ export class WavesService {
           const loc = alloc.inventory?.location;
           tuples.push({
             orderNo: o.orderNo,
+            productId: item.productId,
             sku: item.product?.sku ?? '',
             productName: item.product?.name ?? '',
             locationCode: loc?.code ?? '',
@@ -487,6 +489,7 @@ export class WavesService {
       const byKey = new Map<
         string,
         {
+          productId: string;
           sku: string;
           productName: string;
           locationCode: string;
@@ -500,10 +503,12 @@ export class WavesService {
         }
       >();
       for (const t of tuples) {
-        const key = `${t.sku}@@${t.locationCode}`;
+        // Key by productId (not bare SKU) so two shippers sharing a SKU code in one wave never merge.
+        const key = `${t.productId}@@${t.locationCode}`;
         let g = byKey.get(key);
         if (!g) {
           g = {
+            productId: t.productId,
             sku: t.sku,
             productName: t.productName,
             locationCode: t.locationCode,

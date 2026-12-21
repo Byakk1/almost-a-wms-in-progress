@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -136,15 +136,13 @@ async function wipe(prisma: PrismaService) {
     await prisma.receivingOrder.deleteMany({ where: { id: { in: rxIds } } });
   }
   if (whIds.length || custIds.length || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(whIds.length ? [{ warehouseId: { in: whIds } }] : []),
           ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
   if (whIds.length) await prisma.inventory.deleteMany({ where: { warehouseId: { in: whIds } } });
   if (locIds.length) await prisma.location.deleteMany({ where: { id: { in: locIds } } });

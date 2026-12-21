@@ -2,7 +2,8 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 import { CommonModule } from './common/common.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './auth/auth.module';
@@ -54,7 +55,10 @@ import { FinanceOpsModule } from './finance-ops/finance-ops.module';
 import { OrgSystemModule } from './org-system/org-system.module';
 import { ErpConnectorsModule } from './erp-connectors/erp-connectors.module';
 import { VasModule } from './vas/vas.module';
+import { EvidenceModule } from './evidence/evidence.module';
+import { JobsModule } from './jobs/jobs.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import { PrincipalThrottlerGuard, PublicIpThrottlerGuard } from './common/guards/principal-throttler.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ActorContextInterceptor } from './common/interceptors/actor-context.interceptor';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
@@ -64,10 +68,22 @@ import { jwtSecret } from './common/secrets';
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    ScheduleModule.forRoot(),
     ThrottlerModule.forRoot([
       {
+        name: 'default',
         ttl: 60_000,
-        limit: 100,
+        limit: () => Number(process.env.PUBLIC_THROTTLE_LIMIT) || 100,
+      },
+      {
+        name: 'nat_burst',
+        ttl: 60_000,
+        limit: () => Number(process.env.NAT_IP_BURST_THROTTLE_LIMIT) || 3000,
+      },
+      {
+        name: 'principal',
+        ttl: 60_000,
+        limit: () => Number(process.env.PRINCIPAL_THROTTLE_LIMIT) || 600,
       },
     ]),
     CommonModule,
@@ -125,17 +141,23 @@ import { jwtSecret } from './common/secrets';
     OrgSystemModule,
     ErpConnectorsModule,
     VasModule,
+    EvidenceModule,
+    JobsModule,
   ],
   controllers: [AppController],
   providers: [
     AppService,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: PublicIpThrottlerGuard,
     },
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: PrincipalThrottlerGuard,
     },
     {
       provide: APP_GUARD,

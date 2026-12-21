@@ -40,6 +40,7 @@ const APP_SAFE_SELECT = {
   shopDomainOrAppId: true,
   credentialHint: true,
   webhookSecretHint: true,
+  shopifyLocationId: true,
   syncOrdersEnabled: true,
   syncStockEnabled: true,
   lastOrderSyncAt: true,
@@ -161,6 +162,7 @@ export class ErpConnectorsService {
           credentialHint,
           webhookSecretEncrypted,
           webhookSecretHint,
+          shopifyLocationId: dto.shopifyLocationId?.trim() || null,
           syncOrdersEnabled: dto.syncOrdersEnabled ?? true,
           syncStockEnabled: dto.syncStockEnabled ?? true,
           status: 'ACTIVE',
@@ -223,6 +225,9 @@ export class ErpConnectorsService {
               webhookSecretEncrypted: encryptSecret(dto.webhookSecret.trim()),
               webhookSecretHint: maskSecretHint(dto.webhookSecret.trim()),
             }
+          : {}),
+        ...(dto.shopifyLocationId !== undefined
+          ? { shopifyLocationId: dto.shopifyLocationId?.trim() || null }
           : {}),
         ...(dto.syncOrdersEnabled !== undefined ? { syncOrdersEnabled: dto.syncOrdersEnabled } : {}),
         ...(dto.syncStockEnabled !== undefined ? { syncStockEnabled: dto.syncStockEnabled } : {}),
@@ -288,6 +293,7 @@ export class ErpConnectorsService {
       productSku: r.product?.sku ?? null,
       productName: r.product?.name ?? null,
       bundleMultiplier: r.bundleMultiplier,
+      externalInventoryItemId: (r as { externalInventoryItemId?: string | null }).externalInventoryItemId ?? null,
       createdAt: r.createdAt,
     }));
   }
@@ -321,6 +327,7 @@ export class ErpConnectorsService {
           externalSkuCode,
           productId: product.id,
           bundleMultiplier,
+          externalInventoryItemId: dto.externalInventoryItemId?.trim() || null,
         },
         include: {
           product: { select: { id: true, sku: true, name: true } },
@@ -453,10 +460,9 @@ export class ErpConnectorsService {
 
   async erpCreateSku(customerId: string, dto: ErpCreateSkuDto, actor?: { sub?: string }) {
     const sku = dto.sku.trim();
-    const existing = await this.prisma.product.findUnique({ where: { sku } });
-    if (existing && existing.customerId !== customerId) {
-      throw new ConflictException(`SKU ${sku} 已被其他货主占用`);
-    }
+    const existing = await this.prisma.product.findUnique({
+      where: { customerId_sku: { customerId, sku } },
+    });
 
     const product = existing
       ? await this.prisma.product.update({
@@ -999,5 +1005,319 @@ export class ErpConnectorsService {
 
   async pushShopifyFulfillment(orderId: string, actor?: { sub?: string }) {
     return this.shopifyFulfillment.pushOrderFulfillment(orderId, actor);
+  }
+
+  /**
+   * S3-T1: Push available QUALIFIED inventory in `app.defaultWarehouseId` to Shopify
+   * via `inventory_levels/set.json` using cached `ChannelSkuMapping.externalInventoryItemId`
+   * (performing a one-time Shopify variant lookup only on cache miss).
+   *
+   * When `fullSync` is false and `app.lastStockSyncAt` exists, uses watermark delta
+   * (`InventoryTransaction.createdAt > app.lastStockSyncAt`) to push only changed SKUs.
+   */
+  async pushShopifyInventory(
+    appId: string,
+    opts?: { fullSync?: boolean; actor?: { sub?: string } },
+  ) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
+    if (!app) throw new NotFoundException('外部连接器不存在');
+    if (app.platform !== 'SHOPIFY') {
+      throw new BadRequestException('当前仅 SHOPIFY 连接器支持库存主动回推');
+    }
+    if (!app.encryptedCredentials) {
+      throw new BadRequestException('该 Shopify 店铺未配置 Admin API Access Token');
+    }
+
+    const accessToken = decryptSecret(app.encryptedCredentials);
+    const domain = this.normalizeDomain(app.shopDomainOrAppId);
+    const headers = {
+      'X-Shopify-Access-Token': accessToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Resolve or cache shopifyLocationId
+    let shopifyLocationId = app.shopifyLocationId?.trim() || null;
+    if (!shopifyLocationId) {
+      const locResp = await fetch(
+        `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/locations.json`,
+        { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) },
+      );
+      if (locResp.status === 401 || locResp.status === 403) {
+        await this.prisma.erpIntegrationApp.update({
+          where: { id: app.id },
+          data: { status: 'AUTH_EXPIRED', lastError: `Shopify HTTP ${locResp.status} resolving location` },
+        });
+        throw new BadRequestException(`Shopify 授权已失效 (HTTP ${locResp.status})`);
+      }
+      if (locResp.ok) {
+        const locJson = (await locResp.json()) as {
+          locations?: Array<{ id?: number | string; active?: boolean }>;
+        };
+        const activeLoc = (locJson.locations ?? []).find((l) => l.active !== false) ?? locJson.locations?.[0];
+        if (activeLoc?.id) {
+          shopifyLocationId = String(activeLoc.id);
+          await this.prisma.erpIntegrationApp.update({
+            where: { id: app.id },
+            data: { shopifyLocationId },
+          });
+        }
+      }
+    }
+    if (!shopifyLocationId) {
+      throw new BadRequestException('未配置或无法获取 Shopify Location ID（shopifyLocationId）');
+    }
+
+    const allMappings = await this.prisma.channelSkuMapping.findMany({
+      where: {
+        customerId: app.customerId,
+        platform: { in: ['SHOPIFY', 'ALL'] },
+      },
+      include: { product: { select: { id: true, sku: true } } },
+    });
+    if (allMappings.length === 0) {
+      return { appId: app.id, shopDomain: domain, skipped: true, reason: 'no_mappings', pushed: 0 };
+    }
+
+    // Watermark incremental filter: only push external SKUs whose component products changed since lastStockSyncAt.
+    let changedProductIds: Set<string> | null = null;
+    if (!opts?.fullSync && app.lastStockSyncAt) {
+      const recentTx = await this.prisma.inventoryTransaction.findMany({
+        where: {
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          createdAt: { gt: app.lastStockSyncAt },
+        },
+        select: { productId: true },
+        distinct: ['productId'],
+      });
+      changedProductIds = new Set(recentTx.map((r) => r.productId));
+      if (changedProductIds.size === 0) {
+        return {
+          appId: app.id,
+          shopDomain: domain,
+          skipped: true,
+          reason: 'no_stock_changes',
+          pushed: 0,
+        };
+      }
+    }
+
+    // Group mappings by externalSkuCode (preferring SHOPIFY over ALL if both exist)
+    const byExternal = new Map<string, typeof allMappings>();
+    for (const m of allMappings) {
+      const list = byExternal.get(m.externalSkuCode) ?? [];
+      list.push(m);
+      byExternal.set(m.externalSkuCode, list);
+    }
+
+    const targetExternalEntries = [...byExternal.entries()].filter(([, rows]) =>
+      changedProductIds === null
+        ? true
+        : rows.some((r) => changedProductIds!.has(r.productId)),
+    );
+    if (targetExternalEntries.length === 0) {
+      return {
+        appId: app.id,
+        shopDomain: domain,
+        skipped: true,
+        reason: 'no_mapped_changes',
+        pushed: 0,
+      };
+    }
+
+    // Aggregate QUALIFIED availableQty in app.defaultWarehouseId ONLY (never mix other warehouses).
+    const neededProductIds = Array.from(
+      new Set(targetExternalEntries.flatMap(([, rows]) => rows.map((r) => r.productId))),
+    );
+    const stockAgg = await this.prisma.inventory.groupBy({
+      by: ['productId'],
+      where: {
+        warehouseId: app.defaultWarehouseId,
+        customerId: app.customerId,
+        productId: { in: neededProductIds },
+        inventoryStatus: 'QUALIFIED',
+      },
+      _sum: { availableQty: true },
+    });
+    const availByProduct = new Map<string, number>();
+    for (const row of stockAgg) {
+      availByProduct.set(row.productId, Number(row._sum.availableQty ?? 0));
+    }
+
+    // Lazy one-time catalog lookup cache when externalInventoryItemId is missing
+    let shopifyVariantLookup: Map<string, string> | null = null;
+    const ensureVariantLookup = async () => {
+      if (shopifyVariantLookup) return shopifyVariantLookup;
+      shopifyVariantLookup = new Map<string, string>();
+      const prodResp = await fetch(
+        `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/products.json?fields=id,variants&limit=250`,
+        { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) },
+      );
+      if (prodResp.ok) {
+        const prodJson = (await prodResp.json()) as {
+          products?: Array<{
+            variants?: Array<{ sku?: string | null; inventory_item_id?: number | string | null }>;
+          }>;
+        };
+        for (const p of prodJson.products ?? []) {
+          for (const v of p.variants ?? []) {
+            if (v.sku?.trim() && v.inventory_item_id != null) {
+              shopifyVariantLookup.set(v.sku.trim(), String(v.inventory_item_id));
+            }
+          }
+        }
+      }
+      return shopifyVariantLookup;
+    };
+
+    let pushed = 0;
+    let skippedUnmapped = 0;
+    let failed = 0;
+    const warnings: string[] = [];
+
+    for (const [externalSkuCode, rows] of targetExternalEntries) {
+      const shopifySpecific = rows.filter((r) => r.platform === 'SHOPIFY');
+      const effectiveRows = shopifySpecific.length > 0 ? shopifySpecific : rows;
+      const available = computeBundleAvailableQty(
+        effectiveRows.map((r) => ({ productId: r.productId, bundleMultiplier: r.bundleMultiplier })),
+        availByProduct,
+      );
+
+      let inventoryItemId =
+        effectiveRows.find((r) => r.externalInventoryItemId?.trim())?.externalInventoryItemId?.trim() ||
+        null;
+
+      if (!inventoryItemId) {
+        const lookup = await ensureVariantLookup();
+        const found = lookup.get(externalSkuCode) ?? null;
+        if (found) {
+          inventoryItemId = found;
+          await this.prisma.channelSkuMapping.updateMany({
+            where: {
+              customerId: app.customerId,
+              externalSkuCode,
+              platform: { in: ['SHOPIFY', 'ALL'] },
+            },
+            data: { externalInventoryItemId: found },
+          });
+        }
+      }
+
+      if (!inventoryItemId || !/^\d+$/.test(inventoryItemId)) {
+        skippedUnmapped += 1;
+        warnings.push(`SKU ${externalSkuCode} 缺少有效的 Shopify inventory_item_id，已跳过`);
+        continue;
+      }
+
+      const postSet = () =>
+        fetch(`https://${domain}/admin/api/${SHOPIFY_API_VERSION}/inventory_levels/set.json`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            location_id: Number(shopifyLocationId),
+            inventory_item_id: Number(inventoryItemId),
+            available,
+          }),
+          signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        });
+
+      let resp = await postSet();
+      if (resp.status === 429) {
+        const retryAfterSec = Math.min(5, Math.max(1, Number(resp.headers.get('Retry-After') || 2)));
+        await new Promise((r) => setTimeout(r, retryAfterSec * 1000));
+        resp = await postSet();
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        await this.prisma.erpIntegrationApp.update({
+          where: { id: app.id },
+          data: { status: 'AUTH_EXPIRED', lastError: `Shopify HTTP ${resp.status} during inventory push` },
+        });
+        throw new BadRequestException(`Shopify 授权已失效 (HTTP ${resp.status})`);
+      }
+      if (!resp.ok) {
+        failed += 1;
+        warnings.push(`SKU ${externalSkuCode} 回推失败 (HTTP ${resp.status})`);
+        continue;
+      }
+      pushed += 1;
+    }
+
+    await this.prisma.erpIntegrationApp.update({
+      where: { id: app.id },
+      data: {
+        lastStockSyncAt: new Date(),
+        lastError: failed > 0 ? `${failed} SKU(s) failed stock push` : null,
+      },
+    });
+
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: app.id,
+      action: 'SHOPIFY_PUSH_INVENTORY',
+      afterData: { pushed, skippedUnmapped, failed, fullSync: Boolean(opts?.fullSync) },
+      description: `回推 Shopify 店铺 ${domain} 库存：成功 ${pushed}，跳过未映射 ${skippedUnmapped}，失败 ${failed}`,
+      operatorId: opts?.actor?.sub,
+    });
+
+    return {
+      appId: app.id,
+      shopDomain: domain,
+      shopifyLocationId,
+      pushed,
+      skippedUnmapped,
+      failed,
+      warnings,
+    };
+  }
+
+  async pullAllActiveShopifyApps() {
+    const apps = await this.prisma.erpIntegrationApp.findMany({
+      where: {
+        platform: 'SHOPIFY',
+        status: 'ACTIVE',
+        syncOrdersEnabled: true,
+        encryptedCredentials: { not: null },
+      },
+      select: { id: true, shopDomainOrAppId: true },
+    });
+    let succeeded = 0;
+    let failed = 0;
+    for (const app of apps) {
+      try {
+        await this.pullShopifyOrders(app.id, { sub: 'cron:shopify.pull' });
+        succeeded += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    return { totalApps: apps.length, succeeded, failed };
+  }
+
+  async pushAllActiveShopifyInventory(fullSync = false) {
+    const apps = await this.prisma.erpIntegrationApp.findMany({
+      where: {
+        platform: 'SHOPIFY',
+        status: 'ACTIVE',
+        syncStockEnabled: true,
+        encryptedCredentials: { not: null },
+      },
+      select: { id: true, shopDomainOrAppId: true },
+    });
+    let succeeded = 0;
+    let skipped = 0;
+    let failed = 0;
+    for (const app of apps) {
+      try {
+        const res = await this.pushShopifyInventory(app.id, {
+          fullSync,
+          actor: { sub: 'cron:shopify.inventory.push' },
+        });
+        if ((res as { skipped?: boolean }).skipped) skipped += 1;
+        else succeeded += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    return { totalApps: apps.length, fullSync, succeeded, skipped, failed };
   }
 }

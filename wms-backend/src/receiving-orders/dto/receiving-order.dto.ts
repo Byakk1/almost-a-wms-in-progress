@@ -2,10 +2,13 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
+  IsDateString,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -42,6 +45,25 @@ export class CreateReceivingOrderDto {
   storageType?: string;
 
   @IsOptional()
+  @IsBoolean()
+  blindReceipt?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  containerNo?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  sealNo?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  externalAsnNo?: string;
+
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateReceivingItemDto)
@@ -69,6 +91,23 @@ export class ReceiveScanDto {
   @IsOptional()
   @IsBoolean()
   allowOverReceipt?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  lotNo?: string;
+
+  @IsOptional()
+  @IsDateString({}, { message: '效期格式必须为 ISO 日期（YYYY-MM-DD）' })
+  expiryDate?: string;
+
+  @IsOptional()
+  @IsIn(['GOOD', 'DAMAGED'], { message: '货况 condition 仅支持 GOOD / DAMAGED' })
+  condition?: 'GOOD' | 'DAMAGED';
+
+  @IsOptional()
+  @IsBoolean()
+  allowUnplanned?: boolean;
 }
 
 export class ReceivingExceptionDto {

@@ -1,8 +1,15 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { BillsService } from '../bills/bills.service';
+import { EvidenceStorageService } from '../evidence/evidence-storage.service';
 import {
   assertWarehouseAccess,
   NO_WAREHOUSE_SENTINEL,
@@ -71,6 +78,7 @@ export class CarriersService {
     private readonly opLog: OperationLogService,
     private readonly integrations: IntegrationsService,
     private readonly billsService: BillsService,
+    @Optional() private readonly evidenceStorage?: EvidenceStorageService,
   ) {}
 
   // ─── P0-2: CarrierAccount Pool CRUD ───────────────────────────────────
@@ -539,6 +547,23 @@ export class CarriersService {
     const ext = purchased.labelFormat === 'PDF' ? 'pdf' : 'zpl';
     const fileName = `${order.orderNo}-${purchased.trackingNo}.${ext}`;
 
+    // Sprint 2 (S2-T1): Offload label binary to Object Storage when LABEL_STORAGE=s3
+    let labelObjectKey: string | null = null;
+    let labelContentBase64: string | null = purchased.labelPayloadBase64;
+    if (
+      (process.env.LABEL_STORAGE ?? '').trim().toLowerCase() === 's3' &&
+      this.evidenceStorage
+    ) {
+      const safeOrder = order.orderNo.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const safeTrk = purchased.trackingNo.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const key = `labels/${order.warehouseId}/${safeOrder}/${safeTrk}-${Date.now()}.${ext}`;
+      const mime = purchased.labelFormat === 'PDF' ? 'application/pdf' : 'text/plain';
+      const rawBuf = Buffer.from(purchased.labelPayloadBase64, 'base64');
+      await this.evidenceStorage.putBuffer(key, rawBuf, mime);
+      labelObjectKey = key;
+      labelContentBase64 = null;
+    }
+
     const createdLabel = await this.prisma.$transaction(async (tx) => {
       await tx.outboundOrder.update({
         where: { id: orderId },
@@ -559,7 +584,8 @@ export class CarriersService {
             source: 'CARRIER_API',
             format: purchased.labelFormat,
             fileName,
-            contentBase64: purchased.labelPayloadBase64,
+            contentBase64: labelContentBase64,
+            objectKey: labelObjectKey,
             carrier: purchased.carrier,
             serviceLevel: purchased.serviceLevel ?? null,
             trackingNo: purchased.trackingNo,
@@ -816,7 +842,7 @@ export class CarriersService {
     const confirmations: ConfirmationCode[] = dto.confirmations ?? [];
 
     const surchargeDef = await this.prisma.surcharge.findUnique({
-      where: { code: surchargeCode },
+      where: { code_customerScope: { code: surchargeCode, customerScope: '' } },
       select: { code: true, calcType: true },
     });
     if (surchargeDef && surchargeDef.calcType !== 'PASS_THROUGH') {

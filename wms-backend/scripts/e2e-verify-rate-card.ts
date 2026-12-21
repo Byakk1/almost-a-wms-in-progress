@@ -552,7 +552,7 @@ async function main() {
 
   const fee = new FeeService(prisma, svc);
   const prod = await prisma.product.upsert({
-    where: { sku: 'SKU-RATE-E2E' }, update: { weight: 2, length: 10, width: 10, height: 10 },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-RATE-E2E' } }, update: { weight: 2, length: 10, width: 10, height: 10 },
     create: {
       sku: 'SKU-RATE-E2E', name: 'Rate Card E2E Product', customerId: cust.id,
       weight: 2, length: 10, width: 10, height: 10,

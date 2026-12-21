@@ -57,6 +57,24 @@ export class IntegrationsController {
     return ok(await this.svc.retryDeadLetter(id));
   }
 
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Get('deliveries')
+  async listDeliveries(
+    @Query('page') page?: number,
+    @Query('pageSize') pageSize?: number,
+    @Query('status') status?: string,
+    @Query('subscriptionId') subscriptionId?: string,
+  ) {
+    const res = await this.svc.listDeliveries({ page, pageSize, status, subscriptionId });
+    return ok(res.data, res.pagination);
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('deliveries/:id/retry')
+  async retryDelivery(@Param('id') id: string) {
+    return ok(await this.svc.retryDelivery(id));
+  }
+
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE')
   @Get('reconcile')
   async reconcile(@Query('date') date?: string) {

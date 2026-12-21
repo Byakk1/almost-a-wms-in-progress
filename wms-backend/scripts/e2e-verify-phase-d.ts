@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 // Configure login throttle limit before AppModule bootstraps so we can test 429 deterministically.
 process.env.LOGIN_THROTTLE_LIMIT = '8';
 
@@ -68,15 +68,13 @@ async function wipe(prisma: PrismaService) {
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (whIds.length || cust || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(whIds.length ? [{ warehouseId: { in: whIds } }] : []),
           ...(cust ? [{ customerId: cust.id }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
 
   if (waveIds.length) {

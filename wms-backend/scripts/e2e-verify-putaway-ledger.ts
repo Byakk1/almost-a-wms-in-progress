@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -52,7 +52,7 @@ async function wipe(prisma: PrismaService, custId: string) {
   const users = await prisma.user.findMany({ where: { email: OP_EMAIL }, select: { id: true } });
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
   await prisma.user.deleteMany({ where: { email: OP_EMAIL } });
-  await prisma.inventoryTransaction.deleteMany({ where: { customerId: custId } });
+  await deleteInventoryTransactionsForTest(prisma, { customerId: custId });
   await prisma.inventory.deleteMany({ where: { customerId: custId } });
   await prisma.putawayTask.deleteMany({ where: { receivingOrderId: { in: receiptIds } } });
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: receiptIds } } });
@@ -79,11 +79,11 @@ async function main() {
     where: { code: WH_B }, update: { isActive: false }, create: { isActive: false,  code: WH_B, name: 'Putaway Ledger E2E Warehouse B' },
   });
   const product = await prisma.product.upsert({
-    where: { sku: SKU }, update: { customerId: cust.id },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } }, update: { customerId: cust.id },
     create: { sku: SKU, name: 'Putaway Ledger E2E Product', customerId: cust.id },
   });
   const loc = async (code: string, warehouseId: string) => prisma.location.upsert({
-    where: { code }, update: { warehouseId, status: 'EMPTY' },
+    where: { warehouseId_code: { warehouseId: warehouseId, code: code } }, update: { warehouseId, status: 'EMPTY' },
     create: { code, warehouseId, zone: 'E2E', status: 'EMPTY' },
   });
   const L1 = await loc(LOCS.L1, wh.id);

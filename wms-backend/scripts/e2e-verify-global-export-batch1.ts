@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 
 import * as ExcelJS from 'exceljs';
 import { ValidationPipe } from '@nestjs/common';
@@ -49,7 +49,7 @@ async function wipe(prisma: PrismaService, storage: LocalDiskExportStorage) {
 
   if (whIds.length) {
     await prisma.stockCount.deleteMany({ where: { warehouseId: { in: whIds } } });
-    await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: { in: whIds } } });
+    await deleteInventoryTransactionsForTest(prisma, { warehouseId: { in: whIds } });
     await prisma.outboundOrder.deleteMany({ where: { warehouseId: { in: whIds } } });
     await prisma.receivingOrder.deleteMany({ where: { warehouseId: { in: whIds } } });
     await prisma.inventory.deleteMany({ where: { warehouseId: { in: whIds } } });

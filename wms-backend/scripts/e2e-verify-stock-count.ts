@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -61,15 +61,13 @@ async function wipe(prisma: PrismaService) {
     await prisma.stockCount.deleteMany({ where: { id: { in: countIds } } });
   }
   if (whIds.length || cust || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(whIds.length ? [{ warehouseId: { in: whIds } }] : []),
           ...(cust ? [{ customerId: cust.id }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
   if (invIds.length) await prisma.inventory.deleteMany({ where: { id: { in: invIds } } });
   if (locIds.length) await prisma.location.deleteMany({ where: { id: { in: locIds } } });
@@ -293,7 +291,7 @@ async function main() {
     const openId = openCreate.body?.data?.id as string;
     await post(waA.token, `/stock-counts/${openId}/start`);
     // inv2 already has 1 ledger row from scId, test zero-prior case by clearing inv2 tx just for opening verification
-    await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whA.id, productId: p2.id } });
+    await deleteInventoryTransactionsForTest(prisma, { warehouseId: whA.id, productId: p2.id });
     const openDetail = await get(waA.token, `/stock-counts/${openId}`);
     const openLineId = openDetail.body?.data?.lines?.[0]?.id as string;
     await post(waA.token, `/stock-counts/${openId}/count`, { items: [{ lineId: openLineId, countedQty: 9 }] });

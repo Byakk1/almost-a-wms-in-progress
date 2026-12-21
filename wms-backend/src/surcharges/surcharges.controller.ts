@@ -3,7 +3,10 @@ import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { SurchargesService } from './surcharges.service';
 import {
-  CreateSurchargeDto, ListSurchargesQueryDto, UpdateSurchargeDto,
+  CreateSurchargeDto,
+  ListSurchargesQueryDto,
+  SimulateSurchargeDto,
+  UpdateSurchargeDto,
 } from './dto/surcharge.dto';
 
 // Global prefix 'api/v1' is applied in main.ts — keep the path bare here.
@@ -42,5 +45,11 @@ export class SurchargesController {
   @Put(':id')
   async update(@Param('id') id: string, @Body() dto: UpdateSurchargeDto) {
     return ok(await this.svc.update(id, dto));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'WAREHOUSE_ADMIN')
+  @Post('simulate')
+  async simulate(@Body() dto: SimulateSurchargeDto) {
+    return ok(await this.svc.simulateForOrder(dto));
   }
 }

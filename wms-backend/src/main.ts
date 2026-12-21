@@ -5,7 +5,6 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { AuthService } from './auth/auth.service';
 import { jwtRefreshSecret, jwtSecret } from './common/secrets';
-import { StorageSnapshotService } from './storage/storage-snapshot.service';
 
 async function bootstrap() {
   // Fail fast with a clear message before any DI wiring or port binding.
@@ -84,9 +83,7 @@ async function bootstrap() {
   const host = process.env.HOST ?? '127.0.0.1';
   await app.listen(Number(process.env.PORT ?? 3001), host);
   console.log(`WMS API listening on http://${host}:${process.env.PORT ?? 3001}/api/v1`);
-
-  // Storage billing needs one stock snapshot per day; SNAPSHOT_JOB=off disables it.
-  if (process.env.SNAPSHOT_JOB !== 'off') app.get(StorageSnapshotService).startSchedule();
+  // S3-T1: Daily storage.snapshot is now orchestrated by ScheduledJobsService under Postgres JobLock.
 }
 
 void bootstrap();

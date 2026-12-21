@@ -1,5 +1,6 @@
 import { forwardRef, Module, OnModuleInit } from '@nestjs/common';
 import { ReportsModule } from '../reports/reports.module';
+import { EvidenceModule } from '../evidence/evidence.module';
 import { ExportsController } from './exports.controller';
 import { ExportsService } from './exports.service';
 import { LocalDiskExportStorage } from './export-storage.service';
@@ -16,7 +17,7 @@ import { PaymentReceiptsExportHandler } from './handlers/payment-receipts.handle
 import { OrderLabelBatchExportHandler } from './handlers/order-label-batch.handler';
 
 @Module({
-  imports: [forwardRef(() => ReportsModule)],
+  imports: [forwardRef(() => ReportsModule), EvidenceModule],
   controllers: [ExportsController],
   providers: [
     LocalDiskExportStorage,

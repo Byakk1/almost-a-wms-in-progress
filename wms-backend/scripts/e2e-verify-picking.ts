@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { OperationLogService } from '../src/common/operation-log.service';
@@ -49,7 +49,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
     }
   }
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
-  await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
+  await deleteInventoryTransactionsForTest(prisma, { warehouseId: whId });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
   const cards = await prisma.rateCard.findMany({ where: { name: { startsWith: TAG } }, select: { id: true } });
@@ -76,7 +76,7 @@ async function main() {
     create: { code: CUST_CODE, name: 'Pick E2E Customer' },
   });
   const prod = await prisma.product.upsert({
-    where: { sku: SKU }, update: { customerId: cust.id },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } }, update: { customerId: cust.id },
     create: { sku: SKU, name: '拣货测试商品', customerId: cust.id },
   });
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Select, Switch, Tag } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Segmented, Select, Switch, Tag } from 'antd';
 import { ScanOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
@@ -7,6 +7,7 @@ import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import {
+  EvidenceUploader,
   V4PageHeader,
   V4Card,
   V4DataTable,
@@ -19,15 +20,31 @@ import {
 
 interface ReceivingItem {
   id: string;
-  expectedQty: number;
+  expectedQty: number | null;
   receivedQty: number;
   overReceivedQty?: number;
-  product: { id: string; sku: string; name: string; barcode: string | null; hasSerialNumber?: boolean };
+  damagedQty?: number;
+  isUnplanned?: boolean;
+  lotNo?: string | null;
+  expiryDate?: string | null;
+  product: {
+    id: string;
+    sku: string;
+    name: string;
+    barcode: string | null;
+    hasSerialNumber?: boolean;
+    isLotControlled?: boolean;
+    isExpiryControlled?: boolean;
+  };
 }
 
 interface ReceivingOrder {
   id: string;
   receivingNo: string;
+  warehouseId: string;
+  customerId: string;
+  blindReceipt?: boolean;
+  discrepancyStatus?: string;
   status: string;
   customer?: { name: string } | null;
   items: ReceivingItem[];
@@ -57,6 +74,10 @@ const ReceivingWorkbench: React.FC = () => {
   const busyRef = useRef(false);
   const [completing, setCompleting] = useState(false);
   const [allowOverReceipt, setAllowOverReceipt] = useState(false);
+  const [allowUnplanned, setAllowUnplanned] = useState(false);
+  const [condition, setCondition] = useState<'GOOD' | 'DAMAGED'>('GOOD');
+  const [lotNoInput, setLotNoInput] = useState('');
+  const [expiryDateInput, setExpiryDateInput] = useState('');
   const [createdCases, setCreatedCases] = useState<Array<{ caseNo: string; type: string; title: string }>>([]);
   const [snTarget, setSnTarget] = useState<ReceivingItem | null>(null);
   const [snInput, setSnInput] = useState('');
@@ -112,7 +133,7 @@ const ReceivingWorkbench: React.FC = () => {
     const hit = order.items.find(
       (i) => i.product.sku === v || (i.product.barcode && i.product.barcode === v),
     );
-    if (!hit) {
+    if (!hit && !allowUnplanned) {
       setLastStatus('error');
       setLastMsg(tr(`No matching product on this order: ${v}`, `该收货单中没有匹配的商品：${v}`));
       message.error(tr('Barcode/SKU not on this receiving order', '条码/SKU 不在本收货单内'));
@@ -120,12 +141,15 @@ const ReceivingWorkbench: React.FC = () => {
       return;
     }
 
-    if (hit.product.hasSerialNumber) {
+    if (hit?.product.hasSerialNumber) {
       setScanValue('');
       setSnInput('');
       setSnTarget(hit);
       return;
     }
+
+    const scanSku = hit ? hit.product.sku : v;
+    const scanLabel = hit ? `${hit.product.name} (${hit.product.sku})` : v;
 
     if (busyRef.current) {
       setLastStatus('error');
@@ -137,24 +161,46 @@ const ReceivingWorkbench: React.FC = () => {
     setScanValue('');
     try {
       const res: any = await request.post(`/receiving-orders/${order.id}/receive`, {
-        sku: hit.product.sku,
+        sku: scanSku,
         qty: 1,
+        condition,
         allowOverReceipt,
+        allowUnplanned,
+        ...(lotNoInput.trim() ? { lotNo: lotNoInput.trim() } : {}),
+        ...(expiryDateInput.trim() ? { expiryDate: expiryDateInput.trim() } : {}),
       });
       const overAdded = Number(res?.data?.overScannedQty ?? 0);
-      setLastStatus(overAdded > 0 ? 'warn' : 'ok');
+      const isExpiredLot = Boolean(res?.data?.isExpired);
+      const isDamagedScan = condition === 'DAMAGED';
+      const isUnplannedScan = Boolean(res?.data?.isUnplanned);
+      setLastStatus(isDamagedScan || isUnplannedScan || overAdded > 0 || isExpiredLot ? 'warn' : 'ok');
       setLastMsg(
-        overAdded > 0
+        isDamagedScan
           ? tr(
-              `${hit.product.sku} +1 routed to over-receipt quarantine`,
-              `${hit.product.name} (${hit.product.sku}) +1 已记入柔性超收暂存`,
+              `${scanSku} +1 logged as DAMAGED quarantine`,
+              `${scanLabel} +1 已登记为破损隔离（不入可售）`,
             )
-          : `${hit.product.name} (${hit.product.sku}) +1`,
+          : isUnplannedScan
+            ? tr(
+                `${scanSku} +1 logged as UNPLANNED SKU quarantine`,
+                `${scanLabel} +1 已按未预报商品记入隔离暂存`,
+              )
+            : isExpiredLot
+              ? tr(
+                  `${scanSku} +1 flagged EXPIRED/short-shelf-life quarantine`,
+                  `${scanLabel} +1 效期不足/过期，已标记转入隔离上架`,
+                )
+              : overAdded > 0
+                ? tr(
+                    `${scanSku} +1 routed to over-receipt quarantine`,
+                    `${scanLabel} +1 已记入柔性超收暂存`,
+                  )
+                : `${scanLabel} +1`,
       );
       await loadOrder(order.id);
     } catch {
       setLastStatus('warn');
-      setLastMsg(tr(`${hit.product.sku} scan failed — check notice`, `${hit.product.sku} 收货未成功，请查看提示`));
+      setLastMsg(tr(`${scanSku} scan failed — check notice`, `${scanSku} 收货未成功，请查看提示`));
     } finally {
       busyRef.current = false;
       scanRef.current?.focus();
@@ -175,6 +221,8 @@ const ReceivingWorkbench: React.FC = () => {
         qty: 1,
         serialNos: [sn],
         allowOverReceipt,
+        ...(lotNoInput.trim() ? { lotNo: lotNoInput.trim() } : {}),
+        ...(expiryDateInput.trim() ? { expiryDate: expiryDateInput.trim() } : {}),
       });
       setLastStatus('ok');
       setLastMsg(`${snTarget.product.sku} +1 (SN: ${sn})`);
@@ -215,11 +263,17 @@ const ReceivingWorkbench: React.FC = () => {
     }
   };
 
-  const totalExpected = order?.items.reduce((s, i) => s + i.expectedQty, 0) ?? 0;
+  const isBlindMasked = Boolean(order?.items.some((i) => i.expectedQty === null));
+  const totalExpected = order?.items.reduce((s, i) => s + (i.expectedQty ?? 0), 0) ?? 0;
   const totalReceived = order?.items.reduce((s, i) => s + i.receivedQty, 0) ?? 0;
   const totalOverReceived = order?.items.reduce((s, i) => s + (i.overReceivedQty ?? 0), 0) ?? 0;
+  const totalDamaged = order?.items.reduce((s, i) => s + (i.damagedQty ?? 0), 0) ?? 0;
+  const totalCounted = totalReceived + totalOverReceived + totalDamaged;
   const allReceived =
-    !!order && order.items.length > 0 && order.items.every((i) => i.receivedQty >= i.expectedQty);
+    !!order &&
+    !isBlindMasked &&
+    order.items.length > 0 &&
+    order.items.every((i) => i.receivedQty >= (i.expectedQty ?? 0));
 
   const alertType: Record<string, 'success' | 'error' | 'warning'> = {
     ok: 'success',
@@ -258,25 +312,44 @@ const ReceivingWorkbench: React.FC = () => {
       width: 78,
       align: 'right',
       mono: true,
-      render: (r) => <span className="v4-mono text-v4-ink">{r.expectedQty}</span>,
+      render: (r) => (
+        <span className="v4-mono text-v4-ink">
+          {r.expectedQty === null ? tr('Blind', '盲收') : r.expectedQty}
+        </span>
+      ),
     },
     {
       key: 'receivedQty',
-      title: tr('Received', '已收'),
-      width: 78,
+      title: tr('Good', '良品'),
+      width: 72,
       align: 'right',
       mono: true,
       render: (r) => <span className="v4-mono font-bold text-v4-primary">{r.receivedQty}</span>,
     },
     {
+      key: 'damagedQty',
+      title: tr('Damaged', '破损'),
+      width: 72,
+      align: 'right',
+      mono: true,
+      render: (r) =>
+        (r.damagedQty ?? 0) > 0 ? (
+          <Tag color="red" className="v4-mono font-semibold">
+            {r.damagedQty}
+          </Tag>
+        ) : (
+          <span className="v4-mono text-v4-muted">0</span>
+        ),
+    },
+    {
       key: 'overReceivedQty',
-      title: tr('Over-Quarantine', '超收暂存'),
-      width: 96,
+      title: tr('Over/Unplanned', '超收/未预报'),
+      width: 108,
       align: 'right',
       mono: true,
       render: (r) =>
         (r.overReceivedQty ?? 0) > 0 ? (
-          <Tag color="orange" className="v4-mono font-semibold">
+          <Tag color={r.isUnplanned ? 'purple' : 'orange'} className="v4-mono font-semibold">
             +{r.overReceivedQty}
           </Tag>
         ) : (
@@ -287,20 +360,27 @@ const ReceivingWorkbench: React.FC = () => {
       key: 'progress',
       title: tr('Progress', '进度'),
       width: 145,
-      render: (r) => (
-        <Progress
-          percent={r.expectedQty ? Math.round((r.receivedQty / r.expectedQty) * 100) : 0}
-          size="small"
-          status={r.receivedQty >= r.expectedQty ? 'success' : 'active'}
-        />
-      ),
+      render: (r) =>
+        r.expectedQty === null ? (
+          <Tag color="blue">{tr('Blind Count', '盲盘中')}</Tag>
+        ) : (
+          <Progress
+            percent={r.expectedQty ? Math.round((r.receivedQty / r.expectedQty) * 100) : 0}
+            size="small"
+            status={r.receivedQty >= r.expectedQty ? 'success' : 'active'}
+          />
+        ),
     },
     {
       key: 'status',
       title: tr('Status', '状态'),
       width: 105,
       render: (r) =>
-        r.receivedQty >= r.expectedQty ? (
+        r.isUnplanned ? (
+          <V4StatusPill label={tr('Unplanned', '未预报')} tone="amber" />
+        ) : r.expectedQty === null ? (
+          <V4StatusPill label={tr('Counting', '盲盘中')} tone="primary" />
+        ) : r.receivedQty >= r.expectedQty ? (
           <V4StatusPill label={tr('Complete', '已收齐')} tone="green" />
         ) : (
           <V4StatusPill label={tr('Pending', '待收')} tone="primary" />
@@ -365,7 +445,35 @@ const ReceivingWorkbench: React.FC = () => {
               />
             </div>
 
-            <div className="mb-3 flex items-center justify-between rounded-[12px] bg-v4-elevated border border-v4-border px-3 py-2">
+            {isBlindMasked && (
+              <Alert
+                className="mb-3"
+                type="info"
+                showIcon
+                message={tr('Blind Receiving Active', '盲收模式已开启')}
+                description={tr(
+                  'Expected quantities are hidden from operators; scan actual physical counts.',
+                  '系统已对操作员隐藏预期数量，请按现场实物逐件盲盘。',
+                )}
+              />
+            )}
+
+            <div className="mb-3">
+              <div className="mb-1 text-[11px] font-medium text-v4-muted">
+                {tr('Item Condition', '扫码货况')}
+              </div>
+              <Segmented
+                block
+                value={condition}
+                onChange={(v) => setCondition(v as 'GOOD' | 'DAMAGED')}
+                options={[
+                  { value: 'GOOD', label: tr('Good (良品)', '良品 (GOOD)') },
+                  { value: 'DAMAGED', label: tr('Damaged (破损隔离)', '破损隔离 (DAMAGED)') },
+                ]}
+              />
+            </div>
+
+            <div className="mb-2 flex items-center justify-between rounded-[12px] bg-v4-elevated border border-v4-border px-3 py-2">
               <div className="pr-2">
                 <div className="text-[12px] font-medium text-v4-heading">
                   {tr('Flexible Over-Receipt Quarantine', '柔性超收暂存模式')}
@@ -378,6 +486,49 @@ const ReceivingWorkbench: React.FC = () => {
                 </div>
               </div>
               <Switch checked={allowOverReceipt} onChange={setAllowOverReceipt} />
+            </div>
+
+            <div className="mb-3 flex items-center justify-between rounded-[12px] bg-v4-elevated border border-v4-border px-3 py-2">
+              <div className="pr-2">
+                <div className="text-[12px] font-medium text-v4-heading">
+                  {tr('Allow Unplanned Shipper SKU', '允许扫入未预报 SKU')}
+                </div>
+                <div className="text-[11px] text-v4-muted">
+                  {tr(
+                    'Accept same-customer SKU not listed on ASN into quarantine & open discrepancy',
+                    '允许扫描同货主未在预报单内的 SKU，自动隔离暂存并立案差异单',
+                  )}
+                </div>
+              </div>
+              <Switch checked={allowUnplanned} onChange={setAllowUnplanned} />
+            </div>
+
+            <div className="mb-3 grid grid-cols-2 gap-2">
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-v4-muted">
+                  {tr('Lot / Batch No (optional)', '批次号 Lot No（选填/批次品必填）')}
+                </div>
+                <Input
+                  value={lotNoInput}
+                  onChange={(e) => setLotNoInput(e.target.value)}
+                  placeholder="LOT-2026-01"
+                  allowClear
+                  disabled={!order || !canReceive}
+                  className="v4-mono"
+                />
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-v4-muted">
+                  {tr('Expiry Date (optional)', '效期 Expiry Date（选填/效期品必填）')}
+                </div>
+                <Input
+                  type="date"
+                  value={expiryDateInput}
+                  onChange={(e) => setExpiryDateInput(e.target.value)}
+                  disabled={!order || !canReceive}
+                  className="v4-mono"
+                />
+              </div>
             </div>
 
             <Input
@@ -426,7 +577,7 @@ const ReceivingWorkbench: React.FC = () => {
               <div className="rounded-[16px] bg-v4-elevated border border-v4-border px-4 py-3 text-center">
                 <div className="text-[11px] font-medium text-v4-muted">{tr('Expected Units', '预期件数')}</div>
                 <div className="mt-1 v4-mono text-[26px] font-bold text-v4-heading leading-tight">
-                  {totalExpected}
+                  {isBlindMasked ? '—' : totalExpected}
                 </div>
               </div>
               {totalOverReceived > 0 && (
@@ -451,7 +602,8 @@ const ReceivingWorkbench: React.FC = () => {
             )}
 
             {order &&
-            totalReceived > 0 &&
+            totalCounted > 0 &&
+            !isBlindMasked &&
             totalReceived < totalExpected &&
             order.status === 'RECEIVING' &&
             canReceive ? (
@@ -482,7 +634,7 @@ const ReceivingWorkbench: React.FC = () => {
                 size="large"
                 icon={<SaveOutlined />}
                 loading={completing}
-                disabled={!order || totalReceived <= 0 || !canReceive || order.status !== 'RECEIVING'}
+                disabled={!order || totalCounted <= 0 || !canReceive || order.status !== 'RECEIVING'}
                 onClick={handleComplete}
                 style={{ height: 46 }}
               >
@@ -500,6 +652,16 @@ const ReceivingWorkbench: React.FC = () => {
             {!canReceive && (
               <div className="mt-2.5 text-center text-[11.5px] text-v4-muted">
                 {tr('Your role does not have receiving permission', '当前角色无收货权限')}
+              </div>
+            )}
+            {order && (
+              <div className="mt-4 border-t border-v4-border pt-4">
+                <EvidenceUploader
+                  warehouseId={order.warehouseId}
+                  customerId={order.customerId}
+                  entityType="RECEIVING_ORDER"
+                  entityId={order.id}
+                />
               </div>
             )}
           </V4Card>

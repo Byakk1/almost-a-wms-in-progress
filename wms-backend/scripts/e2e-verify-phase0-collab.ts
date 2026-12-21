@@ -40,7 +40,7 @@ async function wipe(prisma: PrismaService) {
   const whIds = whs.map((w) => w.id);
 
   const cust = await prisma.customer.findUnique({ where: { code: CUST_CODE }, select: { id: true } });
-  const prod = await prisma.product.findUnique({ where: { sku: SKU_CODE }, select: { id: true } });
+  const prod = await prisma.product.findFirst({ where: { sku: SKU_CODE }, select: { id: true } });
 
   if (whIds.length) {
     await prisma.dockAppointment.deleteMany({ where: { warehouseId: { in: whIds } } });
@@ -383,7 +383,7 @@ async function main() {
       data: { customerId: cust.id, rateCardId: rc.id, priority: 100, discountRatio: 1.0 },
     });
     const existingGlobalFuel = await prisma.surcharge.findUnique({
-      where: { code: 'FUEL' },
+      where: { code_customerScope: { code: 'FUEL', customerScope: '' } },
       select: { code: true, calcType: true, isActive: true },
     });
     const useExistingGlobalFuel = Boolean(
@@ -470,7 +470,7 @@ async function main() {
       );
       // Now deactivate our extra synthetic surcharge so only global FUEL remains pending
       await prisma.surcharge.update({
-        where: { code: SURCHARGE_CODE },
+        where: { code_customerScope: { code: SURCHARGE_CODE, customerScope: '' } },
         data: { isActive: false },
       });
     }

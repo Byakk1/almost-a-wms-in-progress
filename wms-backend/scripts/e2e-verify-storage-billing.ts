@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -66,7 +66,7 @@ async function wipe(prisma: PrismaService, custIds: string[]) {
   await prisma.user.deleteMany({ where: { email: { in: Object.values(EMAILS) } } });
   await prisma.customerBill.deleteMany({ where: { customerId: { in: custIds } } });
   await prisma.customerTransaction.deleteMany({ where: { customerId: { in: custIds } } });
-  await prisma.inventoryTransaction.deleteMany({ where: { customerId: { in: custIds } } });
+  await deleteInventoryTransactionsForTest(prisma, { customerId: { in: custIds } });
   await prisma.inventory.deleteMany({ where: { customerId: { in: custIds } } });
   await prisma.putawayTask.deleteMany({ where: { receivingOrderId: { in: receiptIds } } });
   await prisma.receivingItem.deleteMany({ where: { receivingOrderId: { in: receiptIds } } });
@@ -95,15 +95,15 @@ async function main() {
   });
   // 100 × 50 × 40 cm = 0.2 CBM per unit.
   const product = await prisma.product.upsert({
-    where: { sku: SKU }, update: { customerId: cust.id, length: 100, width: 50, height: 40 },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } }, update: { customerId: cust.id, length: 100, width: 50, height: 40 },
     create: { sku: SKU, name: 'Storage E2E Product', customerId: cust.id, length: 100, width: 50, height: 40 },
   });
   const noDim = await prisma.product.upsert({
-    where: { sku: SKU_NODIM }, update: { customerId: cust.id },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU_NODIM } }, update: { customerId: cust.id },
     create: { sku: SKU_NODIM, name: 'Storage E2E Product without dimensions', customerId: cust.id },
   });
   const mkLoc = (code: string) => prisma.location.upsert({
-    where: { code }, update: { warehouseId: wh.id, status: 'EMPTY' },
+    where: { warehouseId_code: { warehouseId: wh.id, code: code } }, update: { warehouseId: wh.id, status: 'EMPTY' },
     create: { code, warehouseId: wh.id, zone: 'E2E', status: 'EMPTY' },
   });
   const L1 = await mkLoc(LOC);

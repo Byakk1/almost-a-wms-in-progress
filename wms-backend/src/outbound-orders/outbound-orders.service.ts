@@ -858,6 +858,11 @@ export class OutboundOrdersService {
       const todayStartUtc = new Date(Date.UTC(allocNow.getUTCFullYear(), allocNow.getUTCMonth(), allocNow.getUTCDate()));
       for (const item of order.items) {
         let remaining = item.requiredQty;
+        const minShelfLifeDays = Math.max(
+          0,
+          Number((item.product as { minShelfLifeDays?: number | null })?.minShelfLifeDays ?? 0),
+        );
+        const minExpiryUtc = new Date(todayStartUtc.getTime() + minShelfLifeDays * 86_400_000);
 
         const candidates = await tx.inventory.findMany({
           where: {
@@ -866,7 +871,7 @@ export class OutboundOrdersService {
             productId: item.productId,
             inventoryStatus: 'QUALIFIED',
             availableQty: { gt: 0 },
-            OR: [{ expiryDate: null }, { expiryDate: { gte: todayStartUtc } }],
+            OR: [{ expiryDate: null }, { expiryDate: { gte: minExpiryUtc } }],
           },
           orderBy: [
             { expiryDate: { sort: 'asc', nulls: 'last' } },
@@ -942,14 +947,16 @@ export class OutboundOrdersService {
               productId: item.productId,
               inventoryStatus: 'QUALIFIED',
               availableQty: { gt: 0 },
-              OR: [{ expiryDate: null }, { expiryDate: { gte: todayStartUtc } }],
+              OR: [{ expiryDate: null }, { expiryDate: { gte: minExpiryUtc } }],
             },
             _sum: { availableQty: true },
           });
           const allocatedSoFar = item.requiredQty - remaining;
           const totalAvailable = allocatedSoFar + (liveAgg._sum.availableQty ?? 0);
+          const shelfLifeHint =
+            minShelfLifeDays > 0 ? `（含最小剩余效期 ≥ ${minShelfLifeDays} 天约束）` : '';
           throw new BadRequestException(
-            `SKU ${item.product.sku} 可用库存不足：需 ${item.requiredQty}，可用 ${totalAvailable}`,
+            `SKU ${item.product.sku} 可用库存不足${shelfLifeHint}：需 ${item.requiredQty}，可用 ${totalAvailable}`,
           );
         }
       }
@@ -1605,6 +1612,7 @@ export class OutboundOrdersService {
               refType: 'OUTBOUND_ORDER',
               refId: order.id,
               refNo: order.orderNo,
+              sourceKey: `SHIP:${alloc.id}`,
               reason: `出库发货(total) 出库单 ${order.orderNo}`,
             },
             tx,

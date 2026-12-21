@@ -1,7 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { resolveOperator } from './actor-context';
 import { scopedWarehouseId, assertWarehouseAccess } from './warehouse-scope';
+import { isUniqueViolation } from './doc-no';
+import { StaleStateException } from './stale-state.exception';
 
 export interface CreateInventoryTxDto {
   warehouseId: string;
@@ -16,6 +18,8 @@ export interface CreateInventoryTxDto {
   refType?: string;
   refId?: string;
   refNo?: string;
+  /** S1-T3: Optional one-shot idempotency key (e.g. PUTAWAY:<taskId>, SHIP:<allocId>, DISC:<id>:<decision>). */
+  sourceKey?: string;
   reason?: string;
   operatorId?: string;
   operatorName?: string;
@@ -33,8 +37,25 @@ export class InventoryTransactionService {
    * current request (see actor-context.ts).
    */
   async record(data: CreateInventoryTxDto, tx?: any) {
+    if (!data.refType?.trim()) {
+      throw new BadRequestException('库存流水必须关联业务来源类型（refType）');
+    }
     const db = tx || this.prisma;
-    return db.inventoryTransaction.create({ data: { ...data, ...resolveOperator(data) } });
+    const payload = {
+      ...data,
+      ...(data.sourceKey ? { sourceKey: data.sourceKey.trim() } : {}),
+      ...resolveOperator(data),
+    };
+    try {
+      return await db.inventoryTransaction.create({ data: payload });
+    } catch (err) {
+      if (data.sourceKey && isUniqueViolation(err)) {
+        throw new StaleStateException(
+          `重复的库存流水写入已被幂等拦截（sourceKey=${data.sourceKey}），请勿重复提交`,
+        );
+      }
+      throw err;
+    }
   }
 
   /**

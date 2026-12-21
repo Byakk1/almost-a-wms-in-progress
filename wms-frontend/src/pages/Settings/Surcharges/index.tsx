@@ -42,6 +42,12 @@ interface SurchargeRow {
   effectiveFrom: string;
   effectiveTo: string | null;
   isActive: boolean;
+  customerId?: string | null;
+  customerScope?: string;
+  customer?: { id: string; code: string; name: string } | null;
+  conditionsJson?: string;
+  priority?: number;
+  perUnit?: 'ORDER' | 'PARCEL' | 'ITEM' | 'KG' | string;
 }
 
 const CALC_TONE: Record<string, V4Tone> = {
@@ -74,6 +80,11 @@ const SurchargeManage: React.FC = () => {
   const [fuelRates, setFuelRates] = useState<any[]>([]);
   const [fuelOpen, setFuelOpen] = useState(false);
   const [fuelForm] = Form.useForm();
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [simOpen, setSimOpen] = useState(false);
+  const [simOrderNo, setSimOrderNo] = useState('');
+  const [simLoading, setSimLoading] = useState(false);
+  const [simResult, setSimResult] = useState<any>(null);
   const calcType = Form.useWatch('calcType', form);
   const isPassThrough = calcType === 'PASS_THROUGH';
 
@@ -159,8 +170,27 @@ const SurchargeManage: React.FC = () => {
   useEffect(() => {
     void fetchList(page, pageSize, codeFilter, calcTypeFilter, carrierFilter, activeFilter);
     void fetchFuelRates();
+    request.get('/customers', { params: { pageSize: 200 } }).then((res: any) => {
+      setCustomers(Array.isArray(res?.data) ? res.data : []);
+    }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize, calcTypeFilter, activeFilter]);
+
+  const handleSimulateOrder = async () => {
+    if (!simOrderNo.trim()) {
+      message.warning(tr('Enter an Order No or ID', '请输入出库单号或 ID'));
+      return;
+    }
+    setSimLoading(true);
+    try {
+      const res: any = await request.post('/surcharges/simulate', { orderNo: simOrderNo.trim() });
+      setSimResult(res?.data ?? null);
+    } catch {
+      setSimResult(null);
+    } finally {
+      setSimLoading(false);
+    }
+  };
 
   const handleCreateFuelRate = async () => {
     const v = await fuelForm.validateFields();
@@ -199,13 +229,19 @@ const SurchargeManage: React.FC = () => {
 
   const openCreate = () => {
     form.resetFields();
-    form.setFieldsValue({ taxable: true, appliesTo: 'ALL' });
+    form.setFieldsValue({ taxable: true, appliesTo: 'ALL', perUnit: 'ORDER', priority: 100 });
     setEditing(null);
     setOpen(true);
   };
 
   const openEdit = (row: SurchargeRow) => {
     form.resetFields();
+    let parsedCond: Record<string, any> = {};
+    try {
+      parsedCond = row.conditionsJson ? JSON.parse(row.conditionsJson) : {};
+    } catch {
+      parsedCond = {};
+    }
     form.setFieldsValue({
       code: row.code,
       calcType: row.calcType,
@@ -217,6 +253,19 @@ const SurchargeManage: React.FC = () => {
       effectiveTo: row.effectiveTo ? dayjs(row.effectiveTo) : undefined,
       note: row.note ?? undefined,
       isActive: row.isActive,
+      customerId: row.customerId ?? undefined,
+      perUnit: row.perUnit ?? 'ORDER',
+      priority: row.priority ?? 100,
+      cond_minLongestSideCm: parsedCond.minLongestSideCm,
+      cond_minGirthCm: parsedCond.minGirthCm,
+      cond_minBillableKg: parsedCond.minBillableKg,
+      cond_hazmat: Boolean(parsedCond.hazmat),
+      cond_battery: Boolean(parsedCond.battery),
+      cond_residential: Boolean(parsedCond.residential),
+      cond_oda: Boolean(parsedCond.oda),
+      cond_weekdays: parsedCond.weekdays ?? [],
+      cond_dateFrom: parsedCond.dateFrom ? dayjs(parsedCond.dateFrom) : undefined,
+      cond_dateTo: parsedCond.dateTo ? dayjs(parsedCond.dateTo) : undefined,
     });
     setEditing(row);
     setOpen(true);
@@ -228,6 +277,18 @@ const SurchargeManage: React.FC = () => {
       setSaving(true);
       const value = v.calcType === 'PASS_THROUGH' ? null : v.value;
       const day = (d: any) => (d ? d.format('YYYY-MM-DD') : undefined);
+      const conditions: Record<string, unknown> = {};
+      if (v.cond_minLongestSideCm != null) conditions.minLongestSideCm = Number(v.cond_minLongestSideCm);
+      if (v.cond_minGirthCm != null) conditions.minGirthCm = Number(v.cond_minGirthCm);
+      if (v.cond_minBillableKg != null) conditions.minBillableKg = Number(v.cond_minBillableKg);
+      if (v.cond_hazmat) conditions.hazmat = true;
+      if (v.cond_battery) conditions.battery = true;
+      if (v.cond_residential) conditions.residential = true;
+      if (v.cond_oda) conditions.oda = true;
+      if (Array.isArray(v.cond_weekdays) && v.cond_weekdays.length > 0) conditions.weekdays = v.cond_weekdays;
+      if (v.cond_dateFrom) conditions.dateFrom = day(v.cond_dateFrom);
+      if (v.cond_dateTo) conditions.dateTo = day(v.cond_dateTo);
+
       if (editing) {
         await request.put(`/surcharges/${editing.id}`, {
           name: v.name,
@@ -238,6 +299,9 @@ const SurchargeManage: React.FC = () => {
           effectiveTo: v.effectiveTo ? day(v.effectiveTo) : null,
           note: v.note ?? null,
           isActive: v.isActive,
+          perUnit: v.perUnit ?? 'ORDER',
+          priority: v.priority ?? 100,
+          conditions,
         });
         message.success(tr('Surcharge updated', '附加费已更新'));
       } else {
@@ -252,6 +316,10 @@ const SurchargeManage: React.FC = () => {
           effectiveFrom: day(v.effectiveFrom),
           effectiveTo: day(v.effectiveTo),
           note: v.note ?? undefined,
+          customerId: v.customerId ?? undefined,
+          perUnit: v.perUnit ?? 'ORDER',
+          priority: v.priority ?? 100,
+          conditions,
         });
         message.success(tr('Surcharge created', '附加费已创建'));
       }
@@ -268,6 +336,17 @@ const SurchargeManage: React.FC = () => {
 
   const columns: V4Column<SurchargeRow>[] = [
     { key: 'code', title: tr('Code', '代码'), dataIndex: 'code', width: 130, mono: true },
+    {
+      key: 'scope',
+      title: tr('Scope', '生效范围'),
+      width: 130,
+      render: (r) =>
+        r.customer ? (
+          <Tag color="purple">{r.customer.code}</Tag>
+        ) : (
+          <Tag>{tr('Global', '全局公价')}</Tag>
+        ),
+    },
     { key: 'name', title: tr('Name', '名称'), dataIndex: 'name', width: 165 },
     {
       key: 'calcType',
@@ -314,9 +393,9 @@ const SurchargeManage: React.FC = () => {
     },
     {
       key: 'appliesTo',
-      title: tr('Applies To', '适用'),
-      width: 105,
-      render: (r) => appliesLabel(r.appliesTo),
+      title: tr('Applies / Unit', '适用 / 计费单位'),
+      width: 135,
+      render: (r) => `${appliesLabel(r.appliesTo)} · ${r.perUnit || 'ORDER'}`,
     },
     {
       key: 'effectiveFrom',
@@ -354,17 +433,22 @@ const SurchargeManage: React.FC = () => {
           '定义固定 / 按基础运费百分比 / 实报实销的附加费，按承运商与适用环节生效',
         )}
         extra={
-          canWrite && (
-            <Space>
-              <Button onClick={() => setFuelOpen(true)}>
-                {tr('+ Fuel Surcharge Rate', '+ 新增燃油费率')}
-              </Button>
-              <button type="button" onClick={openCreate} className="v4-btn-primary">
-                <IconPlus />
-                <span>{tr('Add Surcharge', '新增附加费')}</span>
-              </button>
-            </Space>
-          )
+          <Space>
+            <Button onClick={() => { setSimResult(null); setSimOpen(true); }}>
+              {tr('Simulate Order #', '订单附加费模拟')}
+            </Button>
+            {canWrite && (
+              <>
+                <Button onClick={() => setFuelOpen(true)}>
+                  {tr('+ Fuel Surcharge Rate', '+ 新增燃油费率')}
+                </Button>
+                <button type="button" onClick={openCreate} className="v4-btn-primary">
+                  <IconPlus />
+                  <span>{tr('Add Surcharge', '新增附加费')}</span>
+                </button>
+              </>
+            )}
+          </Space>
         }
       />
 
@@ -630,6 +714,81 @@ const SurchargeManage: React.FC = () => {
               <Switch />
             </Form.Item>
           )}
+          {!editing && (
+            <Form.Item
+              name="customerId"
+              label={tr('Customer Override (Optional)', '客户专属覆盖（留空 = 全局公价）')}
+              extra={tr('Same code as a global rule overrides the global rule for this customer; set value=0 to exempt', '可与全局规则同 code，激活时覆盖该客户公价；金额填 0 即豁免')}
+            >
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                placeholder={tr('Global default (all customers)', '全局默认（全部客户）')}
+                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+              />
+            </Form.Item>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item name="perUnit" label={tr('Charge Unit', '计费单位')}>
+              <Select
+                options={[
+                  { value: 'ORDER', label: 'ORDER (按单)' },
+                  { value: 'PARCEL', label: 'PARCEL (按包裹/箱)' },
+                  { value: 'ITEM', label: 'ITEM (按件)' },
+                  { value: 'KG', label: 'KG (按计费重)' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="priority" label={tr('Priority', '优先级')}>
+              <InputNumber className="w-full" />
+            </Form.Item>
+          </div>
+          <div className="mb-3 rounded-[10px] border border-v4-border bg-v4-elevated p-3">
+            <div className="mb-2 text-[12px] font-semibold text-v4-heading">
+              {tr('Trigger Conditions (Optional — leave blank for unconditional)', '触发条件构造器（选填，留空则无条件触发）')}
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <Form.Item name="cond_minLongestSideCm" label={tr('Min Longest (cm)', '最长边 ≥ cm')} className="mb-2">
+                <InputNumber min={0} className="w-full" placeholder="120" />
+              </Form.Item>
+              <Form.Item name="cond_minGirthCm" label={tr('Min Girth (cm)', '围长 ≥ cm')} className="mb-2">
+                <InputNumber min={0} className="w-full" placeholder="260" />
+              </Form.Item>
+              <Form.Item name="cond_minBillableKg" label={tr('Min Weight (kg)', '计费重 ≥ kg')} className="mb-2">
+                <InputNumber min={0} className="w-full" placeholder="23" />
+              </Form.Item>
+            </div>
+            <div className="grid grid-cols-4 gap-2 mb-2">
+              <Form.Item name="cond_hazmat" label={tr('Hazmat', '危险品')} valuePropName="checked" className="mb-0"><Switch size="small" /></Form.Item>
+              <Form.Item name="cond_battery" label={tr('Battery', '带电')} valuePropName="checked" className="mb-0"><Switch size="small" /></Form.Item>
+              <Form.Item name="cond_residential" label={tr('Residential', '住宅地址')} valuePropName="checked" className="mb-0"><Switch size="small" /></Form.Item>
+              <Form.Item name="cond_oda" label={tr('ODA', '偏远地区')} valuePropName="checked" className="mb-0"><Switch size="small" /></Form.Item>
+            </div>
+            <Form.Item name="cond_weekdays" label={tr('Ship Weekdays (Warehouse TZ)', '发货星期（按仓库时区）')} className="mb-2">
+              <Select
+                mode="multiple"
+                allowClear
+                options={[
+                  { value: 0, label: 'Sun (周日)' },
+                  { value: 1, label: 'Mon (周一)' },
+                  { value: 2, label: 'Tue (周二)' },
+                  { value: 3, label: 'Wed (周三)' },
+                  { value: 4, label: 'Thu (周四)' },
+                  { value: 5, label: 'Fri (周五)' },
+                  { value: 6, label: 'Sat (周六)' },
+                ]}
+              />
+            </Form.Item>
+            <div className="grid grid-cols-2 gap-2">
+              <Form.Item name="cond_dateFrom" label={tr('Peak Date From (incl.)', '旺季起（含）')} className="mb-0">
+                <DatePicker className="w-full" />
+              </Form.Item>
+              <Form.Item name="cond_dateTo" label={tr('Peak Date To (excl.)', '旺季止（不含）')} className="mb-0">
+                <DatePicker className="w-full" />
+              </Form.Item>
+            </div>
+          </div>
           <Form.Item name="note" label={tr('Notes', '备注')}>
             <Input.TextArea rows={2} />
           </Form.Item>
@@ -693,6 +852,57 @@ const SurchargeManage: React.FC = () => {
           </Form.Item>
           <Form.Item name="note" label={tr('Note', '备注')}><Input /></Form.Item>
         </Form>
+      </Modal>
+      <Modal
+        title={tr('Simulate Surcharge Rules on Order', '出库单附加费规则试算模拟')}
+        open={simOpen}
+        onCancel={() => setSimOpen(false)}
+        footer={null}
+        width={680}
+      >
+        <div className="space-y-4">
+          <Space.Compact className="w-full">
+            <Input
+              value={simOrderNo}
+              onChange={(e) => setSimOrderNo(e.target.value)}
+              onPressEnter={() => void handleSimulateOrder()}
+              placeholder={tr('Enter Outbound Order No (e.g. OUT-261221-0001)', '输入出库单号或 ID，例如 OUT-261221-0001')}
+              className="v4-mono"
+            />
+            <Button type="primary" loading={simLoading} onClick={() => void handleSimulateOrder()}>
+              {tr('Simulate', '模拟计算')}
+            </Button>
+          </Space.Compact>
+          {simResult && (
+            <div className="space-y-3">
+              {simResult.warnings?.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={tr('Missing Dimension / Audit Warnings', '缺尺寸 / 计费核查告警')}
+                  description={simResult.warnings.join('；')}
+                />
+              )}
+              <Table<any>
+                rowKey="id"
+                size="small"
+                pagination={false}
+                dataSource={simResult.matched ?? []}
+                columns={[
+                  { title: tr('Code', '代码'), dataIndex: 'code', width: 120, render: (v) => <span className="v4-mono font-bold">{v}</span> },
+                  { title: tr('Scope', '范围'), dataIndex: 'scope', width: 95, render: (v) => <Tag color={v === 'CUSTOMER' ? 'purple' : 'default'}>{v}</Tag> },
+                  { title: tr('Unit', '单位'), dataIndex: 'perUnit', width: 85 },
+                  { title: tr('Est. Value', '预估金额'), dataIndex: 'estimatedValue', width: 105, render: (v) => (v != null ? Number(v).toFixed(2) : 'PASS_THROUGH') },
+                  {
+                    title: tr('Matched Conditions', '命中条件'),
+                    dataIndex: 'matchedConditions',
+                    render: (arr: string[]) => (arr ?? []).join(', '),
+                  },
+                ]}
+              />
+            </div>
+          )}
+        </div>
       </Modal>
     </div>
   );

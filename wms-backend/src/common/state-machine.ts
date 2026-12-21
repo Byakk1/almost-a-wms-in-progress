@@ -315,6 +315,17 @@ export const CARRIER_BILL_IMPORT_TRANSITIONS: TransitionMap<string> = {
   CLOSED:     [], // terminal
 };
 
+// ─── S2-T2: ASN Receiving Discrepancy State Machine ─────────────────
+
+export const RECEIVING_DISCREPANCY_TRANSITIONS: TransitionMap<string> = {
+  OPEN:             ['WAITING_CUSTOMER', 'APPROVED', 'REJECTED', 'RESOLVED', 'CLOSED'],
+  WAITING_CUSTOMER: ['APPROVED', 'REJECTED', 'CLOSED'],
+  APPROVED:         ['RESOLVED', 'CLOSED'],
+  REJECTED:         ['RESOLVED', 'CLOSED'],
+  RESOLVED:         ['CLOSED'],
+  CLOSED:           [], // terminal
+};
+
 // ─── Status labels (operator-facing messages) ───────────────────────
 // Same wording as the status tags on the frontend list pages.
 
@@ -411,6 +422,14 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
     UPLOADED: '已导入待核销',
     RECONCILED: '已核销待关账',
     CLOSED: '已核销关账',
+  }],
+  [RECEIVING_DISCREPANCY_TRANSITIONS, {
+    OPEN: '待处理',
+    WAITING_CUSTOMER: '待货主确认',
+    APPROVED: '货主已确认',
+    REJECTED: '货主已驳回',
+    RESOLVED: '已执行处置',
+    CLOSED: '已关闭',
   }],
 ]);
 

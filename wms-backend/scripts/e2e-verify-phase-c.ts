@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -98,15 +98,13 @@ async function wipe(prisma: PrismaService) {
   const cardIds = cards.map((c) => c.id);
 
   if (whIds.length || cust || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(whIds.length ? [{ warehouseId: { in: whIds } }] : []),
           ...(cust ? [{ customerId: cust.id }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
 
   if (manIds.length) {

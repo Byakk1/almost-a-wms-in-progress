@@ -51,6 +51,16 @@ export class ErpConnectorsController {
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('apps/:id/push-inventory')
+  async pushInventory(
+    @Param('id') id: string,
+    @Body() body: { fullSync?: boolean },
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.pushShopifyInventory(id, { fullSync: Boolean(body?.fullSync), actor: req.user }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Post('shopify/orders/:orderId/push-fulfillment')
   async pushFulfillment(@Param('orderId') orderId: string, @Req() req: { user: Actor }) {
     return ok(await this.svc.pushShopifyFulfillment(orderId, req.user));

@@ -26,13 +26,15 @@ import {
   type V4Tone,
 } from '../../../components/v4';
 
-type TabKey = 'webhooks' | 'outbox' | 'erpApps' | 'skuMappings' | 'wcs';
+type TabKey = 'webhooks' | 'outbox' | 'deliveries' | 'jobs' | 'erpApps' | 'skuMappings' | 'wcs';
 
 const IntegrationsPage: React.FC = () => {
   const { tr } = useI18n();
   const [activeTab, setActiveTab] = useState<TabKey>('webhooks');
   const [webhooks, setWebhooks] = useState<any[]>([]);
   const [outbox, setOutbox] = useState<any[]>([]);
+  const [deliveries, setDeliveries] = useState<any[]>([]);
+  const [jobsHealth, setJobsHealth] = useState<{ jobs: any[]; recentRuns: any[]; deliveryQueue?: any }>({ jobs: [], recentRuns: [] });
   const [erpApps, setErpApps] = useState<any[]>([]);
   const [skuMappings, setSkuMappings] = useState<any[]>([]);
   const [wcsTasks, setWcsTasks] = useState<any[]>([]);
@@ -53,9 +55,11 @@ const IntegrationsPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [wh, ob, apps, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
+      const [wh, ob, deliv, jobsRes, apps, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
         request.get('/integrations/webhooks'),
         request.get('/integrations/outbox', { params: { pageSize: 50 } }),
+        request.get('/integrations/deliveries', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
+        request.get('/integrations/jobs').catch(() => ({ data: { jobs: [], recentRuns: [] } })),
         request.get('/erp-connectors/apps').catch(() => ({ data: [] })),
         request.get('/erp-connectors/sku-mappings').catch(() => ({ data: [] })),
         request.get('/wcs/tasks', { params: { pageSize: 50 } }),
@@ -66,6 +70,8 @@ const IntegrationsPage: React.FC = () => {
       ]);
       setWebhooks(wh?.data ?? []);
       setOutbox(ob?.data ?? []);
+      setDeliveries(Array.isArray(deliv?.data) ? deliv.data : []);
+      setJobsHealth(jobsRes?.data ?? { jobs: [], recentRuns: [] });
       setErpApps(Array.isArray(apps?.data) ? apps.data : []);
       setSkuMappings(Array.isArray(maps?.data) ? maps.data : []);
       setWcsTasks(wcs?.data ?? []);
@@ -127,6 +133,39 @@ const IntegrationsPage: React.FC = () => {
   const handleRetryOutbox = async (id: string) => {
     await request.post(`/integrations/outbox/${id}/retry`);
     message.success(tr('Re-queued for delivery', '已重新入队'));
+    await loadAll();
+  };
+
+  const handleRetryDelivery = async (id: string) => {
+    await request.post(`/integrations/deliveries/${id}/retry`);
+    message.success(tr('Delivery re-queued', '投递任务已重新入队'));
+    await loadAll();
+  };
+
+  const handleRunJobNow = async (job: string) => {
+    const res: any = await request.post(`/integrations/jobs/${job}/run`, {});
+    const d = res?.data;
+    if (d?.acquired === false) {
+      message.warning(tr(`Job "${job}" is currently locked by another worker`, `任务 ${job} 正在被其他实例执行`));
+    } else if (d?.error) {
+      message.error(tr(`Job "${job}" failed: ${d.error}`, `任务 ${job} 执行失败：${d.error}`));
+    } else {
+      message.success(tr(`Job "${job}" completed`, `调度任务 ${job} 已执行完成`));
+    }
+    await loadAll();
+  };
+
+  const handlePushShopifyInventory = async (app: any, fullSync = false) => {
+    const res: any = await request.post(`/erp-connectors/apps/${app.id}/push-inventory`, { fullSync });
+    const d = res?.data;
+    message.success(
+      d?.skipped
+        ? tr(`Skipped (${d.reason})`, `已跳过库存回推（${d.reason}）`)
+        : tr(
+            `Pushed ${d?.pushed ?? 0} SKU(s), skipped ${d?.skippedUnmapped ?? 0}, failed ${d?.failed ?? 0}`,
+            `Shopify 库存回推完成：成功 ${d?.pushed ?? 0}，未映射跳过 ${d?.skippedUnmapped ?? 0}，失败 ${d?.failed ?? 0}`,
+          ),
+    );
     await loadAll();
   };
 
@@ -417,7 +456,9 @@ const IntegrationsPage: React.FC = () => {
             onChange={setActiveTab}
             options={[
               { value: 'webhooks', label: tr('Webhooks', 'Webhook 订阅'), count: webhooks.length },
-              { value: 'outbox', label: tr('Outbox / DLQ', 'Outbox / 死信队列'), count: outbox.length },
+              { value: 'outbox', label: tr('Outbox', 'Outbox 事件'), count: outbox.length },
+              { value: 'deliveries', label: tr('Deliveries / DLQ', '投递队列 / 死信'), count: deliveries.length },
+              { value: 'jobs', label: tr('Scheduled Jobs', '定时任务调度'), count: jobsHealth.jobs.length },
               { value: 'erpApps', label: tr('ERP & Shopify Apps', 'ERP / 店铺连接器'), count: erpApps.length },
               { value: 'skuMappings', label: tr('SKU & Bundle Map', 'SKU / 组合装映射'), count: skuMappings.length },
               { value: 'wcs', label: tr('WCS / AGV Tasks', 'WCS / AGV 设备任务'), count: wcsTasks.length },
@@ -498,6 +539,131 @@ const IntegrationsPage: React.FC = () => {
           />
         )}
 
+        {activeTab === 'deliveries' && (
+          <V4DataTable<any>
+            rowKey="id"
+            loading={loading}
+            dataSource={deliveries}
+            pagination={false}
+            columns={[
+              {
+                key: 'sub',
+                title: tr('Subscriber', '订阅方'),
+                render: (r) => (
+                  <div>
+                    <div className="font-medium text-v4-heading">{r.subscription?.name || r.subscriptionId}</div>
+                    <div className="v4-mono text-[11px] text-v4-muted truncate max-w-[220px]">{r.subscription?.url}</div>
+                  </div>
+                ),
+              },
+              {
+                key: 'event',
+                title: tr('Event', '事件类型'),
+                width: 190,
+                mono: true,
+                render: (r) => <span className="v4-mono text-[12px]">{r.outboxEvent?.eventType || '—'}</span>,
+              },
+              {
+                key: 'status',
+                title: tr('Status', '投递状态'),
+                width: 120,
+                render: (r) => (
+                  <V4StatusPill
+                    label={r.status}
+                    tone={r.status === 'DELIVERED' ? 'green' : r.status === 'DEAD_LETTER' ? 'red' : r.status === 'FAILED' ? 'amber' : 'primary'}
+                  />
+                ),
+              },
+              {
+                key: 'attempts',
+                title: tr('Attempts / HTTP', '重试 / 状态码'),
+                width: 120,
+                mono: true,
+                render: (r) => (
+                  <span className="v4-mono text-[12px]">
+                    {r.attempts}/{r.maxAttempts} {r.httpStatus ? `· ${r.httpStatus}` : ''}
+                  </span>
+                ),
+              },
+              {
+                key: 'lastError',
+                title: tr('Last Error', '最近错误'),
+                render: (r) => <span className="text-[12px] text-v4-red">{r.lastError || '—'}</span>,
+              },
+            ]}
+            rowActions={(r) =>
+              r.status === 'FAILED' || r.status === 'DEAD_LETTER'
+                ? [
+                    {
+                      key: 'retry',
+                      label: tr('Replay Delivery', '重放投递'),
+                      onClick: () => void handleRetryDelivery(r.id),
+                    },
+                  ]
+                : []
+            }
+          />
+        )}
+
+        {activeTab === 'jobs' && (
+          <V4DataTable<any>
+            rowKey="job"
+            loading={loading}
+            dataSource={jobsHealth.jobs}
+            pagination={false}
+            columns={[
+              { key: 'job', title: tr('Job Name', '调度任务'), dataIndex: 'job', width: 220, mono: true },
+              {
+                key: 'lock',
+                title: tr('Lease Lock', '租约锁状态'),
+                width: 130,
+                render: (r) => (
+                  <V4StatusPill
+                    label={r.isLocked ? tr('Running / Locked', '执行中') : tr('Idle', '空闲')}
+                    tone={r.isLocked ? 'amber' : 'green'}
+                  />
+                ),
+              },
+              {
+                key: 'lastOk',
+                title: tr('Last Result', '上次结果'),
+                width: 120,
+                render: (r) =>
+                  r.lastOk === null ? (
+                    <span className="text-v4-muted">—</span>
+                  ) : (
+                    <V4StatusPill label={r.lastOk ? 'OK' : 'ERROR'} tone={r.lastOk ? 'green' : 'red'} />
+                  ),
+              },
+              {
+                key: 'lastStartedAt',
+                title: tr('Last Run', '上次运行'),
+                width: 165,
+                mono: true,
+                render: (r) => (
+                  <span className="v4-mono text-[12px] text-v4-muted">
+                    {r.lastStartedAt ? String(r.lastStartedAt).replace('T', ' ').slice(0, 19) : '—'}
+                  </span>
+                ),
+              },
+              {
+                key: 'lastDetail',
+                title: tr('Detail', '执行摘要'),
+                render: (r) => (
+                  <span className="v4-mono text-[11.5px] text-v4-muted break-all">{r.lastDetail || '—'}</span>
+                ),
+              },
+            ]}
+            rowActions={(r) => [
+              {
+                key: 'run',
+                label: tr('Run Now', '立即运行'),
+                onClick: () => void handleRunJobNow(r.job),
+              },
+            ]}
+          />
+        )}
+
         {activeTab === 'erpApps' && (
           <div className="space-y-3">
             <Alert
@@ -521,6 +687,16 @@ const IntegrationsPage: React.FC = () => {
                         key: 'pull',
                         label: tr('Pull Orders', '立即拉单'),
                         onClick: () => void handlePullShopifyOrders(r),
+                      },
+                      {
+                        key: 'pushStock',
+                        label: tr('Push Stock (Delta)', '增量推库存'),
+                        onClick: () => void handlePushShopifyInventory(r, false),
+                      },
+                      {
+                        key: 'pushStockFull',
+                        label: tr('Push Stock (Full)', '全量推库存'),
+                        onClick: () => void handlePushShopifyInventory(r, true),
                       },
                     ]
                   : []),
@@ -646,6 +822,9 @@ const IntegrationsPage: React.FC = () => {
           <Form.Item name="webhookSecret" label={tr('Shopify Webhook Secret (for HMAC verification)', 'Shopify Webhook 签名密钥（可选）')}>
             <Input.Password placeholder="whsec / shopify webhook signing secret" />
           </Form.Item>
+          <Form.Item name="shopifyLocationId" label={tr('Shopify Location ID (for stock push)', 'Shopify Location ID（留空自动获取主仓）')}>
+            <Input placeholder="e.g. 65544149170" className="v4-mono" />
+          </Form.Item>
           <div className="flex gap-6">
             <Form.Item name="syncOrdersEnabled" label={tr('Sync Orders', '自动同步订单')} valuePropName="checked">
               <Switch />
@@ -688,6 +867,9 @@ const IntegrationsPage: React.FC = () => {
           </div>
           <Form.Item name="externalSkuCode" label={tr('External SKU / Bundle Code', '店铺 MSKU / FNSKU / 组合装编码')} rules={[{ required: true }]}>
             <Input placeholder="BUNDLE-2PACK-001" />
+          </Form.Item>
+          <Form.Item name="externalInventoryItemId" label={tr('Shopify Inventory Item ID (Optional)', 'Shopify inventory_item_id（选填，留空自动回填）')}>
+            <Input placeholder="43982174912345" className="v4-mono" />
           </Form.Item>
           <Form.Item name="productId" label={tr('Physical Warehouse Product', '映射仓内物理商品')} rules={[{ required: true }]}>
             <Select

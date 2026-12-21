@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { CarriersService } from '../carriers/carriers.service';
+import { EvidenceStorageService } from '../evidence/evidence-storage.service';
 import {
   assertWarehouseAccess,
   NO_WAREHOUSE_SENTINEL,
@@ -30,6 +31,7 @@ export class PrintingService {
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
     private readonly carriers: CarriersService,
+    @Optional() private readonly evidenceStorage?: EvidenceStorageService,
   ) {}
 
   async listPrinters(includeInactive = false) {
@@ -272,12 +274,18 @@ export class PrintingService {
     let resolvedFormat: string = format;
     const latestLabel = order.labels?.[0];
 
-    if (dto.docType === 'SHIPPING_LABEL' && latestLabel && format !== 'HTML') {
+    let labelBase64: string | null = latestLabel?.contentBase64 ?? null;
+    if (!labelBase64 && latestLabel?.objectKey && this.evidenceStorage) {
+      const buf = await this.evidenceStorage.getBuffer(latestLabel.objectKey);
+      labelBase64 = buf.toString('base64');
+    }
+
+    if (dto.docType === 'SHIPPING_LABEL' && latestLabel && labelBase64 && format !== 'HTML') {
       resolvedFormat = latestLabel.format;
       payload =
         latestLabel.format === 'ZPL'
-          ? Buffer.from(latestLabel.contentBase64, 'base64').toString('utf8')
-          : latestLabel.contentBase64;
+          ? Buffer.from(labelBase64, 'base64').toString('utf8')
+          : labelBase64;
     } else if (format === 'ZPL') {
       payload = [
         '^XA',

@@ -16,7 +16,7 @@ async function main() {
   for (const wid of whIds) {
     const code = `SEED-LOC-${wid.slice(-6)}`;
     const loc = await prisma.location.upsert({
-      where: { code },
+      where: { warehouseId_code: { warehouseId: wid, code: code } },
       update: {},
       create: { code, warehouseId: wid, zone: 'SEED' },
     });

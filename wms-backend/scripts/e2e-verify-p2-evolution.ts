@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 process.env.ALLOW_LOCAL_WEBHOOKS = 'true';
 
 import { createHmac } from 'node:crypto';
@@ -89,15 +89,13 @@ async function wipe(prisma: PrismaService) {
   // OperationLog is append-only (SHA-256 hash chain); never delete rows in E2E wipe().
 
   if (wh || custIds.length || prodIds.length) {
-    await prisma.inventoryTransaction.deleteMany({
-      where: {
+    await deleteInventoryTransactionsForTest(prisma, {
         OR: [
           ...(wh ? [{ warehouseId: wh.id }] : []),
           ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
           ...(prodIds.length ? [{ productId: { in: prodIds } }] : []),
         ],
-      },
-    });
+      });
   }
   if (orderIds.length) {
     const items = await prisma.outboundItem.findMany({ where: { outboundOrderId: { in: orderIds } }, select: { id: true } });

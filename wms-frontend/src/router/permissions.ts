@@ -38,8 +38,10 @@ export const routePermissions: Record<string, Role[]> = {
   // 入库
   '/inbound/receiving': OPS_CS, // receiving-orders.controller
   '/inbound/receiving/add': OPS,
+  '/inbound/discrepancies': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE'], // receiving-discrepancies.controller
   '/inbound/putaway': OPS, // putaway-tasks
   '/inbound/putaway/diff': OPS_CS, // putaway-tasks/diffs (P1-02)
+  '/inbound/putaway/rules': ADMIN, // putaway-rules CRUD (S3-T3)
   // 出库
   '/outbound/picking': OPS_CS, // outbound-orders.controller (list)
   '/outbound/wave': OPS_CS, // waves.controller (list)
@@ -160,6 +162,7 @@ export const actionPermissions: Record<string, Role[]> = {
   'receiving.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // receiving-orders POST
   'receiving.receive': OPS, // receiving-orders/:id/arrive|check|receive|complete
   'receiving.closeException': ADMIN, // receiving-orders/:id/close-exception
+  'discrepancy.resolve': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // receiving-discrepancies/:id/request-customer|decide|resolve
   'putawayDiff.resolve': ADMIN, // putaway-tasks/diffs/:id/resolve POST (P1-02)
   'replenishment.cancel': ADMIN, // replenishment/:id/cancel POST (P2-06)
   'customer.write': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'],

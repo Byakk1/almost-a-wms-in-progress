@@ -96,6 +96,8 @@ interface Product {
   isRefrigerated?: boolean;
   hasSerialNumber?: boolean;
   isLotControlled?: boolean;
+  isExpiryControlled?: boolean;
+  minShelfLifeDays?: number | null;
   battery?: Battery | null;
   createdAt: string;
 }
@@ -226,6 +228,8 @@ const ProductManage: React.FC = () => {
       isRefrigerated: false,
       hasSerialNumber: false,
       isLotControlled: false,
+      isExpiryControlled: false,
+      minShelfLifeDays: undefined,
     });
     setEditModal({ open: true, mode: 'create' });
   };
@@ -717,6 +721,14 @@ const ProductManage: React.FC = () => {
                     <Col span={6}>
                       <Form.Item label={tr('Lot Controlled', '批次管理')} name="isLotControlled" valuePropName="checked"><Switch /></Form.Item>
                     </Col>
+                    <Col span={6}>
+                      <Form.Item label={tr('Expiry Controlled', '效期管理')} name="isExpiryControlled" valuePropName="checked"><Switch /></Form.Item>
+                    </Col>
+                    <Col span={6}>
+                      <Form.Item label={tr('Min Shelf Life (Days)', '最小剩余效期(天)')} name="minShelfLifeDays">
+                        <InputNumber min={0} max={3650} precision={0} style={{ width: '100%' }} placeholder="0" />
+                      </Form.Item>
+                    </Col>
                   </Row>
                 ),
               },
@@ -950,6 +962,11 @@ const ProductManage: React.FC = () => {
               </Descriptions.Item>
               <Descriptions.Item label={tr('Lot', '批次管理')}>
                 {detailDrawer.isLotControlled ? tr('Yes', '是') : tr('No', '否')}
+              </Descriptions.Item>
+              <Descriptions.Item label={tr('Expiry Controlled', '效期管理')}>
+                {detailDrawer.isExpiryControlled
+                  ? `${tr('Yes', '是')}${detailDrawer.minShelfLifeDays ? ` (≥ ${detailDrawer.minShelfLifeDays}d)` : ''}`
+                  : tr('No', '否')}
               </Descriptions.Item>
             </Descriptions>
             {detailDrawer.battery && (

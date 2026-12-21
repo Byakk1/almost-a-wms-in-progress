@@ -206,6 +206,11 @@ export class FbaOrdersService {
 
       for (const item of order.items) {
         let remaining = item.requiredQty;
+        const minShelfLifeDays = Math.max(
+          0,
+          Number((item.product as { minShelfLifeDays?: number | null })?.minShelfLifeDays ?? 0),
+        );
+        const minExpiryUtc = new Date(todayUtc.getTime() + minShelfLifeDays * 86_400_000);
         const candidates = await tx.inventory.findMany({
           where: {
             warehouseId: order.warehouseId,
@@ -213,7 +218,7 @@ export class FbaOrdersService {
             productId: item.productId,
             inventoryStatus: 'QUALIFIED',
             availableQty: { gt: 0 },
-            OR: [{ expiryDate: null }, { expiryDate: { gte: todayUtc } }],
+            OR: [{ expiryDate: null }, { expiryDate: { gte: minExpiryUtc } }],
           },
           orderBy: [
             { expiryDate: { sort: 'asc', nulls: 'last' } },

@@ -16,9 +16,24 @@ export class AdjustInventoryDto {
 
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
+  warehouseId?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  customerId?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  productId?: string;
+
+  @IsOptional()
+  @IsString()
   batchNo?: string;
 
-  @ValidateIf((o) => !o.inventoryId)
+  @ValidateIf((o) => !o.inventoryId && !o.productId)
   @IsString()
   @IsNotEmpty()
   sku?: string;

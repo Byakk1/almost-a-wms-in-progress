@@ -47,6 +47,12 @@ export class InventoryController {
     return ok(await this.inventoryService.expiring(Number(days ?? 30)));
   }
 
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'FINANCE')
+  @Get('reconcile')
+  async reconcile(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.inventoryService.reconcile(warehouseId));
+  }
+
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
   @Post('adjust')
   async adjust(@Body() body: AdjustInventoryDto) {

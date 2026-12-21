@@ -25,3 +25,19 @@ if (testUrl) {
     '[TEST-DB-GUARD] DATABASE_URL_TEST is required for E2E scripts. Set DATABASE_URL_TEST in wms-backend/.env (or pass ALLOW_SHARED_DB_E2E=1 for temporary pre-cutover verification).',
   );
 }
+
+/**
+ * S1-T3: Test-only ledger cleanup helper.
+ * Opens a transaction with `SET LOCAL cherry.allow_ledger_delete = 'on'` so the
+ * append-only BEFORE DELETE trigger on InventoryTransaction permits E2E test teardown
+ * without weakening normal runtime or production immutability.
+ */
+export async function deleteInventoryTransactionsForTest(
+  prisma: { $transaction: (fn: (tx: any) => Promise<any>) => Promise<any> },
+  where: Record<string, unknown>,
+): Promise<{ count: number }> {
+  return prisma.$transaction(async (tx: any) => {
+    await tx.$executeRaw`SELECT set_config('cherry.allow_ledger_delete', 'on', true)`;
+    return tx.inventoryTransaction.deleteMany({ where });
+  });
+}

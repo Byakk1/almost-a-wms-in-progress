@@ -18,6 +18,8 @@ const ReceivingList = lazy(() => import('../pages/Inbound'));
 const ReceivingWorkbench = lazy(() => import('../pages/Inbound/Receiving'));
 const PutawayWorkbench = lazy(() => import('../pages/Inbound/Putaway'));
 const PutawayDiff = lazy(() => import('../pages/Inbound/PutawayDiff'));
+const PutawayRulesPage = lazy(() => import('../pages/Inbound/PutawayRules'));
+const ReceivingDiscrepanciesPage = lazy(() => import('../pages/Inbound/Discrepancies'));
 const PickingList = lazy(() => import('../pages/Outbound'));
 const WaveManagement = lazy(() => import('../pages/Outbound/Wave'));
 const PickWorkbench = lazy(() => import('../pages/Outbound/PickWorkbench'));
@@ -147,6 +149,8 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/inbound/receiving/add': <ReceivingWorkbench />,
   '/inbound/putaway': <PutawayWorkbench />,
   '/inbound/putaway/diff': <PutawayDiff />,
+  '/inbound/putaway/rules': <PutawayRulesPage />,
+  '/inbound/discrepancies': <ReceivingDiscrepanciesPage />,
   '/outbound/picking': <PickingList />,
   '/outbound/wave': <WaveManagement />,
   '/outbound/pick-workbench': <PickWorkbench />,
@@ -242,8 +246,10 @@ export const menuRoutes: RouteConfig[] = [
     routes: [
       { path: '/inbound/receiving', name: 'Receiving Orders', sectionKey: 'receiving', dotTone: 'green' },
       { path: '/inbound/receiving/add', name: 'Receiving Bench', hideInMenu: true },
+      { path: '/inbound/discrepancies', name: 'Receiving Discrepancies', sectionKey: 'receiving', dotTone: 'red' },
       { path: '/inbound/putaway', name: 'Putaway Orders', sectionKey: 'putaway', dotTone: 'amber' },
       { path: '/inbound/putaway/diff', name: 'Putaway Variances', sectionKey: 'putaway', dotTone: 'red' },
+      { path: '/inbound/putaway/rules', name: 'Putaway Rules', sectionKey: 'putaway', dotTone: 'primary' },
       { path: '/warehouse/inventory', name: 'Inventory Stock', sectionKey: 'inventory', dotTone: 'green' },
       { path: '/warehouse/inventory/transactions', name: 'Stock Ledger', sectionKey: 'inventory', dotTone: 'primary' },
       { path: '/warehouse/inventory/check', name: 'Inventory Count', sectionKey: 'control', dotTone: 'amber' },

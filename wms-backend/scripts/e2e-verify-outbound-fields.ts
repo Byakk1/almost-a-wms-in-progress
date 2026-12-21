@@ -27,7 +27,7 @@ async function main() {
     create: { code: 'CUST-OBF-E2E', name: 'Outbound-Fields E2E Customer' },
   });
   const prod = await prisma.product.upsert({
-    where: { sku: 'SKU-OBF-1' },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-OBF-1' } },
     update: { customerId: cust.id },
     create: { sku: 'SKU-OBF-1', name: 'OBF 测试商品', customerId: cust.id },
   });

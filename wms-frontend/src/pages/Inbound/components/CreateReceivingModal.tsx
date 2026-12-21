@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Modal, Radio, Select, Space } from 'antd';
+import { Form, Input, InputNumber, Modal, Radio, Select, Space, Switch } from 'antd';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
@@ -92,7 +92,7 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
       width={720}
       destroyOnHidden
     >
-      <Form form={form} layout="vertical" preserve={false} initialValues={{ items: [{}], storageType: 'DROPSHIP' }}>
+      <Form form={form} layout="vertical" preserve={false} initialValues={{ items: [{}], storageType: 'DROPSHIP', blindReceipt: false }}>
         <Form.Item
           name="customerId"
           label={tr('Customer', '客户')}
@@ -139,6 +139,30 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
         </Form.Item>
         <Form.Item name="trackingNo" label={tr('Inbound Tracking No (Optional)', '入库物流单号（选填）')}>
           <Input aria-label="Inbound tracking number" placeholder={tr('Optional carrier tracking number', '选填物流单号')} />
+        </Form.Item>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <Form.Item name="containerNo" label={tr('Container No', '柜号（选填）')}>
+            <Input placeholder="MSCU1234567" className="v4-mono" />
+          </Form.Item>
+          <Form.Item name="sealNo" label={tr('Seal No', '封条号（选填）')}>
+            <Input placeholder="SEAL-9988" className="v4-mono" />
+          </Form.Item>
+          <Form.Item name="externalAsnNo" label={tr('External ASN No', '客户外部 ASN 号（选填）')}>
+            <Input placeholder="ASN-2026-001" className="v4-mono" />
+          </Form.Item>
+        </div>
+
+        <Form.Item
+          name="blindReceipt"
+          valuePropName="checked"
+          label={tr('Blind Receiving Mode', '盲收模式（隐藏操作员预期数量）')}
+          extra={tr(
+            'Hides expected quantities from dock operators so physical counts are recorded independently',
+            '开启后收货员端将隐藏预期数量，确保实点数真实独立',
+          )}
+        >
+          <Switch />
         </Form.Item>
 
         <div className="text-[13px] font-semibold text-v4-heading mb-2">

@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -68,7 +68,7 @@ async function wipe(prisma: PrismaService) {
     await prisma.transitDispatch.deleteMany({ where: { warehouseId: wh.id } });
     await prisma.exportJob.deleteMany({ where: { warehouseId: wh.id } });
     await prisma.putawayTask.deleteMany({ where: { warehouseId: wh.id } });
-    await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: wh.id } });
+    await deleteInventoryTransactionsForTest(prisma, { warehouseId: wh.id });
   }
   await prisma.exportJob.deleteMany({ where: { createdBy: { in: userIds } } });
 

@@ -21,6 +21,15 @@ import {
   STORAGE_ITEM_CODE,
   StorageType,
 } from '../storage/storage-types';
+import {
+  evaluateSurchargeRule,
+  extractOrderDimensionsCm,
+  hasAnyConditions,
+  parseSurchargeConditions,
+  resolveEffectiveSurcharges,
+  scaleSurchargeValue,
+  type SurchargeOrderContext,
+} from '../surcharges/surcharge-rules';
 
 /**
  * Monthly customer billing.
@@ -768,14 +777,11 @@ export class BillsService {
         this.prisma.surcharge.findMany({
           where: {
             isActive: true,
+            customerScope: { in: ['', customerId] },
             effectiveFrom: { lte: at },
-            // HALF-OPEN windows [effectiveFrom, effectiveTo): effectiveTo is the first
-            // instant the row NO LONGER applies. Exclusive here, and the period-end `at`
-            // is the last instant of the month (23:59:59.999Z), so a row ending on the
-            // month's last DAY covers it. An inclusive `gte` let the row's midnight
-            // end-date fall short of the period-end instant — the NS 15→14 % boundary
-            // bug the adversarial audit found (E4; see e4_billing_tax_additive.sql).
-            OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
+            // HALF-OPEN windows [effectiveFrom, effectiveTo): load any rule overlapping the
+            // billing month [queryFrom, at] so mid-month rules resolve against each event's own date.
+            OR: [{ effectiveTo: null }, { effectiveTo: { gt: queryFrom } }],
           },
         }),
         this.prisma.taxRate.findMany({
@@ -799,7 +805,14 @@ export class BillsService {
           include: {
             warehouse: { select: { code: true, address: true, timezone: true } },
             boxes: { orderBy: { createdAt: 'asc' } },
-            items: { select: { requiredQty: true, packedQty: true, shippedQty: true } },
+            items: {
+              select: {
+                requiredQty: true,
+                packedQty: true,
+                shippedQty: true,
+                product: { select: { isHazardous: true, batteryConfig: true } },
+              },
+            },
             labels: {
               where: { status: 'ACTIVE' },
               select: {
@@ -1042,19 +1055,35 @@ export class BillsService {
       mode: 'DOMESTIC' | 'EXPORT' | 'ANY',
     ): TaxRateDef[] => taxByKey.get(`${countryCode}/${jurisdiction}/${mode}`) ?? [];
 
-    // Pre-normalize SurchargeDef objects once outside fold().
-    const preparedSurcharges = surchargeRows.map((s) => ({
-      appliesTo: s.appliesTo,
-      carrier: s.carrier,
-      def: {
-        code: s.code,
-        name: s.name,
-        calcType: s.calcType as SurchargeCalcType,
-        value: s.value === null ? null : Number(s.value),
-        taxable: s.taxable,
-        note: s.note,
-      } satisfies SurchargeDef,
-    }));
+    // Pre-normalize SurchargeDef objects once outside fold(), resolving customer overrides over global rules.
+    const effectiveSurchargeRows = resolveEffectiveSurcharges(
+      surchargeRows.map((s) => ({
+        ...s,
+        customerScope: (s as { customerScope?: string }).customerScope ?? '',
+      })),
+      customerId,
+    );
+    const preparedSurcharges = effectiveSurchargeRows.map((s) => {
+      const conditions = parseSurchargeConditions((s as { conditionsJson?: string }).conditionsJson);
+      return {
+        appliesTo: s.appliesTo,
+        carrier: s.carrier,
+        customerScope: s.customerScope,
+        perUnit: (s as { perUnit?: string }).perUnit ?? 'ORDER',
+        conditions,
+        isConditional: hasAnyConditions(conditions),
+        effectiveFrom: s.effectiveFrom ?? null,
+        effectiveTo: s.effectiveTo ?? null,
+        def: {
+          code: s.code,
+          name: s.name,
+          calcType: s.calcType as SurchargeCalcType,
+          value: s.value === null ? null : Number(s.value),
+          taxable: s.taxable,
+          note: s.note,
+        } satisfies SurchargeDef,
+      };
+    });
 
     /**
      * Run one event's priced lines through the charge assembler and fold the result
@@ -1076,6 +1105,7 @@ export class BillsService {
       extraSurcharges?: SurchargeDef[];
       skipSurchargeCodes?: Set<string>;
       eventActuals?: ActualCost[];
+      surchargeContext?: SurchargeOrderContext;
       originCountry?: string | null;
       dest: { countryCode: string | null; jurisdiction: string | null };
       carrier: string | null;
@@ -1166,12 +1196,42 @@ export class BillsService {
       }
 
       const defs: SurchargeDef[] = [];
+      const matchedConditionsByCode = new Map<string, string[]>();
+      const evalInstant = source.eventDate ?? at;
+
       for (let i = 0; i < preparedSurcharges.length; i++) {
         const ps = preparedSurcharges[i];
         if (ps.appliesTo !== 'ALL' && !args.appliesTo.includes(ps.appliesTo as any)) continue;
         if (ps.carrier && ps.carrier !== args.carrier) continue;
         if (skipSurchargeCodes?.has(ps.def.code.toUpperCase())) continue;
-        defs.push(ps.def);
+
+        // Half-open [effectiveFrom, effectiveTo) checked at the event's own timestamp
+        if (ps.effectiveFrom && evalInstant < ps.effectiveFrom) continue;
+        if (ps.effectiveTo && evalInstant >= ps.effectiveTo) continue;
+
+        if (ps.isConditional) {
+          if (!args.surchargeContext) continue;
+          const evalRes = evaluateSurchargeRule(ps.conditions, args.surchargeContext);
+          if (evalRes.missingDimsWarning) {
+            bump(
+              `出库单 ${source.sourceNo ?? source.sourceId} 缺少实测尺寸，无法判定尺寸类附加费 ${ps.def.code}（${ps.def.name}），请核查补录尺寸`,
+            );
+            continue;
+          }
+          if (!evalRes.matched) continue;
+          matchedConditionsByCode.set(ps.def.code, evalRes.matchedConditions);
+        }
+
+        if (ps.def.calcType === 'FLAT' && ps.def.value !== null) {
+          const scaled = args.surchargeContext
+            ? scaleSurchargeValue(ps.def.value, ps.def.calcType, ps.perUnit, args.surchargeContext)
+            : { effectiveValue: ps.def.value, multiplier: 1 };
+          // Explicit customer exemption (`customerScope` set with value === 0): skip $0 noise line
+          if (ps.customerScope && scaled.effectiveValue === 0) continue;
+          defs.push({ ...ps.def, value: scaled.effectiveValue });
+        } else {
+          defs.push(ps.def);
+        }
       }
       for (const es of extraSurcharges) {
         defs.push(es);
@@ -1222,7 +1282,12 @@ export class BillsService {
             unitPrice: round4(surAmt),
             amount: surAmt,
             currency: billCurrency,
-            meta: { ...baseMeta, pending: Boolean(l.pending), calcType: l.calcType ?? null } as Prisma.InputJsonValue,
+            meta: {
+              ...baseMeta,
+              pending: Boolean(l.pending),
+              calcType: l.calcType ?? null,
+              matchedConditions: matchedConditionsByCode.get(l.code) ?? null,
+            } as Prisma.InputJsonValue,
           });
         } else if (l.kind === 'TAX') {
           const t = taxes.find((x) => `${x.taxType}_${x.jurisdiction}` === l.code)!;
@@ -1524,6 +1589,32 @@ export class BillsService {
     for (const po of pricedOrders) {
       const o = po.order;
       const eventActuals = passThroughActualsByOrder.get(o.id) ?? [];
+      const dims = extractOrderDimensionsCm(o as any);
+      const orderItems = Array.isArray((o as any).items) ? ((o as any).items as Array<any>) : [];
+      const hasHazmat = orderItems.some((it) => Boolean(it.product?.isHazardous));
+      const hasBattery = orderItems.some((it) => {
+        const cfg = String(it.product?.batteryConfig ?? '').trim();
+        return Boolean(cfg && cfg !== '不含电池' && cfg.toUpperCase() !== 'NONE');
+      });
+      const actualKg =
+        (o as any).packageActualWeight != null ? Number((o as any).packageActualWeight) : po.weight;
+      const surchargeContext: SurchargeOrderContext = {
+        longestSideCm: dims.longestSideCm,
+        girthCm: dims.girthCm,
+        actualKg: actualKg > 0 ? actualKg : null,
+        billableKg: po.weight > 0 ? po.weight : null,
+        hasHazmat,
+        hasBattery,
+        isResidential: String((o as any).addressType ?? '').toUpperCase() === 'RESIDENTIAL',
+        isOdaRemote: Boolean((o as any).isOdaRemote),
+        eventDate: o.shippedAt ?? null,
+        timezone: this.resolveEventTz(o.warehouse),
+        countryCode: po.dest.countryCode ?? o.recipientCountry ?? null,
+        carrier: o.carrier ?? null,
+        storageType: 'DROPSHIP',
+        parcelCount: dims.parcelCount,
+        totalPieces: po.totalPieces,
+      };
       await fold({
         freight: po.freight,
         freightCard: po.freightCard,
@@ -1532,6 +1623,7 @@ export class BillsService {
         extraSurcharges: po.extraSurcharges,
         skipSurchargeCodes: po.skipSurchargeCodes,
         eventActuals,
+        surchargeContext,
         originCountry: po.originCountry,
         dest: po.dest,
         carrier: o.carrier ?? null,

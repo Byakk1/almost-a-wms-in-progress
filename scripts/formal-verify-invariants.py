@@ -562,7 +562,7 @@ def verify_i9_state_machines() -> None:
             graph[state] = targets
         machines[name] = graph
 
-    assert len(machines) == 30, f"Expected 30 state machines, parsed {len(machines)}"
+    assert len(machines) == 31, f"Expected 31 state machines, parsed {len(machines)}"
 
     violations: List[str] = []
     for name, g in machines.items():
@@ -629,9 +629,10 @@ def verify_i9_state_machines() -> None:
     if "DRAFT" in rc_seen:
         violations.append("RATE_CARD_TRANSITIONS: ACTIVE can reach DRAFT!")
 
-    # 5. Live codebase enforcement: ALL 17 workflow services MUST route status mutations via assertTransition()
+    # 5. Live codebase enforcement: ALL 18 workflow services MUST route status mutations via assertTransition()
     workflow_services = [
         "receiving-orders/receiving-orders.service.ts",
+        "receiving-orders/receiving-discrepancies.service.ts",
         "outbound-orders/outbound-orders.service.ts",
         "waves/waves.service.ts",
         "boxes/boxes.service.ts",

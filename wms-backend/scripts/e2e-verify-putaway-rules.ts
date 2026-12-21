@@ -38,19 +38,19 @@ async function seedFixture(prisma: PrismaService) {
     { code: 'PR-B-02', zone: 'B' },
   ]) {
     await prisma.location.upsert({
-      where: { code: l.code },
+      where: { warehouseId_code: { warehouseId: wh.id, code: l.code } },
       update: { status: 'EMPTY', zone: l.zone, warehouseId: wh.id },
       create: { code: l.code, zone: l.zone, warehouseId: wh.id, status: 'EMPTY' },
     });
   }
 
   const elec = await prisma.product.upsert({
-    where: { sku: 'SKU-PR-ELEC' },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-PR-ELEC' } },
     update: { itemType: '电子产品', customerId: cust.id },
     create: { sku: 'SKU-PR-ELEC', name: '电子产品样品', itemType: '电子产品', customerId: cust.id },
   });
   const gen = await prisma.product.upsert({
-    where: { sku: 'SKU-PR-GEN' },
+    where: { customerId_sku: { customerId: cust.id, sku: 'SKU-PR-GEN' } },
     update: { itemType: null, customerId: cust.id },
     create: { sku: 'SKU-PR-GEN', name: '普通货物样品', itemType: null, customerId: cust.id },
   });

@@ -77,7 +77,7 @@ async function main() {
 
   // Seed baseline — read BEFORE any fixture is written.
   const taxTotalBefore = await prisma.taxRate.count();
-  const fuelBefore = await prisma.surcharge.findUnique({ where: { code: 'FUEL' }, select: { value: true } });
+  const fuelBefore = await prisma.surcharge.findUnique({ where: { code_customerScope: { code: 'FUEL', customerScope: '' } }, select: { value: true } });
   push('seed baseline: TaxRate total is 23 before', taxTotalBefore === SEEDED_TAX_ROWS);
   push('seed baseline: FUEL exists with value NULL before', !!fuelBefore && fuelBefore.value === null);
 
@@ -290,7 +290,7 @@ async function main() {
     const fixturesNow = await prisma.taxRate.count({ where: taxWhere });
     const taxTotalNow = await prisma.taxRate.count();
     push('seed: TaxRate total == 23 + fixtures during run', taxTotalNow === SEEDED_TAX_ROWS + fixturesNow && fixturesNow === 2);
-    const fuelNow = await prisma.surcharge.findUnique({ where: { code: 'FUEL' }, select: { value: true } });
+    const fuelNow = await prisma.surcharge.findUnique({ where: { code_customerScope: { code: 'FUEL', customerScope: '' } }, select: { value: true } });
     push('seed: FUEL value still NULL during run', !!fuelNow && fuelNow.value === null);
 
     allOk = true;
@@ -303,7 +303,7 @@ async function main() {
       prisma.operationLog.count({ where: { entityType: 'TaxRate', description: { contains: `${TAX_CC}/${TAX_JUR}` } } }),
       prisma.operationLog.count({ where: { entityType: 'Surcharge', description: { contains: SUR_PREFIX } } }),
       prisma.taxRate.count(),
-      prisma.surcharge.findUnique({ where: { code: 'FUEL' }, select: { value: true } }),
+      prisma.surcharge.findUnique({ where: { code_customerScope: { code: 'FUEL', customerScope: '' } }, select: { value: true } }),
     ]);
     push('cleanup: 0 ZZ/E2E* tax rows remain', taxLeft === 0);
     push('cleanup: 0 E2E_* surcharge rows remain', surLeft === 0);

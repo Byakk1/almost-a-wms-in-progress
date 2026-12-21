@@ -64,3 +64,21 @@ export function nextDocNo(prefix: string, lastNo: string | null, width = 4): str
 export function isUniqueViolation(e: unknown): boolean {
   return (e as { code?: string })?.code === 'P2002';
 }
+
+/** True when a PostgreSQL / Prisma adapter error is a CHECK constraint violation (SQLSTATE 23514). */
+export function isCheckViolation(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const err = e as {
+    code?: string;
+    message?: string;
+    cause?: { code?: string };
+    meta?: { driverAdapterError?: { cause?: { originalCode?: string; code?: string } } };
+  };
+  const pgCode =
+    err.meta?.driverAdapterError?.cause?.originalCode ??
+    err.meta?.driverAdapterError?.cause?.code ??
+    err.cause?.code ??
+    err.code;
+  if (pgCode === '23514') return true;
+  return typeof err.message === 'string' && err.message.includes('Inventory_qty_nonneg_chk');
+}

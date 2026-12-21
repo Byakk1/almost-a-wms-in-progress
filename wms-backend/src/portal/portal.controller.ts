@@ -18,6 +18,13 @@ import {
 } from '../erp-connectors/dto/erp-connectors.dto';
 import { VasService } from '../vas/vas.service';
 import { CancelVasDto, CreateVasWorkOrderDto } from '../vas/dto/vas.dto';
+import { EvidenceService } from '../evidence/evidence.service';
+import { ListEvidenceQueryDto } from '../evidence/evidence.dto';
+import { ReceivingDiscrepanciesService } from '../receiving-orders/receiving-discrepancies.service';
+import {
+  DecideDiscrepancyDto,
+  ListDiscrepanciesQueryDto,
+} from '../receiving-orders/dto/receiving-discrepancy.dto';
 import { PortalCreditAppDto, PortalPaymentNoticeDto } from '../finance-ops/dto/finance-ops.dto';
 import {
   PortalCreateExportJobDto,
@@ -45,6 +52,8 @@ export class PortalController {
     private readonly integrations: IntegrationsService,
     private readonly erpConnectors: ErpConnectorsService,
     private readonly vasService: VasService,
+    private readonly evidenceService: EvidenceService,
+    private readonly receivingDiscrepancies: ReceivingDiscrepanciesService,
   ) {}
 
   private portalActor(req: PortalReq) {
@@ -395,5 +404,40 @@ export class PortalController {
     @Body() body: CancelVasDto,
   ) {
     return ok(await this.vasService.cancel(id, body ?? {}, { sub: req.user.sub }, req.user.customerId));
+  }
+
+  // ─── Sprint 2 (S2-T1 / S2-T2): Customer Portal Evidence & Discrepancy Confirmation ──
+
+  @Get('receiving-discrepancies')
+  async listMyReceivingDiscrepancies(
+    @Req() req: PortalReq,
+    @Query() query: ListDiscrepanciesQueryDto,
+  ) {
+    const res = await this.receivingDiscrepancies.listForCustomer(req.user.customerId, query);
+    return ok(res.data, res.pagination);
+  }
+
+  @Post('receiving-discrepancies/:id/decide')
+  async decideMyReceivingDiscrepancy(
+    @Req() req: PortalReq,
+    @Param('id') id: string,
+    @Body() body: DecideDiscrepancyDto,
+  ) {
+    return ok(
+      await this.receivingDiscrepancies.decideForCustomer(req.user.customerId, id, body, {
+        sub: req.user.sub,
+        email: req.user.email,
+      }),
+    );
+  }
+
+  @Get('evidence')
+  async listMyEvidence(@Req() req: PortalReq, @Query() query: ListEvidenceQueryDto) {
+    return ok(await this.evidenceService.listByEntityForCustomer(req.user.customerId, query));
+  }
+
+  @Get('evidence/:id/url')
+  async getMyEvidenceSignedUrl(@Req() req: PortalReq, @Param('id') id: string) {
+    return ok(await this.evidenceService.getSignedUrlForCustomer(req.user.customerId, id));
   }
 }

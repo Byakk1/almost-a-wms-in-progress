@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import 'dotenv/config';
-import './_test-db-guard';
+import { deleteInventoryTransactionsForTest } from './_test-db-guard';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { OutboundOrdersService } from '../src/outbound-orders/outbound-orders.service';
 import { WavesService } from '../src/waves/waves.service';
@@ -31,7 +31,7 @@ async function wipeDynamic(prisma: PrismaService, whId: string, custId: string) 
   // cascade items→allocations; then txns; then inventory; then locations.
   await prisma.wave.deleteMany({ where: { warehouseId: whId } });
   await prisma.outboundOrder.deleteMany({ where: { customerId: custId } });
-  await prisma.inventoryTransaction.deleteMany({ where: { warehouseId: whId } });
+  await deleteInventoryTransactionsForTest(prisma, { warehouseId: whId });
   await prisma.inventory.deleteMany({ where: { warehouseId: whId } });
   await prisma.location.deleteMany({ where: { warehouseId: whId } });
 }
@@ -49,7 +49,7 @@ async function main() {
     create: { code: CUST_CODE, name: 'Wave E2E Customer' },
   });
   const prod = await prisma.product.upsert({
-    where: { sku: SKU }, update: { customerId: cust.id },
+    where: { customerId_sku: { customerId: cust.id, sku: SKU } }, update: { customerId: cust.id },
     create: { sku: SKU, name: '波次测试商品', customerId: cust.id },
   });
 

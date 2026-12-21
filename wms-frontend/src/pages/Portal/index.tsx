@@ -4,6 +4,7 @@ import request from '../../utils/request';
 import { message, modal } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
 import {
+  EvidenceUploader,
   V4Card,
   V4ExportButton,
   V4KpiCard,
@@ -27,7 +28,7 @@ interface PortalSummary {
 const CustomerPortal: React.FC = () => {
   const { tr } = useI18n();
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'claims' | 'finance' | 'ledger' | 'webhooks' | 'mappings' | 'vas'>('inventory');
+  const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'discrepancies' | 'claims' | 'finance' | 'ledger' | 'webhooks' | 'mappings' | 'vas'>('inventory');
   const [summary, setSummary] = useState<PortalSummary | null>(null);
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
@@ -43,6 +44,8 @@ const CustomerPortal: React.FC = () => {
   const [mySkuMappings, setMySkuMappings] = useState<any[]>([]);
   const [myErpApps, setMyErpApps] = useState<any[]>([]);
   const [myVasOrders, setMyVasOrders] = useState<any[]>([]);
+  const [myDiscrepancies, setMyDiscrepancies] = useState<any[]>([]);
+  const [discEvidenceRow, setDiscEvidenceRow] = useState<any | null>(null);
   const [products, setProducts] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
   const [selectedInventoryIds, setSelectedInventoryIds] = useState<string[]>([]);
@@ -78,7 +81,7 @@ const CustomerPortal: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     try {
-      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh, whSubs, obEv, maps, apps, vasRes]: any[] = await Promise.all([
+      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh, whSubs, obEv, maps, apps, vasRes, discRes]: any[] = await Promise.all([
         request.get('/portal/summary'),
         request.get('/portal/announcements').catch(() => ({ data: { items: [] } })),
         request.get('/portal/inventory', { params: { pageSize: 50 } }),
@@ -96,6 +99,7 @@ const CustomerPortal: React.FC = () => {
         request.get('/portal/sku-mappings').catch(() => ({ data: [] })),
         request.get('/portal/erp-apps').catch(() => ({ data: [] })),
         request.get('/portal/vas-orders', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
+        request.get('/portal/receiving-discrepancies', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
       ]);
       setSummary(s?.data ?? null);
       setAnnouncements(Array.isArray(ann?.data?.items) ? ann.data.items : []);
@@ -114,6 +118,7 @@ const CustomerPortal: React.FC = () => {
       setMySkuMappings(Array.isArray(maps?.data) ? maps.data : []);
       setMyErpApps(Array.isArray(apps?.data) ? apps.data : []);
       setMyVasOrders(Array.isArray(vasRes?.data) ? vasRes.data : []);
+      setMyDiscrepancies(Array.isArray(discRes?.data) ? discRes.data : []);
       setSelectedInventoryIds([]);
       setSelectedOrderIds([]);
       setSelectedBillIds([]);
@@ -328,6 +333,7 @@ const CustomerPortal: React.FC = () => {
               { value: 'orders', label: `${tr('Orders', '订单')} (${orders.length})` },
               { value: 'bills', label: `${tr('Bills', '账单')} (${bills.length})` },
               { value: 'returns', label: `${tr('Returns', '退货')} (${returns.length})` },
+              { value: 'discrepancies', label: `${tr('Receiving Issues', '入库差异待确认')} (${myDiscrepancies.length})` },
               { value: 'claims', label: `${tr('Unclaimed', '认领')} (${myClaims.length})` },
               { value: 'finance', label: `${tr('Remittances & Credit', '水单与额度')} (${paymentNotices.length + creditApps.length})` },
               { value: 'ledger', label: `${tr('Ledger', '账户流水')} (${transactions.length})` },
@@ -842,7 +848,114 @@ const CustomerPortal: React.FC = () => {
             />
           </div>
         )}
+        {tab === 'discrepancies' && (
+          <div className="space-y-3">
+            <Alert
+              type="info"
+              showIcon
+              message={tr(
+                'Review inbound shortages, damaged units, or unplanned SKUs and confirm your preferred disposition.',
+                '查看仓库入库验货发现的少收、破损或未预报商品差异及现场照片留证，并在线确认处置方案。',
+              )}
+            />
+            <Table<any>
+              rowKey="id"
+              size="small"
+              dataSource={myDiscrepancies}
+              columns={[
+                { title: tr('Discrepancy No', '差异单号'), dataIndex: 'discrepancyNo', width: 160, render: (v) => <span className="v4-mono font-bold">{v}</span> },
+                { title: tr('Receiving No', '收货单号'), width: 150, render: (_, r) => <span className="v4-mono">{r.receivingOrder?.receivingNo || '—'}</span> },
+                { title: 'SKU', width: 140, render: (_, r) => <span className="v4-mono">{r.product?.sku || '—'}</span> },
+                { title: tr('Type', '类型'), dataIndex: 'type', width: 130, render: (v) => <Tag color="orange">{v}</Tag> },
+                { title: tr('Affected', '差异数'), dataIndex: 'affectedQty', width: 85, render: (v) => <span className="v4-mono font-bold text-v4-red">{v}</span> },
+                { title: tr('Status', '状态'), dataIndex: 'status', width: 135, render: (v) => <Tag color={v === 'RESOLVED' ? 'green' : v === 'WAITING_CUSTOMER' ? 'gold' : 'blue'}>{v}</Tag> },
+                { title: tr('Decision', '已选方案'), dataIndex: 'customerDecision', width: 140, render: (v) => v || '—' },
+                {
+                  title: tr('Action', '操作'),
+                  width: 280,
+                  render: (_, r) => (
+                    <Space size={4} wrap>
+                      <Button size="small" onClick={() => setDiscEvidenceRow(r)}>
+                        {tr('Photos', '查看留证')}
+                      </Button>
+                      {['OPEN', 'WAITING_CUSTOMER'].includes(r.status) && (
+                        <>
+                          <Button
+                            size="small"
+                            type="primary"
+                            onClick={async () => {
+                              await request.post(`/portal/receiving-discrepancies/${r.id}/decide`, {
+                                decision: 'ACCEPT_TO_STOCK',
+                                note: 'Confirmed in Customer Portal',
+                              });
+                              message.success(tr('Confirmed: Accept to Stock', '已确认转良品入库'));
+                              await loadAll();
+                            }}
+                          >
+                            {tr('Accept Stock', '转良品')}
+                          </Button>
+                          <Button
+                            size="small"
+                            danger
+                            onClick={async () => {
+                              await request.post(`/portal/receiving-discrepancies/${r.id}/decide`, {
+                                decision: 'SCRAP',
+                                note: 'Confirmed scrap in Customer Portal',
+                              });
+                              message.success(tr('Confirmed: Scrap', '已确认销毁'));
+                              await loadAll();
+                            }}
+                          >
+                            {tr('Scrap', '销毁')}
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={async () => {
+                              await request.post(`/portal/receiving-discrepancies/${r.id}/decide`, {
+                                decision: 'RETURN_TO_SUPPLIER',
+                                note: 'Confirmed return in Customer Portal',
+                              });
+                              message.success(tr('Confirmed: Return to Supplier', '已确认退运'));
+                              await loadAll();
+                            }}
+                          >
+                            {tr('Return', '退运')}
+                          </Button>
+                        </>
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </div>
+        )}
       </V4Card>
+
+      <Modal
+        title={discEvidenceRow ? `${tr('Evidence', '现场留证')} · ${discEvidenceRow.discrepancyNo}` : tr('Evidence', '现场留证')}
+        open={Boolean(discEvidenceRow)}
+        footer={null}
+        onCancel={() => setDiscEvidenceRow(null)}
+        width={640}
+      >
+        {discEvidenceRow && (
+          <div className="space-y-4">
+            <EvidenceUploader
+              entityType="RECEIVING_DISCREPANCY"
+              entityId={discEvidenceRow.id}
+              readOnlyPortal
+            />
+            {discEvidenceRow.receivingOrderId && (
+              <EvidenceUploader
+                entityType="RECEIVING_ORDER"
+                entityId={discEvidenceRow.receivingOrderId}
+                readOnlyPortal
+              />
+            )}
+          </div>
+        )}
+      </Modal>
 
       {/* Self-service Inbound Forecast */}
       <Modal title={tr('Create Inbound Forecast', '自助新建入库预报单')} open={inboundOpen} onOk={handleCreateInbound} onCancel={() => setInboundOpen(false)}>
