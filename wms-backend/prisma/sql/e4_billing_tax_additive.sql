@@ -57,7 +57,14 @@ CREATE TABLE IF NOT EXISTS "Surcharge" (
     CONSTRAINT "Surcharge_pkey" PRIMARY KEY ("id")
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS "Surcharge_code_key" ON "Surcharge"("code");
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'Surcharge_code_customerScope_key'
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS "Surcharge_code_key" ON "Surcharge"("code");
+  END IF;
+END $$;
 
 -- ─── CustomerBill: provisional lifecycle + invoice compliance snapshot ────────
 ALTER TABLE "CustomerBill" ADD COLUMN IF NOT EXISTS "isProvisional" BOOLEAN NOT NULL DEFAULT false;
@@ -124,4 +131,4 @@ ON CONFLICT ("countryCode","jurisdiction","taxType","effectiveFrom") DO NOTHING;
 -- bill provisional — it must NEVER default to 0.
 INSERT INTO "Surcharge" ("id","code","name","calcType","value","taxable","carrier","appliesTo","note","effectiveFrom","effectiveTo","isActive","createdAt","updatedAt") VALUES
   ('SC-FUEL','FUEL','燃油附加费','PASS_THROUGH',NULL,true,NULL,'SHIPPING','实报实销：金额以承运商账单为准，收到后在 finalize 时录入', '2023-01-01',NULL,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-ON CONFLICT ("code") DO NOTHING;
+ON CONFLICT DO NOTHING;

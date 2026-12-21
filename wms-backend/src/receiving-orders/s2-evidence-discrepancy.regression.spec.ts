@@ -176,6 +176,93 @@ describe('Sprint 2 Regression — Evidence Storage, OrderLabel Dual-Read & Recei
     expect(() => storage.verifyLocalToken(expiredToken, 'get')).toThrow(UnauthorizedException);
   });
 
+  it('blocks cross-warehouse/OrderLabel objectKey hijacking and enforces server-side entity customerId ownership on commit()', async () => {
+    const storage = new EvidenceStorageService();
+    const secretLabelKey = 'labels/wh-1/OUT-1/secret-label.pdf';
+    const otherWhKey = 'evidence/wh-OTHER/receiving_discrepancy/20261221/disc-1-abc.jpg';
+    const validPayload = Buffer.from('authentic-damage-photo-bytes');
+    const validSha = createHash('sha256').update(validPayload).digest('hex');
+
+    await storage.putBuffer(secretLabelKey, validPayload, 'application/pdf');
+    await storage.putBuffer(otherWhKey, validPayload, 'image/jpeg');
+
+    const prismaMock: any = {
+      receivingDiscrepancy: {
+        findUnique: jest.fn(async ({ where }: any) =>
+          where.id === 'disc-1' ? { warehouseId: 'wh-1', customerId: 'cust-A' } : null,
+        ),
+      },
+      evidenceFile: {
+        create: jest.fn(async ({ data }: any) => ({ id: 'ev-hardened-1', capturedAt: new Date(), ...data })),
+      },
+    };
+    const svc = new EvidenceService(prismaMock, storage, { log: jest.fn().mockResolvedValue(undefined) } as any);
+
+    // 1. Hijacking an OrderLabel objectKey in the same bucket MUST be rejected
+    await expect(
+      svc.commit({
+        warehouseId: 'wh-1',
+        entityType: 'RECEIVING_DISCREPANCY',
+        entityId: 'disc-1',
+        objectKey: secretLabelKey,
+        sha256: validSha,
+        mediaType: 'image/jpeg',
+        sizeBytes: validPayload.length,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2. Hijacking another warehouse's evidence objectKey MUST be rejected
+    await expect(
+      svc.commit({
+        warehouseId: 'wh-1',
+        entityType: 'RECEIVING_DISCREPANCY',
+        entityId: 'disc-1',
+        objectKey: otherWhKey,
+        sha256: validSha,
+        mediaType: 'image/jpeg',
+        sizeBytes: validPayload.length,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Presign & upload a valid objectKey for wh-1 / disc-1
+    const presigned = await svc.presign({
+      warehouseId: 'wh-1',
+      entityType: 'RECEIVING_DISCREPANCY',
+      entityId: 'disc-1',
+      mediaType: 'image/jpeg',
+      sizeBytes: validPayload.length,
+    });
+    const putToken = decodeURIComponent(presigned.uploadUrl.split('/').pop()!);
+    await svc.handleLocalUpload(putToken, validPayload);
+
+    // 3. Spoofing another customer's customerId MUST be rejected
+    await expect(
+      svc.commit({
+        warehouseId: 'wh-1',
+        customerId: 'cust-SPOOFED',
+        entityType: 'RECEIVING_DISCREPANCY',
+        entityId: 'disc-1',
+        objectKey: presigned.objectKey,
+        sha256: validSha,
+        mediaType: 'image/jpeg',
+        sizeBytes: validPayload.length,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // 4. Omitting customerId + padded objectKey whitespace auto-backfills authoritative customerId ('cust-A') and trims objectKey
+    const committed = await svc.commit({
+      warehouseId: 'wh-1',
+      entityType: 'RECEIVING_DISCREPANCY',
+      entityId: 'disc-1',
+      objectKey: `  ${presigned.objectKey}  `,
+      sha256: validSha,
+      mediaType: 'image/jpeg',
+      sizeBytes: validPayload.length,
+    });
+    expect(committed.customerId).toBe('cust-A');
+    expect(committed.objectKey).toBe(presigned.objectKey);
+  });
+
   // ─── 2. S2-T1 OrderLabel Dual-Read (Printing & Batch Export) ────────
 
   it('reads objectKey-offloaded labels seamlessly in PrintingService and OrderLabelBatchExportHandler', async () => {

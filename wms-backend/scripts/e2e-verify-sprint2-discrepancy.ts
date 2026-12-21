@@ -223,14 +223,58 @@ async function main() {
     }
     assert(tamperRejected, 'Tampered SHA-256 rejected on EvidenceService.commit');
 
+    // Defense-in-depth: cross-warehouse / OrderLabel objectKey hijacking & customerId spoofing blocked
+    let hijackBlocked = false;
+    try {
+      await runAsActor(opActor, () =>
+        evidenceSvc.commit(
+          {
+            warehouseId: wh.id,
+            entityType: 'RECEIVING_DISCREPANCY',
+            entityId: discDmg!.id,
+            objectKey: `labels/${wh.id}/OUT-1/fake.pdf`,
+            sha256: imgSha,
+            mediaType: 'image/jpeg',
+            sizeBytes: imgBytes.length,
+          },
+          opActor,
+        ),
+      );
+    } catch {
+      hijackBlocked = true;
+    }
+    assert(hijackBlocked, 'Non-evidence / cross-prefix objectKey hijack rejected on commit');
+
+    let spoofCustomerBlocked = false;
+    try {
+      await runAsActor(opActor, () =>
+        evidenceSvc.commit(
+          {
+            warehouseId: wh.id,
+            customerId: custB.id,
+            entityType: 'RECEIVING_DISCREPANCY',
+            entityId: discDmg!.id,
+            objectKey: presigned.objectKey,
+            sha256: imgSha,
+            mediaType: 'image/jpeg',
+            sizeBytes: imgBytes.length,
+          },
+          opActor,
+        ),
+      );
+    } catch {
+      spoofCustomerBlocked = true;
+    }
+    assert(spoofCustomerBlocked, 'Spoofed cross-tenant customerId rejected on commit');
+
+    // Commit WITHOUT customerId -> server auto-backfills authoritative custA.id
     const committedEv = await runAsActor(opActor, () =>
       evidenceSvc.commit(
         {
           warehouseId: wh.id,
-          customerId: custA.id,
           entityType: 'RECEIVING_DISCREPANCY',
           entityId: discDmg!.id,
-          objectKey: presigned.objectKey,
+          objectKey: `  ${presigned.objectKey}  `,
           sha256: imgSha,
           mediaType: 'image/jpeg',
           sizeBytes: imgBytes.length,
@@ -239,6 +283,7 @@ async function main() {
         opActor,
       ),
     );
+    assert(committedEv.customerId === custA.id && committedEv.objectKey === presigned.objectKey, 'Server auto-backfilled authoritative customerId and trimmed objectKey');
     const custASigned = await evidenceSvc.getSignedUrlForCustomer(custA.id, committedEv.id);
     const getToken = decodeURIComponent(custASigned.url.split('/').pop()!);
     const downloaded = await evidenceSvc.handleLocalDownload(getToken);

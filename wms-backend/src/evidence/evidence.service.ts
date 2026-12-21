@@ -12,6 +12,7 @@ import { isUniqueViolation } from '../common/doc-no';
 import { EvidenceStorageService } from './evidence-storage.service';
 import {
   CommitEvidenceDto,
+  type EvidenceEntityType,
   ListEvidenceQueryDto,
   MAX_EVIDENCE_SIZE_BYTES,
   PresignEvidenceDto,
@@ -32,12 +33,129 @@ export class EvidenceService {
     private readonly opLog: OperationLogService,
   ) {}
 
+  /**
+   * Authoritative server-side ownership lookup for an evidence target entity.
+   * Prevents clients from omitting customerId (hiding evidence from portal) or spoofing
+   * another tenant's customerId / another warehouse's entityId.
+   */
+  private async resolveEntityOwnership(
+    entityType: EvidenceEntityType,
+    entityId: string,
+    expectedWarehouseId: string,
+    suppliedCustomerId?: string | null,
+  ): Promise<string | null> {
+    const p = this.prisma as any;
+    let found: { warehouseId: string | null; customerId: string | null } | null = null;
+    let checked = false;
+
+    switch (entityType) {
+      case 'RECEIVING_DISCREPANCY':
+        if (typeof p.receivingDiscrepancy?.findUnique === 'function') {
+          checked = true;
+          const row = await p.receivingDiscrepancy.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, customerId: true },
+          });
+          if (row) found = { warehouseId: row.warehouseId ?? null, customerId: row.customerId ?? null };
+        }
+        break;
+      case 'RECEIVING_EXCEPTION':
+        if (typeof p.exceptionCase?.findUnique === 'function') {
+          checked = true;
+          const row = await p.exceptionCase.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, customerId: true },
+          });
+          if (row) found = { warehouseId: row.warehouseId ?? null, customerId: row.customerId ?? null };
+        }
+        break;
+      case 'RECEIVING_ORDER':
+        if (typeof p.receivingOrder?.findUnique === 'function') {
+          checked = true;
+          const row = await p.receivingOrder.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, customerId: true },
+          });
+          if (row) found = { warehouseId: row.warehouseId ?? null, customerId: row.customerId ?? null };
+        }
+        break;
+      case 'RETURN_ITEM':
+        if (typeof p.returnOrderItem?.findUnique === 'function') {
+          checked = true;
+          const row = await p.returnOrderItem.findUnique({
+            where: { id: entityId },
+            select: { returnOrder: { select: { warehouseId: true, customerId: true } } },
+          });
+          if (row?.returnOrder) {
+            found = {
+              warehouseId: row.returnOrder.warehouseId ?? null,
+              customerId: row.returnOrder.customerId ?? null,
+            };
+          }
+        }
+        break;
+      case 'VAS':
+        if (typeof p.vasWorkOrder?.findUnique === 'function') {
+          checked = true;
+          const row = await p.vasWorkOrder.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, customerId: true },
+          });
+          if (row) found = { warehouseId: row.warehouseId ?? null, customerId: row.customerId ?? null };
+        }
+        break;
+      case 'UNCLAIMED':
+        if (typeof p.unclaimedParcel?.findUnique === 'function') {
+          checked = true;
+          const row = await p.unclaimedParcel.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, claimedCustomerId: true },
+          });
+          if (row) {
+            found = {
+              warehouseId: row.warehouseId ?? null,
+              customerId: row.claimedCustomerId ?? null,
+            };
+          }
+        }
+        break;
+      case 'PACK':
+        if (typeof p.outboundOrder?.findUnique === 'function') {
+          checked = true;
+          const row = await p.outboundOrder.findUnique({
+            where: { id: entityId },
+            select: { warehouseId: true, customerId: true },
+          });
+          if (row) found = { warehouseId: row.warehouseId ?? null, customerId: row.customerId ?? null };
+        }
+        break;
+    }
+
+    const trimmedSupplied = suppliedCustomerId?.trim() || null;
+    if (!checked) {
+      return trimmedSupplied;
+    }
+    if (!found) {
+      throw new NotFoundException(`留证关联单据不存在（${entityType}:${entityId}）`);
+    }
+    if (found.warehouseId && found.warehouseId !== expectedWarehouseId) {
+      throw new BadRequestException('留证仓库与目标业务单据所属仓库不一致');
+    }
+    if (trimmedSupplied && found.customerId && trimmedSupplied !== found.customerId) {
+      throw new BadRequestException('留证货主与目标业务单据归属货主不一致，已拦截跨货主绑定');
+    }
+    return found.customerId ?? trimmedSupplied;
+  }
+
   async presign(dto: PresignEvidenceDto) {
     const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId)!;
+    const entityId = dto.entityId.trim();
+    await this.resolveEntityOwnership(dto.entityType, entityId, warehouseId, dto.customerId);
+
     const ext = MIME_TO_EXT[dto.mediaType] ?? 'bin';
     const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const safeEntityType = dto.entityType.toLowerCase();
-    const safeEntityId = dto.entityId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeEntityId = entityId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const objectKey = `evidence/${warehouseId}/${safeEntityType}/${datePart}/${safeEntityId}-${randomUUID()}.${ext}`;
 
     return this.storage.presignPut({
@@ -50,9 +168,27 @@ export class EvidenceService {
 
   async commit(dto: CommitEvidenceDto, actor?: { sub?: string }) {
     const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId)!;
+    const entityId = dto.entityId.trim();
+    const objectKey = dto.objectKey.trim();
     const sha256 = dto.sha256.trim().toLowerCase();
 
-    const head = await this.storage.headObject(dto.objectKey);
+    // Defense-in-depth: strictly enforce objectKey belongs to this warehouse + entityType namespace
+    // so callers cannot hijack another warehouse's evidence or an OrderLabel key in the same bucket.
+    const expectedPrefix = `evidence/${warehouseId}/${dto.entityType.toLowerCase()}/`;
+    if (!objectKey.startsWith(expectedPrefix)) {
+      throw new BadRequestException('非法的留证对象键前缀（objectKey 与当前仓库/业务类型不匹配）');
+    }
+    this.storage.resolveSafeKey(objectKey);
+
+    // Authoritative server-side customerId resolution (auto-backfills if omitted; blocks spoofing).
+    const resolvedCustomerId = await this.resolveEntityOwnership(
+      dto.entityType,
+      entityId,
+      warehouseId,
+      dto.customerId,
+    );
+
+    const head = await this.storage.headObject(objectKey);
     if (!head.exists) {
       throw new BadRequestException('对象存储中未找到已上传的文件，请重新上传后再提交');
     }
@@ -68,10 +204,10 @@ export class EvidenceService {
       created = await this.prisma.evidenceFile.create({
         data: {
           warehouseId,
-          customerId: dto.customerId?.trim() || null,
+          customerId: resolvedCustomerId,
           entityType: dto.entityType,
-          entityId: dto.entityId.trim(),
-          objectKey: dto.objectKey.trim(),
+          entityId,
+          objectKey,
           sha256,
           mediaType: dto.mediaType,
           sizeBytes: head.sizeBytes,
