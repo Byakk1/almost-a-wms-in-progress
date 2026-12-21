@@ -11,6 +11,7 @@ import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
 import { CreateWaveTemplateDto, UpdateWaveTemplateDto } from './dto/wave-template.dto';
+import { isValidCronExpression, isWaveTemplateDue } from './cron-schedule';
 import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
@@ -1195,6 +1196,10 @@ export class WavesService {
   async createTemplate(dto: CreateWaveTemplateDto, actor?: Actor) {
     const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId);
     if (!warehouseId) throw new BadRequestException('必须指定所属仓库（warehouseId）');
+    const scheduleCron = dto.scheduleCron?.trim() || '0 10,14 * * *';
+    if (!isValidCronExpression(scheduleCron)) {
+      throw new BadRequestException(`无效的 Cron 调度表达式：${scheduleCron}（需为标准 5 段格式，如 "0 10,14 * * *"）`);
+    }
     const created = await this.prisma.waveTemplate.create({
       data: {
         warehouseId,
@@ -1205,7 +1210,7 @@ export class WavesService {
         platformChannel: dto.platformChannel?.trim().toUpperCase() || null,
         maxOrders: dto.maxOrders ?? 50,
         cutoffHoursAhead: dto.cutoffHoursAhead ?? null,
-        scheduleCron: dto.scheduleCron?.trim() || '0 10,14 * * *',
+        scheduleCron,
         isActive: dto.isActive ?? true,
       },
       include: { warehouse: { select: { id: true, code: true, name: true } } },
@@ -1225,6 +1230,11 @@ export class WavesService {
     const existing = await this.prisma.waveTemplate.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('自动组波模板不存在');
     assertWarehouseAccess(existing.warehouseId);
+    if (dto.scheduleCron !== undefined && !isValidCronExpression(dto.scheduleCron.trim())) {
+      throw new BadRequestException(
+        `无效的 Cron 调度表达式：${dto.scheduleCron}（需为标准 5 段格式，如 "0 10,14 * * *"）`,
+      );
+    }
     const updated = await this.prisma.waveTemplate.update({
       where: { id },
       data: {
@@ -1339,14 +1349,45 @@ export class WavesService {
     };
   }
 
-  /** Called by ScheduledJobsService (`wave.auto_dispatch`) to evaluate active templates. */
-  async runDueTemplates() {
+  /**
+   * Called by ScheduledJobsService (`wave.auto_dispatch`, every 10 minutes) to evaluate active templates.
+   * Only triggers templates whose `scheduleCron` matches within the trailing 10-minute window in the
+   * warehouse's IANA timezone AND whose `lastRunAt` has not already covered that trigger minute.
+   */
+  async runDueTemplates(now: Date = new Date()) {
     const templates = await this.prisma.waveTemplate.findMany({
       where: { isActive: true },
+      include: { warehouse: { select: { timezone: true } } },
       orderBy: { createdAt: 'asc' },
     });
-    const results: Array<{ templateId: string; templateName: string; matchedOrders: number; waveNo: string | null }> = [];
+    const results: Array<{
+      templateId: string;
+      templateName: string;
+      matchedOrders: number;
+      waveNo: string | null;
+      skippedReason?: string;
+    }> = [];
+    let dueTemplates = 0;
     for (const tpl of templates) {
+      const tz = (tpl as { warehouse?: { timezone?: string | null } }).warehouse?.timezone ?? 'UTC';
+      const due = isWaveTemplateDue({
+        scheduleCron: tpl.scheduleCron,
+        lastRunAt: tpl.lastRunAt,
+        timezone: tz,
+        now,
+        windowMinutes: 10,
+      });
+      if (!due) {
+        results.push({
+          templateId: tpl.id,
+          templateName: tpl.name,
+          matchedOrders: 0,
+          waveNo: null,
+          skippedReason: 'NOT_DUE',
+        });
+        continue;
+      }
+      dueTemplates += 1;
       const res = await this.executeTemplateInternal(tpl);
       results.push({
         templateId: res.templateId,
@@ -1355,6 +1396,12 @@ export class WavesService {
         waveNo: res.createdWave?.waveNo ?? null,
       });
     }
-    return { evaluatedTemplates: templates.length, wavesCreated: results.filter((r) => r.waveNo).length, results };
+    return {
+      evaluatedTemplates: templates.length,
+      dueTemplates,
+      skippedTemplates: templates.length - dueTemplates,
+      wavesCreated: results.filter((r) => r.waveNo).length,
+      results,
+    };
   }
 }

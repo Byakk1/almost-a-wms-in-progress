@@ -14,6 +14,10 @@ import { PutawayRulesService } from '../putaway-rules/putaway-rules.service';
 import { StockCountsService } from '../stock-counts/stock-counts.service';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
 import { SerialsService } from '../serials/serials.service';
+import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
+import { PrintingService } from '../printing/printing.service';
+import { isValidCronExpression, isWaveTemplateDue } from '../waves/cron-schedule';
+import { WavesService } from '../waves/waves.service';
 
 describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD-309)', () => {
   // ─── PRD-304: Metric & Imperial Dual Unit Engine ─────────────────────────
@@ -448,6 +452,250 @@ describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD
         expect.objectContaining({
           where: { customerId: 'cust-B', productId: 'prod-B', serialNo: { in: ['SN-0001'] } },
         }),
+      );
+    });
+  });
+
+  // ─── Security & Review Hardening Regressions ────────────────────────────
+  describe('Zero-Trust Review Regressions (Label objectKey, Replenishment Over-Pick, Wave Cron)', () => {
+    it('never writes client-supplied labelUrl to OrderLabel.objectKey and blocks cross-warehouse objectKey reads in PrintingService', async () => {
+      const createdLabels: any[] = [];
+      const erpPrisma: any = {
+        outboundOrder: {
+          findFirst: jest.fn(async () => ({
+            id: 'ord-1',
+            orderNo: 'OUT-001',
+            warehouseId: 'wh-1',
+            customerId: 'cust-1',
+            status: 'ALLOCATED',
+            carrier: 'UPS',
+          })),
+          update: jest.fn(async () => ({})),
+        },
+        orderLabel: {
+          updateMany: jest.fn(async () => ({ count: 0 })),
+          create: jest.fn(async ({ data }: any) => {
+            createdLabels.push(data);
+            return { id: 'lbl-1', ...data };
+          }),
+        },
+        $transaction: jest.fn(async (fn: any) => fn(erpPrisma)),
+      };
+      const erpSvc = new ErpConnectorsService(
+        erpPrisma,
+        { log: jest.fn(async () => undefined) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+
+      // Missing contentBase64 (even with attacker-injected labelUrl) MUST be rejected
+      await expect(
+        erpSvc.erpUploadPlatformLabel(
+          'cust-1',
+          'OUT-001',
+          { trackingNo: 'TRK-1', labelUrl: 'labels/wh-2/OUT-999/secret.pdf' } as any,
+          { sub: 'erp-key-1' },
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Valid Base64 succeeds and ALWAYS sets objectKey = null (never attacker-controlled)
+      await erpSvc.erpUploadPlatformLabel(
+        'cust-1',
+        'OUT-001',
+        {
+          trackingNo: 'TRK-1',
+          format: 'ZPL',
+          contentBase64: Buffer.from('^XA^FDTEST^FS^XZ').toString('base64'),
+          labelUrl: 'labels/wh-2/OUT-999/secret.pdf',
+        } as any,
+        { sub: 'erp-key-1' },
+      );
+      expect(createdLabels[0].objectKey).toBeNull();
+
+      // Defense-in-depth: PrintingService refuses cross-warehouse or non-labels/ objectKey
+      const getBuffer = jest.fn();
+      const printPrisma: any = {
+        outboundOrder: {
+          findUnique: jest.fn(async () => ({
+            id: 'ord-1',
+            orderNo: 'OUT-001',
+            warehouseId: 'wh-1',
+            customer: { code: 'C1', name: 'C1' },
+            items: [],
+            labels: [{ format: 'PDF', contentBase64: null, objectKey: 'labels/wh-2/OUT-999/secret.pdf' }],
+          })),
+        },
+        printLog: { count: jest.fn(async () => 0), create: jest.fn() },
+      };
+      const printing = new PrintingService(
+        printPrisma,
+        { log: jest.fn() } as any,
+        {} as any,
+        { getBuffer } as any,
+      );
+      await expect(
+        printing.printDocument({ docType: 'SHIPPING_LABEL', entityId: 'ord-1', format: 'PDF' } as any, { sub: 'op-1' } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(getBuffer).not.toHaveBeenCalled();
+    });
+
+    it('consumes reserved frozenQty + extra availableQty atomically on replenishment over-pick (zero frozenQty leak)', async () => {
+      const invUpdateCalls: any[] = [];
+      const tx: any = {
+        replenishmentTask: {
+          findUnique: jest.fn(async () => ({
+            id: 'rep-1',
+            taskNo: 'REP-001',
+            warehouseId: 'wh-1',
+            customerId: 'cust-1',
+            productId: 'prod-1',
+            fromLocationId: 'loc-s1',
+            toLocationId: 'loc-p1',
+            requestedQty: 15,
+            status: 'PENDING',
+            reservedInventoryId: 'inv-src-1',
+            reservedQty: 10,
+            fromLocation: { code: 'S-01' },
+            toLocation: { code: 'P-01' },
+            product: { sku: 'SKU-1' },
+          })),
+          updateMany: jest.fn(async () => ({ count: 1 })),
+          findUniqueOrThrow: jest.fn(async () => ({ id: 'rep-1', status: 'COMPLETED', movedQty: 12 })),
+        },
+        inventory: {
+          findUnique: jest.fn(async () => ({
+            id: 'inv-src-1',
+            warehouseId: 'wh-1',
+            customerId: 'cust-1',
+            productId: 'prod-1',
+            storageType: 'PIECE',
+            inboundDate: new Date('2026-12-01'),
+            expiryDate: null,
+            batchNo: 'B1',
+            availableQty: 10,
+            frozenQty: 10,
+            totalQty: 20,
+          })),
+          updateMany: jest.fn(async (args: any) => {
+            invUpdateCalls.push(args);
+            return { count: 1 };
+          }),
+          findUniqueOrThrow: jest.fn(async () => ({
+            id: 'inv-src-1',
+            availableQty: 8,
+            frozenQty: 0,
+            totalQty: 8,
+          })),
+          findFirst: jest.fn(async () => null),
+          create: jest.fn(async () => ({ id: 'inv-dest-1', availableQty: 12, totalQty: 12 })),
+          aggregate: jest.fn(async () => ({ _sum: { totalQty: 8 } })),
+        },
+        location: { update: jest.fn(async () => ({})) },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const svc = new ReplenishmentService(
+        prisma,
+        { record: jest.fn(async () => undefined) } as any,
+        { log: jest.fn(async () => undefined) } as any,
+      );
+
+      // Over-pick qty = 12 > reservedQty = 10 -> MUST release all 10 frozenQty + deduct 2 availableQty
+      await svc.execute('rep-1', { movedQty: 12 }, { sub: 'op-1' });
+      expect(invUpdateCalls).toHaveLength(1);
+      expect(invUpdateCalls[0]).toEqual({
+        where: { id: 'inv-src-1', frozenQty: { gte: 10 }, availableQty: { gte: 2 }, totalQty: { gte: 12 } },
+        data: { frozenQty: { decrement: 10 }, availableQty: { decrement: 2 }, totalQty: { decrement: 12 } },
+      });
+    });
+
+    it('enforces 5-field scheduleCron, warehouse timezone, and window dedup in WavesService.runDueTemplates()', async () => {
+      expect(isValidCronExpression('0 10,14 * * *')).toBe(true);
+      expect(isValidCronExpression('invalid cron')).toBe(false);
+
+      // 10:05 America/Los_Angeles (PST = UTC-8 in Dec) => 18:05 UTC -> matches '0 10,14 * * *' within 10-min window
+      const tenOhFiveLA = new Date('2026-12-21T18:05:00Z');
+      expect(
+        isWaveTemplateDue({
+          scheduleCron: '0 10,14 * * *',
+          lastRunAt: null,
+          timezone: 'America/Los_Angeles',
+          now: tenOhFiveLA,
+          windowMinutes: 10,
+        }),
+      ).toBe(true);
+
+      // Already ran at 10:01 LA (18:01 UTC) -> deduped within same 10:00 window!
+      expect(
+        isWaveTemplateDue({
+          scheduleCron: '0 10,14 * * *',
+          lastRunAt: new Date('2026-12-21T18:01:00Z'),
+          timezone: 'America/Los_Angeles',
+          now: tenOhFiveLA,
+          windowMinutes: 10,
+        }),
+      ).toBe(false);
+
+      // 10:25 LA (18:25 UTC) -> outside 10-min window after 10:00 -> NOT due
+      const tenTwentyFiveLA = new Date('2026-12-21T18:25:00Z');
+      expect(
+        isWaveTemplateDue({
+          scheduleCron: '0 10,14 * * *',
+          lastRunAt: null,
+          timezone: 'America/Los_Angeles',
+          now: tenTwentyFiveLA,
+          windowMinutes: 10,
+        }),
+      ).toBe(false);
+
+      // End-to-end WavesService.runDueTemplates(): skips non-due template, executes only due template
+      const updateTemplateMock = jest.fn(async () => ({}));
+      const prisma: any = {
+        waveTemplate: {
+          findMany: jest.fn(async () => [
+            {
+              id: 'tpl-due',
+              warehouseId: 'wh-la',
+              name: 'LA 10AM Cutoff',
+              strategy: 'PICK_AND_PASS',
+              carrier: null,
+              orderShape: 'ALL',
+              platformChannel: null,
+              maxOrders: 50,
+              cutoffHoursAhead: null,
+              scheduleCron: '0 10,14 * * *',
+              isActive: true,
+              lastRunAt: null,
+              warehouse: { timezone: 'America/Los_Angeles' },
+            },
+            {
+              id: 'tpl-later',
+              warehouseId: 'wh-la',
+              name: 'LA 5PM Cutoff',
+              strategy: 'PICK_AND_PASS',
+              carrier: null,
+              orderShape: 'ALL',
+              platformChannel: null,
+              maxOrders: 50,
+              cutoffHoursAhead: null,
+              scheduleCron: '0 17 * * *',
+              isActive: true,
+              lastRunAt: null,
+              warehouse: { timezone: 'America/Los_Angeles' },
+            },
+          ]),
+          update: updateTemplateMock,
+        },
+        outboundOrder: { findMany: jest.fn(async () => []) },
+      };
+      const wavesSvc = new WavesService(prisma, { log: jest.fn() } as any);
+      const summary = await wavesSvc.runDueTemplates(tenOhFiveLA);
+      expect(summary.evaluatedTemplates).toBe(2);
+      expect(summary.dueTemplates).toBe(1);
+      expect(summary.skippedTemplates).toBe(1);
+      expect(updateTemplateMock).toHaveBeenCalledTimes(1);
+      expect(updateTemplateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'tpl-due' } }),
       );
     });
   });

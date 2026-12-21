@@ -99,11 +99,20 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
   private async resolveLabelBuffer(label: {
     contentBase64: string | null;
     objectKey?: string | null;
+    warehouseId?: string | null;
   }): Promise<Buffer | null> {
     if (label.contentBase64) {
       return decodeBase64Strict(label.contentBase64);
     }
     if (label.objectKey && this.evidenceStorage) {
+      const expectedPrefix = label.warehouseId ? `labels/${label.warehouseId}/` : 'labels/';
+      if (
+        !label.objectKey.startsWith(expectedPrefix) ||
+        label.objectKey.includes('..') ||
+        label.objectKey.includes('\\')
+      ) {
+        return null;
+      }
       try {
         return await this.evidenceStorage.getBuffer(label.objectKey);
       } catch {
@@ -460,7 +469,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
       const label = await this.prisma.orderLabel.findFirst({
         where: { outboundOrderId: order.id },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        select: { format: true, contentBase64: true, objectKey: true },
+        select: { format: true, contentBase64: true, objectKey: true, warehouseId: true },
       });
       if (!label) {
         recordSkip(order.orderNo, 'NO_LABEL');
@@ -567,7 +576,7 @@ export class OrderLabelBatchExportHandler implements ExportHandler {
         const label = await this.prisma.orderLabel.findFirst({
           where: { outboundOrderId: order.id },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          select: { format: true, contentBase64: true, objectKey: true, trackingNo: true },
+          select: { format: true, contentBase64: true, objectKey: true, warehouseId: true, trackingNo: true },
         });
         if (!label) {
           recordSkip(order.orderNo, 'NO_LABEL');

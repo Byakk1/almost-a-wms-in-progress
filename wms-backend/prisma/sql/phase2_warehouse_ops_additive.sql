@@ -128,7 +128,15 @@ CREATE TABLE IF NOT EXISTS "ProductSerial" (
   "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "ProductSerial_pkey" PRIMARY KEY ("id")
 );
-CREATE UNIQUE INDEX IF NOT EXISTS "ProductSerial_serialNo_key" ON "ProductSerial"("serialNo");
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname = 'public' AND indexname = 'ProductSerial_customerId_productId_serialNo_key'
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS "ProductSerial_serialNo_key" ON "ProductSerial"("serialNo");
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS "ProductSerial_warehouseId_productId_status_idx" ON "ProductSerial"("warehouseId", "productId", "status");
 CREATE INDEX IF NOT EXISTS "ProductSerial_customerId_status_idx" ON "ProductSerial"("customerId", "status");
 CREATE INDEX IF NOT EXISTS "ProductSerial_outboundOrderId_idx" ON "ProductSerial"("outboundOrderId");

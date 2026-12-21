@@ -250,22 +250,42 @@ export class ReplenishmentService {
       let ledgerSourceBefore: number;
       let ledgerSourceAfter: number;
 
-      if (reservedInvId && reservedQty >= qty) {
+      if (reservedInvId && reservedQty > 0) {
         source = await tx.inventory.findUnique({ where: { id: reservedInvId } });
         if (!source) {
           throw new BadRequestException(`预占的源存储位库存记录不存在（${reservedInvId}）`);
         }
-        const releaseExcess = reservedQty - qty;
-        const decRes = await tx.inventory.updateMany({
-          where: { id: source.id, frozenQty: { gte: reservedQty }, totalQty: { gte: qty } },
-          data: {
-            frozenQty: { decrement: reservedQty },
-            totalQty: { decrement: qty },
-            ...(releaseExcess > 0 ? { availableQty: { increment: releaseExcess } } : {}),
-          },
-        });
+        const decRes =
+          qty <= reservedQty
+            ? await tx.inventory.updateMany({
+                where: { id: source.id, frozenQty: { gte: reservedQty }, totalQty: { gte: qty } },
+                data: {
+                  frozenQty: { decrement: reservedQty },
+                  totalQty: { decrement: qty },
+                  ...(reservedQty - qty > 0
+                    ? { availableQty: { increment: reservedQty - qty } }
+                    : {}),
+                },
+              })
+            : await tx.inventory.updateMany({
+                where: {
+                  id: source.id,
+                  frozenQty: { gte: reservedQty },
+                  availableQty: { gte: qty - reservedQty },
+                  totalQty: { gte: qty },
+                },
+                data: {
+                  frozenQty: { decrement: reservedQty },
+                  availableQty: { decrement: qty - reservedQty },
+                  totalQty: { decrement: qty },
+                },
+              });
         if (decRes.count === 0) {
-          throw new BadRequestException(`源存储位 ${task.fromLocation.code} 预占冻结库存不足，无法完成补货`);
+          throw new BadRequestException(
+            qty > reservedQty
+              ? `源存储位 ${task.fromLocation.code} 预占冻结库存或超量可用库存不足，无法完成补货`
+              : `源存储位 ${task.fromLocation.code} 预占冻结库存不足，无法完成补货`,
+          );
         }
         postSource = await tx.inventory.findUniqueOrThrow({ where: { id: source.id } });
         ledgerSourceBefore = postSource.totalQty + qty;

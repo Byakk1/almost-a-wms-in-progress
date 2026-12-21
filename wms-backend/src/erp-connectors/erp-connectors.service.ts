@@ -897,14 +897,14 @@ export class ErpConnectorsService {
 
     const trackingNo = dto.trackingNo.trim();
     const format = dto.format ?? 'PDF';
-    let cleanedBase64: string | null = null;
-    if (dto.contentBase64?.trim()) {
-      cleanedBase64 = sanitizeBase64Payload(dto.contentBase64);
-      if (approxBase64Bytes(cleanedBase64) > MAX_LABEL_BYTES) {
-        throw new BadRequestException(`面单文件超过大小限制（最大 ${Math.round(MAX_LABEL_BYTES / 1024)} KB）`);
-      }
-    } else if (!dto.labelUrl?.trim()) {
-      throw new BadRequestException('必须提供 contentBase64 或 labelUrl 之一');
+    if (!dto.contentBase64?.trim()) {
+      throw new BadRequestException(
+        '半托管平台面单必须提供 Base64 编码的面单文件内容（contentBase64），禁止直接传入外部链接或内部对象路径',
+      );
+    }
+    const cleanedBase64 = sanitizeBase64Payload(dto.contentBase64);
+    if (approxBase64Bytes(cleanedBase64) > MAX_LABEL_BYTES) {
+      throw new BadRequestException(`面单文件超过大小限制（最大 ${Math.round(MAX_LABEL_BYTES / 1024)} KB）`);
     }
 
     const carrier = dto.carrier?.trim() || order.carrier || 'PLATFORM_CARRIER';
@@ -925,7 +925,8 @@ export class ErpConnectorsService {
           format,
           fileName,
           contentBase64: cleanedBase64,
-          objectKey: dto.labelUrl?.trim() || null,
+          // Never allow client-controlled input to write OrderLabel.objectKey (cross-tenant storage read risk)
+          objectKey: null,
           carrier,
           serviceLevel: dto.serviceLevel?.trim() || 'SEMI_MANAGED',
           trackingNo,

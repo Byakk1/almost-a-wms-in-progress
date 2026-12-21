@@ -398,14 +398,9 @@ export class ErpUploadPlatformLabelDto {
   @MaxLength(160)
   fileName?: string;
 
-  @IsOptional()
-  @IsString()
-  contentBase64?: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(500)
-  labelUrl?: string;
+  @IsString({ message: '必须提供 Base64 编码的面单文件（contentBase64）' })
+  @IsNotEmpty({ message: '必须提供 Base64 编码的面单文件（contentBase64）' })
+  contentBase64!: string;
 }
 
 export class ErpReturnItemDto {

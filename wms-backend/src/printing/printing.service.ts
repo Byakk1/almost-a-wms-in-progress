@@ -276,6 +276,14 @@ export class PrintingService {
 
     let labelBase64: string | null = latestLabel?.contentBase64 ?? null;
     if (!labelBase64 && latestLabel?.objectKey && this.evidenceStorage) {
+      const expectedPrefix = `labels/${order.warehouseId}/`;
+      if (
+        !latestLabel.objectKey.startsWith(expectedPrefix) ||
+        latestLabel.objectKey.includes('..') ||
+        latestLabel.objectKey.includes('\\')
+      ) {
+        throw new BadRequestException('面单对象存储路径无效或不属于当前仓库，拒绝读取');
+      }
       const buf = await this.evidenceStorage.getBuffer(latestLabel.objectKey);
       labelBase64 = buf.toString('base64');
     }
