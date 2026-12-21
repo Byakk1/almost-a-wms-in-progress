@@ -46,6 +46,8 @@ export class LocationsService {
     locationTypeConfigId?: string | null;
     minQty?: number;
     maxQty?: number;
+    dedicatedCustomerId?: string | null;
+    dedicatedProductId?: string | null;
   }) {
     const warehouseId = resolveScopedWarehouseForWrite(body.warehouseId);
     if (!warehouseId) {
@@ -67,6 +69,8 @@ export class LocationsService {
             locationTypeConfigId: body.locationTypeConfigId || null,
             minQty: body.minQty !== undefined ? Number(body.minQty) : 0,
             maxQty: body.maxQty !== undefined ? Number(body.maxQty) : 0,
+            dedicatedCustomerId: body.dedicatedCustomerId || null,
+            dedicatedProductId: body.dedicatedProductId || null,
           },
         });
         await this.opLog?.log(
@@ -111,6 +115,8 @@ export class LocationsService {
       locationType: 'PICK' | 'STORAGE';
       minQty: number;
       maxQty: number;
+      dedicatedCustomerId: string | null;
+      dedicatedProductId: string | null;
     }>,
   ) {
     try {

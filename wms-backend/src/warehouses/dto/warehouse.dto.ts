@@ -1,4 +1,4 @@
-import { IsBoolean, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 
 export class CreateWarehouseDto {
   @IsString()
@@ -26,6 +26,10 @@ export class CreateWarehouseDto {
   @IsString()
   @MaxLength(64)
   timezone?: string;
+
+  @IsOptional()
+  @IsIn(['METRIC', 'IMPERIAL'], { message: '度量衡仅支持 METRIC / IMPERIAL' })
+  unitSystem?: 'METRIC' | 'IMPERIAL';
 }
 
 export class UpdateWarehouseDto {
@@ -49,6 +53,10 @@ export class UpdateWarehouseDto {
   @IsString()
   @MaxLength(64)
   timezone?: string;
+
+  @IsOptional()
+  @IsIn(['METRIC', 'IMPERIAL'], { message: '度量衡仅支持 METRIC / IMPERIAL' })
+  unitSystem?: 'METRIC' | 'IMPERIAL';
 }
 
 export class ToggleWarehouseStatusDto {

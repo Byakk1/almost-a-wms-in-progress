@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { WavesService } from './waves.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
+import { CreateWaveTemplateDto, UpdateWaveTemplateDto } from './dto/wave-template.dto';
 import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 
@@ -32,6 +33,42 @@ export class WavesController {
   @Post('waves/auto-create')
   async autoCreate(@Body() body: AutoWaveDto) {
     return ok(await this.svc.autoCreate(body));
+  }
+
+  // ─── PRD-307: Scheduled Wave Templates (before :id routes) ──────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('waves/templates')
+  async listTemplates(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.svc.listTemplates(warehouseId));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('waves/templates')
+  async createTemplate(@Body() body: CreateWaveTemplateDto, @Req() req: { user: Actor }) {
+    return ok(await this.svc.createTemplate(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Patch('waves/templates/:id')
+  async updateTemplate(
+    @Param('id') id: string,
+    @Body() body: UpdateWaveTemplateDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.updateTemplate(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Delete('waves/templates/:id')
+  async deleteTemplate(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.deleteTemplate(id, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('waves/templates/:id/run')
+  async runTemplate(@Param('id') id: string) {
+    return ok(await this.svc.runTemplate(id));
   }
 
   // ─── Picker UPH productivity report (P2-05, before :id routes) ─────

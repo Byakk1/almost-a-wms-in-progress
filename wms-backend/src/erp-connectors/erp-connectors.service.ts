@@ -11,7 +11,8 @@ import { OperationLogService } from '../common/operation-log.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
-import { isUniqueViolation } from '../common/doc-no';
+import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
+import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import {
   computeBundleAvailableQty,
   resolveChannelSkuLines,
@@ -21,7 +22,10 @@ import {
   CreateChannelSkuMappingDto,
   CreateErpAppDto,
   ErpCreateOrderDto,
+  ErpCreateReceivingOrderDto,
+  ErpCreateReturnOrderDto,
   ErpCreateSkuDto,
+  ErpUploadPlatformLabelDto,
   ResolveSkuMappingsDto,
   UpdateErpAppDto,
 } from './dto/erp-connectors.dto';
@@ -755,6 +759,8 @@ export class ErpConnectorsService {
       customerRef: referenceNo,
       platformRef,
       platformCode: platform,
+      platformChannel: dto.platformChannel?.trim().toUpperCase() || platform,
+      shipByDeadlineAt: dto.shipByDeadlineAt,
       orderSource: `ERP_${platform}`,
       carrier: dto.shippingMethod?.trim() || undefined,
       serviceName: dto.shippingMethod?.trim() || undefined,
@@ -804,6 +810,332 @@ export class ErpConnectorsService {
     }
     const cancelled = await this.outboundOrders.cancel(order.id);
     return { orderId: cancelled.id, orderNo: cancelled.orderNo, status: cancelled.status };
+  }
+
+  // PRD-306: OpenERP Order Status & Tracking Pull
+  async erpGetOrder(customerId: string, refOrId: string) {
+    const key = refOrId.trim();
+    const order = await this.prisma.outboundOrder.findFirst({
+      where: {
+        customerId,
+        OR: [{ id: key }, { orderNo: key }, { customerRef: key }, { platformRef: key }],
+      },
+      include: {
+        warehouse: { select: { code: true, name: true } },
+        items: { include: { product: { select: { sku: true, name: true } } } },
+        boxes: {
+          select: {
+            boxNo: true,
+            actualWeight: true,
+            chargeWeight: true,
+            length: true,
+            width: true,
+            height: true,
+            status: true,
+          },
+        },
+        labels: {
+          where: { status: 'ACTIVE' },
+          select: { id: true, source: true, format: true, carrier: true, trackingNo: true, fileName: true, createdAt: true },
+        },
+      },
+    });
+    if (!order) {
+      throw new NotFoundException(`未找到单号为 ${key} 的本货主出库单`);
+    }
+    return {
+      orderId: order.id,
+      orderNo: order.orderNo,
+      customerRef: order.customerRef,
+      platformRef: order.platformRef,
+      platformChannel: order.platformChannel,
+      shipByDeadlineAt: order.shipByDeadlineAt,
+      warehouseCode: order.warehouse?.code ?? null,
+      status: order.status,
+      carrier: order.carrier,
+      trackingNo: order.trackingNo,
+      packageActualWeightKg: order.packageActualWeight !== null ? Number(order.packageActualWeight) : null,
+      allocatedAt: order.allocatedAt,
+      packedAt: order.packedAt,
+      shippedAt: order.shippedAt,
+      cancelledAt: order.cancelledAt,
+      exceptionReason: order.exceptionReason,
+      items: order.items.map((it) => ({
+        sku: it.product.sku,
+        name: it.product.name,
+        requiredQty: it.requiredQty,
+        pickedQty: it.pickedQty,
+        packedQty: it.packedQty,
+        shippedQty: it.shippedQty,
+      })),
+      boxes: order.boxes,
+      labels: order.labels,
+    };
+  }
+
+  // PRD-306: Semi-Managed Platform Official Label Pass-Through (Temu / TikTok / SHEIN PDF/ZPL)
+  async erpUploadPlatformLabel(
+    customerId: string,
+    refOrId: string,
+    dto: ErpUploadPlatformLabelDto,
+    actor?: { sub?: string },
+  ) {
+    const key = refOrId.trim();
+    const order = await this.prisma.outboundOrder.findFirst({
+      where: {
+        customerId,
+        OR: [{ id: key }, { orderNo: key }, { customerRef: key }, { platformRef: key }],
+      },
+      select: { id: true, orderNo: true, warehouseId: true, status: true, carrier: true },
+    });
+    if (!order) {
+      throw new NotFoundException(`未找到单号为 ${key} 的本货主出库单`);
+    }
+    if (order.status === 'SHIPPED' || order.status === 'SIGNED' || order.status === 'CANCELLED') {
+      throw new BadRequestException(`出库单 ${order.orderNo} 当前状态为 ${order.status}，不可再上传平台面单`);
+    }
+
+    const trackingNo = dto.trackingNo.trim();
+    const format = dto.format ?? 'PDF';
+    let cleanedBase64: string | null = null;
+    if (dto.contentBase64?.trim()) {
+      cleanedBase64 = sanitizeBase64Payload(dto.contentBase64);
+      if (approxBase64Bytes(cleanedBase64) > MAX_LABEL_BYTES) {
+        throw new BadRequestException(`面单文件超过大小限制（最大 ${Math.round(MAX_LABEL_BYTES / 1024)} KB）`);
+      }
+    } else if (!dto.labelUrl?.trim()) {
+      throw new BadRequestException('必须提供 contentBase64 或 labelUrl 之一');
+    }
+
+    const carrier = dto.carrier?.trim() || order.carrier || 'PLATFORM_CARRIER';
+    const fileName = dto.fileName?.trim() || `${order.orderNo}-${trackingNo}.${format.toLowerCase()}`;
+
+    return this.prisma.$transaction(async (tx) => {
+      // Void any previously active PLATFORM_PROVIDED label on this order to keep single active tracking
+      await tx.orderLabel.updateMany({
+        where: { outboundOrderId: order.id, source: 'PLATFORM_PROVIDED', status: 'ACTIVE' },
+        data: { status: 'VOIDED', voidedAt: new Date() },
+      });
+
+      const label = await tx.orderLabel.create({
+        data: {
+          outboundOrderId: order.id,
+          warehouseId: order.warehouseId,
+          source: 'PLATFORM_PROVIDED',
+          format,
+          fileName,
+          contentBase64: cleanedBase64,
+          objectKey: dto.labelUrl?.trim() || null,
+          carrier,
+          serviceLevel: dto.serviceLevel?.trim() || 'SEMI_MANAGED',
+          trackingNo,
+          status: 'ACTIVE',
+          uploadedBy: actor?.sub ?? 'open-erp',
+        },
+      });
+
+      await tx.outboundOrder.update({
+        where: { id: order.id },
+        data: {
+          trackingNo,
+          carrier,
+        },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'OUTBOUND_ORDER',
+          entityId: order.id,
+          action: 'UPLOAD_PLATFORM_LABEL',
+          afterData: { labelId: label.id, trackingNo, carrier, format, source: 'PLATFORM_PROVIDED' },
+          description: `OpenERP 上传半托管平台面单（${order.orderNo} / ${trackingNo}），自动豁免尾程运费`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return {
+        labelId: label.id,
+        orderId: order.id,
+        orderNo: order.orderNo,
+        source: label.source,
+        carrier,
+        trackingNo,
+        format,
+        fileName,
+      };
+    });
+  }
+
+  // PRD-306: OpenERP Inbound ASN Creation
+  async erpCreateReceivingOrder(
+    customerId: string,
+    dto: ErpCreateReceivingOrderDto,
+    actor?: { sub?: string },
+  ) {
+    const platform = (dto.platform?.trim() || 'CUSTOM_ERP').toUpperCase();
+    const externalAsnNo = dto.externalAsnNo.trim();
+
+    const existing = await this.prisma.receivingOrder.findFirst({
+      where: { customerId, externalAsnNo },
+      select: { id: true, receivingNo: true, status: true },
+    });
+    if (existing) {
+      return { duplicate: true, receivingOrderId: existing.id, receivingNo: existing.receivingNo, status: existing.status };
+    }
+
+    const resolved = await this.resolveSkusForCustomer(
+      customerId,
+      platform,
+      dto.items.map((i) => ({ skuCode: i.skuCode, qty: i.expectedQty })),
+    );
+    if (resolved.unresolvedSkus.length > 0) {
+      throw new BadRequestException(`以下 ASN 商品 SKU 未注册：${resolved.unresolvedSkus.join(', ')}`);
+    }
+
+    const warehouseId = await this.resolveWarehouseForErp(customerId, dto.warehouseId, dto.warehouseCode, platform);
+    const totalExpected = resolved.lines.reduce((s, l) => s + l.requiredQty, 0);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('receiving_order_no'))`;
+      const prefix = dailyPrefix('IN');
+      const last = await tx.receivingOrder.findFirst({
+        where: { receivingNo: { startsWith: prefix } },
+        orderBy: { receivingNo: 'desc' },
+        select: { receivingNo: true },
+      });
+      const receivingNo = nextDocNo(prefix, last?.receivingNo ?? null);
+
+      const created = await tx.receivingOrder.create({
+        data: {
+          receivingNo,
+          customerId,
+          warehouseId,
+          externalAsnNo,
+          trackingNo: dto.trackingNo?.trim() || null,
+          storageType: dto.storageType?.trim().toUpperCase() === 'FBA' ? 'FBA' : 'DROPSHIP',
+          containerNo: dto.containerNo?.trim() || null,
+          sealNo: dto.sealNo?.trim() || null,
+          arrivalType: dto.arrivalType?.trim().toUpperCase() || 'PARCEL',
+          palletCount: dto.palletCount ?? null,
+          cartonCount: dto.cartonCount ?? null,
+          expectedQuantity: totalExpected,
+          status: 'PENDING',
+          items: {
+            create: resolved.lines.map((l) => ({
+              productId: l.productId,
+              expectedQty: l.requiredQty,
+            })),
+          },
+        },
+        include: { items: true },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'RECEIVING_ORDER',
+          entityId: created.id,
+          action: 'CREATE',
+          afterData: { receivingNo, externalAsnNo, expectedQuantity: totalExpected, source: `ERP_${platform}` },
+          description: `OpenERP 推送入库预报 ${receivingNo}（ASN: ${externalAsnNo}）`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return {
+        duplicate: false,
+        receivingOrderId: created.id,
+        receivingNo: created.receivingNo,
+        status: created.status,
+        expectedQuantity: created.expectedQuantity,
+      };
+    });
+  }
+
+  // PRD-306: OpenERP Return Forecast (RMA) Creation
+  async erpCreateReturnOrder(
+    customerId: string,
+    dto: ErpCreateReturnOrderDto,
+    actor?: { sub?: string },
+  ) {
+    const platform = (dto.platform?.trim() || 'CUSTOM_ERP').toUpperCase();
+    const resolved = await this.resolveSkusForCustomer(
+      customerId,
+      platform,
+      dto.items.map((i) => ({ skuCode: i.skuCode, qty: i.expectedQty })),
+    );
+    if (resolved.unresolvedSkus.length > 0) {
+      throw new BadRequestException(`以下退货商品 SKU 未注册：${resolved.unresolvedSkus.join(', ')}`);
+    }
+
+    let outboundOrderId: string | null = null;
+    let resolvedWhId = dto.warehouseId;
+    if (dto.outboundOrderRef?.trim()) {
+      const ref = dto.outboundOrderRef.trim();
+      const orig = await this.prisma.outboundOrder.findFirst({
+        where: {
+          customerId,
+          OR: [{ id: ref }, { orderNo: ref }, { customerRef: ref }, { platformRef: ref }],
+        },
+        select: { id: true, warehouseId: true },
+      });
+      if (orig) {
+        outboundOrderId = orig.id;
+        resolvedWhId ??= orig.warehouseId;
+      }
+    }
+
+    const warehouseId = await this.resolveWarehouseForErp(customerId, resolvedWhId, dto.warehouseCode, platform);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('return_order_no'))`;
+      const prefix = dailyPrefix('RMA');
+      const last = await tx.returnOrder.findFirst({
+        where: { returnNo: { startsWith: prefix } },
+        orderBy: { returnNo: 'desc' },
+        select: { returnNo: true },
+      });
+      const returnNo = nextDocNo(prefix, last?.returnNo ?? null);
+
+      const created = await tx.returnOrder.create({
+        data: {
+          returnNo,
+          warehouseId,
+          customerId,
+          outboundOrderId,
+          trackingNo: dto.trackingNo?.trim() || null,
+          carrier: dto.carrier?.trim() || null,
+          reason: dto.reason?.trim() || null,
+          status: 'EXPECTED',
+          items: {
+            create: resolved.lines.map((l) => ({
+              productId: l.productId,
+              expectedQty: l.requiredQty,
+            })),
+          },
+        },
+        include: { items: true },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'RETURN_ORDER',
+          entityId: created.id,
+          action: 'CREATE',
+          afterData: { returnNo, trackingNo: created.trackingNo, itemCount: created.items.length },
+          description: `OpenERP 推送退货预报 ${returnNo}`,
+          operatorId: actor?.sub,
+        },
+        tx,
+      );
+
+      return {
+        returnOrderId: created.id,
+        returnNo: created.returnNo,
+        status: created.status,
+      };
+    });
   }
 
   // ─── 4. Shopify Direct Connector (HMAC Webhook + Order Pull + Push) ───

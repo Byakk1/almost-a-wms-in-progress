@@ -39,6 +39,7 @@ export class WarehousesService {
       address: w.address ?? null,
       pickupAddress: w.pickupAddress ?? null,
       timezone: w.timezone,
+      unitSystem: (w as any).unitSystem ?? 'METRIC',
       isActive: w.isActive,
       createdAt: w.createdAt,
     }));
@@ -50,11 +51,12 @@ export class WarehousesService {
     const address = dto.address?.trim() || null;
     const pickupAddress = dto.pickupAddress?.trim() || null;
     const timezone = dto.timezone?.trim() || 'UTC';
+    const unitSystem = dto.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC';
 
     try {
       return await this.prisma.$transaction(async (tx) => {
         const created = await tx.warehouse.create({
-          data: { code, name, address, pickupAddress, timezone, isActive: true },
+          data: { code, name, address, pickupAddress, timezone, unitSystem, isActive: true },
         });
         await this.opLog.log(
           {
@@ -74,6 +76,7 @@ export class WarehousesService {
           address: created.address ?? null,
           pickupAddress: created.pickupAddress ?? null,
           timezone: created.timezone,
+          unitSystem: (created as any).unitSystem ?? 'METRIC',
           isActive: created.isActive,
           createdAt: created.createdAt,
         };
@@ -95,6 +98,7 @@ export class WarehousesService {
     if (dto.address !== undefined) data.address = dto.address.trim() || null;
     if (dto.pickupAddress !== undefined) data.pickupAddress = dto.pickupAddress.trim() || null;
     if (dto.timezone !== undefined) data.timezone = dto.timezone.trim() || 'UTC';
+    if (dto.unitSystem !== undefined) data.unitSystem = dto.unitSystem;
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.warehouse.update({ where: { id }, data });
@@ -107,11 +111,13 @@ export class WarehousesService {
             name: existing.name,
             address: existing.address,
             timezone: existing.timezone,
+            unitSystem: existing.unitSystem,
           },
           afterData: {
             name: updated.name,
             address: updated.address,
             timezone: updated.timezone,
+            unitSystem: updated.unitSystem,
           },
           description: `更新仓库 ${updated.code}（${updated.name}）`,
           operatorId: actor?.sub,
@@ -125,6 +131,7 @@ export class WarehousesService {
         address: updated.address ?? null,
         pickupAddress: updated.pickupAddress ?? null,
         timezone: updated.timezone,
+        unitSystem: updated.unitSystem,
         isActive: updated.isActive,
         createdAt: updated.createdAt,
       };
@@ -166,6 +173,7 @@ export class WarehousesService {
         address: updated.address ?? null,
         pickupAddress: updated.pickupAddress ?? null,
         timezone: updated.timezone,
+        unitSystem: updated.unitSystem,
         isActive: updated.isActive,
         createdAt: updated.createdAt,
       };

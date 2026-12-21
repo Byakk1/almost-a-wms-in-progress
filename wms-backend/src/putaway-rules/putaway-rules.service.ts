@@ -14,10 +14,15 @@ export interface TaskForRec {
   id: string;
   warehouseId: string;
   itemType: string | null;
+  customerId?: string | null;
+  productId?: string | null;
+  batchNo?: string | null;
+  qty?: number;
 }
 export interface RuleRow {
   warehouseId: string;
   zone: string;
+  strategy?: string | null;
   productCategory: string | null;
   priority: number;
   effectiveFrom?: Date | null;
@@ -28,10 +33,26 @@ export interface LocationRow {
   code: string;
   warehouseId: string;
   zone: string | null;
+  locationType?: string | null;
+  dedicatedCustomerId?: string | null;
+  dedicatedProductId?: string | null;
+  maxQty?: number | null;
+}
+export interface OccupiedBinCandidate {
+  locationId: string;
+  locationCode: string;
+  warehouseId: string;
+  zone: string | null;
+  customerId: string;
+  productId: string;
+  batchNo: string | null;
+  currentQty: number;
+  maxQty?: number | null;
 }
 export interface Recommendation {
   recommendedLocationId: string | null;
   recommendedLocationCode: string | null;
+  matchedStrategy?: string;
 }
 
 @Injectable()
@@ -62,6 +83,7 @@ export class PutawayRulesService {
       data: {
         warehouseId,
         zone: dto.zone.trim(),
+        strategy: dto.strategy ?? 'EMPTY_BY_ZONE',
         productCategory: dto.productCategory?.trim() || null,
         priority: dto.priority ?? 0,
         isActive: dto.isActive ?? true,
@@ -107,6 +129,7 @@ export class PutawayRulesService {
       where: { id },
       data: {
         ...(dto.zone !== undefined ? { zone: dto.zone.trim() } : {}),
+        ...(dto.strategy !== undefined ? { strategy: dto.strategy } : {}),
         ...(dto.productCategory !== undefined
           ? { productCategory: dto.productCategory?.trim() || null }
           : {}),
@@ -166,6 +189,10 @@ export class PutawayRulesService {
     tasks: TaskForRec[],
     rules: RuleRow[],
     emptyLocations: LocationRow[],
+    context?: {
+      occupiedSameSkuBins?: OccupiedBinCandidate[];
+      dedicatedPickBins?: Array<LocationRow & { currentQty: number }>;
+    },
   ): Map<string, Recommendation> {
     const used = new Set<string>();
     const result = new Map<string, Recommendation>();
@@ -183,26 +210,83 @@ export class PutawayRulesService {
         whRules.find((r) => r.productCategory === cat) ??
         whRules.find((r) => r.productCategory === '*' || r.productCategory === null);
 
-      let loc: LocationRow | undefined;
-      if (rule) {
-        loc = emptyLocations.find(
+      const strategy = rule?.strategy ?? 'EMPTY_BY_ZONE';
+      let matchedLoc: { id: string; code: string } | undefined;
+      let matchedStrategy = 'EMPTY_FALLBACK';
+
+      // Strategy 1: DIRECT_TO_PICK — route straight to a dedicated PICK bin that is below maxQty
+      if (
+        strategy === 'DIRECT_TO_PICK' &&
+        task.customerId &&
+        task.productId &&
+        context?.dedicatedPickBins?.length
+      ) {
+        const pickHit = context.dedicatedPickBins.find(
+          (b) =>
+            b.warehouseId === task.warehouseId &&
+            b.dedicatedCustomerId === task.customerId &&
+            b.dedicatedProductId === task.productId &&
+            (!b.maxQty || b.currentQty + (task.qty ?? 1) <= b.maxQty),
+        );
+        if (pickHit) {
+          matchedLoc = { id: pickHit.id, code: pickHit.code };
+          matchedStrategy = 'DIRECT_TO_PICK';
+        }
+      }
+
+      // Strategy 2: CONSOLIDATE_SAME_SKU_LOT — merge into an occupied bin holding the same (customer, product, batch)
+      if (
+        !matchedLoc &&
+        strategy === 'CONSOLIDATE_SAME_SKU_LOT' &&
+        task.customerId &&
+        task.productId &&
+        context?.occupiedSameSkuBins?.length
+      ) {
+        const consolHit = context.occupiedSameSkuBins.find(
+          (b) =>
+            b.warehouseId === task.warehouseId &&
+            (!rule?.zone || b.zone === rule.zone) &&
+            b.customerId === task.customerId &&
+            b.productId === task.productId &&
+            (b.batchNo ?? null) === (task.batchNo ?? null) &&
+            (!b.maxQty || b.currentQty + (task.qty ?? 1) <= b.maxQty),
+        );
+        if (consolHit) {
+          matchedLoc = { id: consolHit.locationId, code: consolHit.locationCode };
+          matchedStrategy = 'CONSOLIDATE_SAME_SKU_LOT';
+        }
+      }
+
+      // Strategy 3: EMPTY_BY_ZONE (or fallback when DIRECT_TO_PICK / CONSOLIDATE had no eligible bin)
+      if (!matchedLoc && rule) {
+        const emptyZone = emptyLocations.find(
           (l) =>
             l.warehouseId === task.warehouseId &&
             l.zone === rule.zone &&
             !used.has(l.id),
         );
+        if (emptyZone) {
+          used.add(emptyZone.id);
+          matchedLoc = { id: emptyZone.id, code: emptyZone.code };
+          matchedStrategy = 'EMPTY_BY_ZONE';
+        }
       }
-      if (!loc) {
-        loc = emptyLocations.find(
+      if (!matchedLoc) {
+        const anyEmpty = emptyLocations.find(
           (l) => l.warehouseId === task.warehouseId && !used.has(l.id),
         );
+        if (anyEmpty) {
+          used.add(anyEmpty.id);
+          matchedLoc = { id: anyEmpty.id, code: anyEmpty.code };
+          matchedStrategy = 'EMPTY_FALLBACK';
+        }
       }
 
-      if (loc) {
-        used.add(loc.id);
+      if (matchedLoc) {
         result.set(task.id, {
-          recommendedLocationId: loc.id,
-          recommendedLocationCode: loc.code,
+          recommendedLocationId: matchedLoc.id,
+          recommendedLocationCode: matchedLoc.code,
+          matchedStrategy,
         });
       } else {
         result.set(task.id, {

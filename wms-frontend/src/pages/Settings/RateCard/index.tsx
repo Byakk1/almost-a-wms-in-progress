@@ -506,14 +506,22 @@ const RateCardManage: React.FC = () => {
               <Input placeholder={tr('e.g. CANADAPOST', '例如 CANADAPOST')} />
             </Form.Item>
           )}
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-4 gap-3">
             <Form.Item label={tr('Currency', '币种')} name="currency" rules={[{ required: true }]}>
               <Input />
+            </Form.Item>
+            <Form.Item label={tr('Unit System', '度量衡')} name="unitSystem">
+              <Select
+                options={[
+                  { value: 'METRIC', label: tr('Metric (kg/cm/CBM)', '公制 (kg/cm/CBM)') },
+                  { value: 'IMPERIAL', label: tr('Imperial (lb/oz/in/cu.ft)', '英制 (lb/oz/in/cu.ft)') },
+                ]}
+              />
             </Form.Item>
             <Form.Item
               label={tr('DIM Divisor', '体积重除数')}
               name="dimDivisor"
-              tooltip={tr('5000 for Express / Air, 6000 for Ground', '快递默认 5000，北美陆运常用 6000')}
+              tooltip={tr('5000/6000 Metric; 139/166 Imperial', '公制默认 5000/6000；美制默认 139/166')}
             >
               <InputNumber min={100} max={100000} precision={0} style={{ width: '100%' }} />
             </Form.Item>
@@ -523,6 +531,22 @@ const RateCardManage: React.FC = () => {
               tooltip={tr('If volWeight <= actualWeight * ratio, bill actual weight', '如填 1.5：体积重 ≤ 实重 × 1.5 时免计泡')}
             >
               <InputNumber min={1} max={20} step={0.1} precision={2} style={{ width: '100%' }} placeholder="—" />
+            </Form.Item>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item
+              label={tr('Peak Season Months (Storage)', '旺季月份（仓储价卡）')}
+              name="peakSeasonMonths"
+              tooltip={tr('Comma-separated months, e.g. 10,11,12', '逗号分隔月份，如 10,11,12')}
+            >
+              <Input placeholder="10,11,12" />
+            </Form.Item>
+            <Form.Item
+              label={tr('Peak Rent Multiplier', '旺季仓租乘数')}
+              name="peakMultiplier"
+              tooltip={tr('Storage unit price multiplier during peak months, e.g. 1.5', '旺季期间仓储单价乘数，如 1.50')}
+            >
+              <InputNumber min={1} max={10} step={0.1} precision={2} style={{ width: '100%' }} placeholder="1.50" />
             </Form.Item>
           </div>
           <Form.Item

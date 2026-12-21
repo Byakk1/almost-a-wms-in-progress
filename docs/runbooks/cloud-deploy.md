@@ -68,8 +68,10 @@ TRUST_PROXY=1
 BILLING_TIMEZONE=America/Toronto
 SNAPSHOT_TIMEZONE=America/Toronto
 
-# 当前阶段暂不启用定时任务与进程内快照调度
-SNAPSHOT_JOB=off
+# 生产默认开启进程内定时任务与每日仓租快照（底层由 Postgres JobLock 分布式租约防重）
+SNAPSHOT_JOB=on
+# 可选：快照缺口或调度异常主动推送 Webhook（兼容 Slack / 飞书 / 钉钉 / 自定义回调）
+# OPS_ALERT_WEBHOOK_URL=https://hooks.example.com/services/xxx
 ```
 
 > **为什么不需要配置 `EXTRA_CORS_ORIGINS`？**
@@ -116,7 +118,7 @@ bash deploy/deploy.sh down
 
 ## 5. 上线后待办备忘（按需后续开启）
 
-1. **每日数据库备份（高优先级）**：阿里云托管 Supabase 无托管 PITR，正式跑真实客户单后请按 [backup-and-restore.md](./backup-and-restore.md) 在服务器配置每日 `pg_dump` + 异地同步。
-2. **每日仓租快照**：启用仓租月结功能前，再接入外部 Cron 每日调用 `take-storage-snapshot.ts` 与 `--check-gaps --days=7` 监控（或在单实例下将 `SNAPSHOT_JOB` 改为 `on`）。
+1. **每日数据库备份（高优先级）**：托管 PostgreSQL 若无托管 PITR，请使用内置备份容器（`docker compose -f docker-compose.prod.yml --profile backup up -d`）或按 [backup-and-restore.md](./backup-and-restore.md) 配置每日 `pg_dump` + 异地同步，并定期在空库执行恢复演练。
+2. **每日仓租快照与缺口告警**：默认 `SNAPSHOT_JOB=on`（由 Postgres `JobLock` 防重），每日 `00:05` 自动拍取日快照、`00:30` 自动执行 `storage.snapshot.audit` 7 天连续性巡检；一旦缺失将自动发布置顶站内告警公告，并推送至 `OPS_ALERT_WEBHOOK_URL`（如已配置）。
 3. **多区域仓库结构化地址**：确保生产库中所有需要本土自动计税的仓库（如加拿大/澳新示例仓）均采用 `CC/REGION/City` 结构化地址前缀（例如 `CA/ON/Toronto`、`AU/VIC/Melbourne`）。
-4. **增量数据库升级校验**：若升级已有生产库，请按序执行 `wms-backend/prisma/sql/p0_1_*.sql` 至 `p2_2_*.sql` 共 7 份幂等增量脚本；在干净测试库可直接运行 `node scripts/bootstrap-clean-db.mjs`（会自动回放全部 `prisma/sql/*.sql` 并执行 `check-schema-parity.ts` 零漂移校验）。
+4. **版本化 SQL 增量升级（Migration Ledger）**：升级已有生产库时，严禁手工翻查文件名！请先备份数据库，再运行 `node scripts/migrate-sql.mjs status --allow-prod` 检查待执行脚本，随后运行 `node scripts/migrate-sql.mjs up --allow-prod`（由 `_cherry_sql_migrations` 版本表自动追踪已执行的 SQL 与 SHA-256 校验和，确保零遗漏、零重复）；在干净测试库可直接运行 `node scripts/bootstrap-clean-db.mjs`（自动回放全部 `prisma/sql/*.sql`、登记迁移账本并执行 `check-schema-parity.ts` 零漂移校验）。

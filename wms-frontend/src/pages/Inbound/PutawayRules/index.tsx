@@ -19,6 +19,7 @@ interface PutawayRuleRow {
   warehouseId: string;
   warehouse?: { id: string; code: string; name: string };
   zone: string;
+  strategy?: string;
   productCategory: string | null;
   priority: number;
   isActive: boolean;
@@ -57,7 +58,7 @@ const PutawayRulesPage: React.FC = () => {
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ priority: 10, isActive: true, productCategory: '*' });
+    form.setFieldsValue({ priority: 10, isActive: true, productCategory: '*', strategy: 'EMPTY_BY_ZONE' });
     setModalOpen(true);
   };
 
@@ -67,6 +68,7 @@ const PutawayRulesPage: React.FC = () => {
     form.setFieldsValue({
       warehouseId: row.warehouseId,
       zone: row.zone,
+      strategy: row.strategy ?? 'EMPTY_BY_ZONE',
       productCategory: row.productCategory ?? '*',
       priority: row.priority,
       isActive: row.isActive,
@@ -83,6 +85,7 @@ const PutawayRulesPage: React.FC = () => {
       const payload = {
         warehouseId: vals.warehouseId,
         zone: vals.zone,
+        strategy: vals.strategy ?? 'EMPTY_BY_ZONE',
         productCategory: vals.productCategory?.trim() || null,
         priority: vals.priority ?? 0,
         isActive: vals.isActive ?? true,
@@ -236,6 +239,15 @@ const PutawayRulesPage: React.FC = () => {
               <InputNumber className="w-full" />
             </Form.Item>
           </div>
+          <Form.Item name="strategy" label={tr('Putaway Strategy', '上架策略')}>
+            <Select
+              options={[
+                { value: 'EMPTY_BY_ZONE', label: tr('Empty Bin in Zone', '按库区推荐空位') },
+                { value: 'CONSOLIDATE_SAME_SKU_LOT', label: tr('Consolidate Same SKU & Lot', '同 SKU/同批次优先合库') },
+                { value: 'DIRECT_TO_PICK', label: tr('Direct to Dedicated Pick Bin', '直补固定拣货位') },
+              ]}
+            />
+          </Form.Item>
           <Form.Item name="productCategory" label={tr('Product Item Type (* = catch-all)', '匹配商品品类（* 表示兜底）')}>
             <Input placeholder="* / ELECTRONICS / COLD_CHAIN" className="v4-mono" />
           </Form.Item>

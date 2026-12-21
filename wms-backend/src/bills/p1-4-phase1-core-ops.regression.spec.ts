@@ -1,0 +1,454 @@
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import {
+  cbmToCuft,
+  computeChargeableWeight,
+  kgToLb,
+  kgToOz,
+  lbToKg,
+  ozToKg,
+} from '../billing-charges/dim-weight';
+import { BillsService } from './bills.service';
+import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
+import { ReplenishmentService } from '../replenishment/replenishment.service';
+import { PutawayRulesService } from '../putaway-rules/putaway-rules.service';
+import { StockCountsService } from '../stock-counts/stock-counts.service';
+import { RateCardsService } from '../rate-cards/rate-cards.service';
+import { SerialsService } from '../serials/serials.service';
+
+describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD-309)', () => {
+  // ─── PRD-304: Metric & Imperial Dual Unit Engine ─────────────────────────
+  describe('PRD-304: Imperial DIM Weight, Boundary Snapping & Rate Card Scaling', () => {
+    it('prevents 1.00 lb and 15.99 oz floating-point boundary drift and computes imperial L*W*H/139', () => {
+      // Exact 1 lb -> kg -> lb must snap cleanly to 1 (never 1.0000001 jumping into 2 lb tier)
+      expect(kgToLb(lbToKg(1))).toBe(1);
+      expect(kgToOz(ozToKg(16))).toBe(16);
+      expect(kgToOz(ozToKg(15.99))).toBeCloseTo(15.99, 2);
+
+      // Box 12 in x 10 in x 10 in = 1200 in3 -> / 139 = 8.6331 lb vs actual 5 lb
+      const imp = computeChargeableWeight({
+        actualWeightKg: lbToKg(5),
+        lengthCm: 12 * 2.54,
+        widthCm: 10 * 2.54,
+        heightCm: 10 * 2.54,
+        dimDivisor: 139,
+        unitSystem: 'IMPERIAL',
+      });
+      expect(imp.unitSystem).toBe('IMPERIAL');
+      expect(imp.basis).toBe('VOLUMETRIC');
+      expect(imp.chargeableWeightLb).toBeCloseTo(8.6331, 3);
+      expect(cbmToCuft(1)).toBeCloseTo(35.3147, 3);
+    });
+
+    it('BillsService auto-matches WEIGHT_LB / PER_LB freight and PER_CUFT_DAY storage for US imperial cards', async () => {
+      const prisma: any = {
+        surcharge: { findMany: jest.fn(async () => []) },
+        taxRate: { findMany: jest.fn(async () => []) },
+        dictionary: { findMany: jest.fn(async () => []) },
+        outboundOrder: {
+          findMany: jest.fn(async () => [
+            {
+              id: 'ord-us-1',
+              orderNo: 'OB-US-001',
+              customerId: 'cust-us',
+              warehouseId: 'wh-us',
+              status: 'SHIPPED',
+              shippedAt: new Date('2026-12-10T12:00:00Z'),
+              carrier: 'USPS',
+              recipientCountry: 'US',
+              recipientProvince: 'CA',
+              recipientZip: '90210',
+              packageActualWeight: lbToKg(2), // 2.00 lb
+              totalWeightKg: lbToKg(2),
+              warehouse: { code: 'WH-US-LAX', address: 'US/CA/LosAngeles', timezone: 'UTC' },
+              boxes: [],
+              items: [{ requiredQty: 1, packedQty: 1, shippedQty: 1 }],
+              labels: [],
+            },
+          ]),
+        },
+        receivingOrder: { findMany: jest.fn(async () => []) },
+        returnOrder: { findMany: jest.fn(async () => []) },
+        transitOrder: { findMany: jest.fn(async () => []) },
+        pickupOrder: { findMany: jest.fn(async () => []) },
+        packagingConsumption: { findMany: jest.fn(async () => []) },
+        fbaChargeRecord: { findMany: jest.fn(async () => []) },
+        manualCharge: { findMany: jest.fn(async () => []) },
+        fuelSurchargeRate: { findMany: jest.fn(async () => []) },
+        odaRemoteArea: { findMany: jest.fn(async () => []) },
+        currency: { findMany: jest.fn(async () => [{ code: 'USD', exchangeRateToBase: 1 }]) },
+        customer: { findUnique: jest.fn(async () => ({ customDimDivisor: null })) },
+        vasWorkOrder: { findMany: jest.fn(async () => []) },
+        inventorySnapshotRun: {
+          findFirst: jest.fn(async () => ({ snapshotDate: new Date('2026-12-01T00:00:00Z') })),
+          findMany: jest.fn(async () =>
+            Array.from({ length: 31 }, (_, i) => ({ snapshotDate: new Date(Date.UTC(2026, 11, i + 1)) })),
+          ),
+        },
+        inventoryDailySnapshot: {
+          findMany: jest.fn(async () => [
+            // 1 CBM = 35.3147 cu.ft @ $0.10/cu.ft/day = $3.53
+            { id: 'sn-us', warehouseId: 'wh-us', inventoryId: 'inv-us', storageType: 'DROPSHIP', volumeCbm: 1, ageDays: 5, snapshotDate: new Date('2026-12-05T00:00:00Z') },
+          ]),
+          count: jest.fn(async () => 0),
+        },
+        lpnDailySnapshot: { findMany: jest.fn(async () => []) },
+        warehouse: { findMany: jest.fn(async () => [{ id: 'wh-us', code: 'WH-US-LAX', address: 'US/CA/LosAngeles' }]) },
+        inventoryTransaction: { count: jest.fn(async () => 1) },
+      };
+
+      const rateCards: any = {
+        resolveDimPolicy: jest.fn(async () => ({ dimDivisor: 139, dimExemptionRatio: null, unitSystem: 'IMPERIAL' })),
+        quote: jest.fn(async (dto: any) => {
+          if (dto.type === 'FULFILLMENT' && dto.itemCode === 'OUTBOUND_HANDLING') {
+            if (dto.tierBasis === 'WEIGHT_KG') throw new Error('no metric tier');
+            if (dto.tierBasis === 'WEIGHT_LB') {
+              return { rateCardName: 'US Ops', currency: 'USD', chargeUnit: 'PER_ORDER', quoteOnRequest: false, amount: 2.5 };
+            }
+          }
+          if (dto.type === 'SHIPPING') {
+            if (dto.tierBasis === 'WEIGHT_KG') throw new Error('no metric tier');
+            if (dto.tierBasis === 'WEIGHT_LB') {
+              // $3.00/lb * 2 lb = $6.00
+              return { rateCardName: 'USPS Imperial', currency: 'USD', chargeUnit: 'PER_LB', quoteOnRequest: false, amount: Number((3 * (dto.quantity ?? 1)).toFixed(2)) };
+            }
+          }
+          if (dto.type === 'STORAGE') {
+            return {
+              rateCardName: 'US CuFt Storage',
+              currency: 'USD',
+              chargeUnit: 'PER_CUFT_DAY',
+              rangeStart: 0,
+              rangeEnd: null,
+              unitPrice: 0.1,
+              quoteOnRequest: false,
+              amount: 0.1,
+            };
+          }
+          throw new Error('unmatched');
+        }),
+      };
+
+      const svc = new BillsService(prisma, rateCards, { log: jest.fn() } as any);
+      const res: any = await (svc as any).compute('cust-us', '2026-12', [], [], undefined, 'USD');
+      const byType = new Map<string, any>(res.lines.map((l: any) => [l.feeType, l]));
+
+      expect(byType.get('OUTBOUND_HANDLING')?.totalAmount).toBe(2.5);
+      expect(byType.get('SHIPPING')?.totalAmount).toBe(6);
+      expect(byType.get('STORAGE_DROPSHIP')?.totalAmount).toBe(3.53);
+    });
+  });
+
+  // ─── PRD-306: Semi-Managed Platform Label Freight Exemption & Tracking Match ─
+  describe('PRD-306: PLATFORM_PROVIDED Label Freight Exemption & Ship Tracking Guard', () => {
+    it('exempts warehouse freight and bills optional PLATFORM_LABEL_PRINT_FEE for PLATFORM_PROVIDED orders', async () => {
+      const prisma: any = {
+        surcharge: { findMany: jest.fn(async () => []) },
+        taxRate: { findMany: jest.fn(async () => []) },
+        dictionary: { findMany: jest.fn(async () => []) },
+        outboundOrder: {
+          findMany: jest.fn(async () => [
+            {
+              id: 'ord-semi-1',
+              orderNo: 'OB-TEMU-001',
+              customerId: 'cust-1',
+              warehouseId: 'wh-1',
+              status: 'SHIPPED',
+              shippedAt: new Date('2026-12-12T12:00:00Z'),
+              carrier: 'TEMU_OFFICIAL',
+              trackingNo: 'TMU123456789',
+              recipientCountry: 'US',
+              recipientProvince: 'CA',
+              recipientZip: '90001',
+              packageActualWeight: 1,
+              totalWeightKg: 1,
+              warehouse: { code: 'WH-1', address: 'US/CA/LA', timezone: 'UTC' },
+              boxes: [{ id: 'b1' }],
+              items: [{ requiredQty: 1, packedQty: 1, shippedQty: 1 }],
+              labels: [{ id: 'lbl-1', source: 'PLATFORM_PROVIDED', status: 'ACTIVE', carrierAccount: null }],
+            },
+          ]),
+        },
+        receivingOrder: { findMany: jest.fn(async () => []) },
+        returnOrder: { findMany: jest.fn(async () => []) },
+        transitOrder: { findMany: jest.fn(async () => []) },
+        pickupOrder: { findMany: jest.fn(async () => []) },
+        packagingConsumption: { findMany: jest.fn(async () => []) },
+        fbaChargeRecord: { findMany: jest.fn(async () => []) },
+        manualCharge: { findMany: jest.fn(async () => []) },
+        fuelSurchargeRate: { findMany: jest.fn(async () => []) },
+        odaRemoteArea: { findMany: jest.fn(async () => []) },
+        currency: { findMany: jest.fn(async () => [{ code: 'USD', exchangeRateToBase: 1 }]) },
+        customer: { findUnique: jest.fn(async () => ({ customDimDivisor: null })) },
+        vasWorkOrder: { findMany: jest.fn(async () => []) },
+        inventorySnapshotRun: { findFirst: jest.fn(async () => null), findMany: jest.fn(async () => []) },
+        inventoryDailySnapshot: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
+        inventoryTransaction: { count: jest.fn(async () => 0) },
+      };
+      const rateCards: any = {
+        resolveDimPolicy: jest.fn(async () => ({ dimDivisor: 5000, dimExemptionRatio: null })),
+        quote: jest.fn(async (dto: any) => {
+          if (dto.itemCode === 'OUTBOUND_HANDLING') {
+            return { rateCardName: 'Ops', currency: 'USD', chargeUnit: 'PER_ORDER', quoteOnRequest: false, amount: 3.0 };
+          }
+          if (dto.itemCode === 'PLATFORM_LABEL_PRINT_FEE') {
+            return { rateCardName: 'Extra', currency: 'USD', chargeUnit: 'PER_LABEL', quoteOnRequest: false, amount: 0.5 };
+          }
+          throw new Error('SHIPPING must not be called for PLATFORM_PROVIDED label');
+        }),
+      };
+
+      const svc = new BillsService(prisma, rateCards, { log: jest.fn() } as any);
+      const res: any = await (svc as any).compute('cust-1', '2026-12', [], [], undefined, 'USD');
+      const byType = new Map<string, any>(res.lines.map((l: any) => [l.feeType, l]));
+
+      expect(byType.has('SHIPPING')).toBe(false);
+      expect(byType.get('OUTBOUND_HANDLING')?.totalAmount).toBe(3.0);
+      expect(byType.get('PLATFORM_LABEL_PRINT_FEE')?.totalAmount).toBe(0.5);
+      expect(res.total).toBe(3.5);
+    });
+
+    it('blocks ship() when scanned trackingNo mismatches bound PLATFORM_PROVIDED label trackingNo', async () => {
+      const tx: any = {
+        outboundOrder: {
+          findUnique: jest.fn(async () => ({
+            id: 'ord-semi-1',
+            orderNo: 'OB-TEMU-001',
+            warehouseId: 'wh-1',
+            customerId: 'cust-1',
+            status: 'PACKED',
+            carrier: 'TEMU_OFFICIAL',
+            trackingNo: 'TMU123456789',
+            items: [],
+          })),
+        },
+        orderIntercept: { findFirst: jest.fn(async () => null) },
+        orderLabel: {
+          findFirst: jest.fn(async () => ({ trackingNo: 'TMU123456789', fileName: 'temu.pdf' })),
+        },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const svc = new OutboundOrdersService(prisma, { log: jest.fn() } as any, { record: jest.fn() } as any);
+
+      await expect(
+        svc.ship('ord-semi-1', { trackingNo: 'WRONG-TRACKING-999' }),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  // ─── PRD-307: Empty Pick-Bin Replenishment, Hard Reservation & Putaway Strategies ─
+  describe('PRD-307: Empty Pick-Bin Replenishment & Consolidation Putaway', () => {
+    it('replenishes a sold-out dedicated PICK bin (0 inventory rows) and hard-reserves source STORAGE stock', async () => {
+      const storageInv = {
+        id: 'inv-store-1',
+        warehouseId: 'wh-1',
+        customerId: 'cust-1',
+        productId: 'prod-1',
+        locationId: 'loc-store-1',
+        batchNo: 'LOT-A',
+        availableQty: 100,
+        frozenQty: 0,
+        totalQty: 100,
+        location: { id: 'loc-store-1', code: 'S-01-01' },
+      };
+
+      const tx: any = {
+        $executeRaw: jest.fn(async () => 1),
+        inventory: {
+          updateMany: jest.fn(async ({ data }: any) => {
+            storageInv.availableQty -= data.availableQty.decrement;
+            storageInv.frozenQty += data.frozenQty.increment;
+            return { count: 1 };
+          }),
+          findUniqueOrThrow: jest.fn(async () => ({ ...storageInv })),
+        },
+        replenishmentTask: {
+          findFirst: jest.fn(async () => null),
+          create: jest.fn(async ({ data }: any) => ({ id: 'rp-1', ...data })),
+        },
+      };
+
+      const prisma: any = {
+        location: {
+          findMany: jest.fn(async () => [
+            {
+              id: 'loc-pick-1',
+              code: 'P-01-01',
+              warehouseId: 'wh-1',
+              locationType: 'PICK',
+              minQty: 10,
+              maxQty: 40,
+              dedicatedCustomerId: 'cust-1',
+              dedicatedProductId: 'prod-1',
+            },
+          ]),
+        },
+        inventory: {
+          findMany: jest.fn(async () => []), // COMPLETELY SOLD OUT EMPTY PICK BIN!
+          findFirst: jest.fn(async () => storageInv),
+        },
+        replenishmentTask: { findFirst: jest.fn(async () => null) },
+        $transaction: jest.fn(async (fn: any) => fn(tx)),
+      };
+
+      const invTx = { record: jest.fn(async () => undefined) };
+      const opLog = { log: jest.fn(async () => undefined) };
+      const svc = new ReplenishmentService(prisma, invTx as any, opLog as any);
+
+      const res = await svc.scanAndGenerate({ warehouseId: 'wh-1' });
+      expect(res.createdCount).toBe(1);
+      expect(res.tasks[0].requestedQty).toBe(40);
+      expect(res.tasks[0].reservedInventoryId).toBe('inv-store-1');
+      expect(res.tasks[0].reservedQty).toBe(40);
+      expect(storageInv.availableQty).toBe(60);
+      expect(storageInv.frozenQty).toBe(40);
+      expect(invTx.record).toHaveBeenCalledWith(expect.objectContaining({ type: 'FREEZE', qtyChange: -40 }), tx);
+    });
+
+    it('recommends CONSOLIDATE_SAME_SKU_LOT and DIRECT_TO_PICK bins before falling back to empty bins', () => {
+      const svc = new PutawayRulesService({} as any);
+      const recs = svc.recommendForTasks(
+        [
+          { id: 't1', warehouseId: 'wh-1', itemType: 'FAST', customerId: 'c1', productId: 'p1', batchNo: 'B1', qty: 5 },
+          { id: 't2', warehouseId: 'wh-1', itemType: 'BULK', customerId: 'c1', productId: 'p2', batchNo: 'B2', qty: 10 },
+        ],
+        [
+          { warehouseId: 'wh-1', zone: 'A', strategy: 'DIRECT_TO_PICK', productCategory: 'FAST', priority: 20 },
+          { warehouseId: 'wh-1', zone: 'B', strategy: 'CONSOLIDATE_SAME_SKU_LOT', productCategory: 'BULK', priority: 10 },
+        ],
+        [{ id: 'empty-1', code: 'E-01', warehouseId: 'wh-1', zone: 'B' }],
+        {
+          dedicatedPickBins: [
+            { id: 'pick-1', code: 'P-01', warehouseId: 'wh-1', zone: 'A', dedicatedCustomerId: 'c1', dedicatedProductId: 'p1', maxQty: 20, currentQty: 5 },
+          ],
+          occupiedSameSkuBins: [
+            { locationId: 'occ-1', locationCode: 'B-02', warehouseId: 'wh-1', zone: 'B', customerId: 'c1', productId: 'p2', batchNo: 'B2', currentQty: 10, maxQty: 50 },
+          ],
+        },
+      );
+
+      expect(recs.get('t1')?.recommendedLocationCode).toBe('P-01');
+      expect(recs.get('t1')?.matchedStrategy).toBe('DIRECT_TO_PICK');
+      expect(recs.get('t2')?.recommendedLocationCode).toBe('B-02');
+      expect(recs.get('t2')?.matchedStrategy).toBe('CONSOLIDATE_SAME_SKU_LOT');
+    });
+  });
+
+  // ─── PRD-309: StockCount Batched GROUP BY, Practical SoD & Scoped Serials ──
+  describe('PRD-309: StockCount Batch Approval (Zero N+1), SoD & Scoped ProductSerial', () => {
+    it('uses a single groupBy query instead of N per-line aggregates and enforces practical SoD', async () => {
+      const groupByMock = jest.fn(async () => []);
+      const aggregateMock = jest.fn();
+      const tx: any = {
+        $executeRaw: jest.fn(async () => 1),
+        stockCount: {
+          findUnique: jest.fn(async () => ({
+            id: 'sc-1',
+            countNo: 'SC-261221-0001',
+            warehouseId: 'wh-1',
+            status: 'REVIEW',
+            thresholdPct: 5,
+            isOpening: false,
+            startedAt: new Date('2026-12-21T00:00:00Z'),
+            createdAt: new Date('2026-12-21T00:00:00Z'),
+            lines: [
+              {
+                id: 'l1',
+                inventoryId: 'inv-1',
+                productId: 'p1',
+                customerId: 'c1',
+                locationId: 'loc-1',
+                batchNo: null,
+                snapshotQty: 10,
+                countedQty: 10,
+                recountQty: null,
+                finalQty: 10,
+                countedBy: 'whadmin@test.local',
+                location: { code: 'A-01' },
+                product: { sku: 'SKU-1' },
+              },
+            ],
+          })),
+          updateMany: jest.fn(async () => ({ count: 1 })),
+          findUniqueOrThrow: jest.fn(async () => ({ id: 'sc-1', status: 'APPROVED' })),
+        },
+        stockCountLine: { updateMany: jest.fn(async () => ({ count: 1 })) },
+        inventoryTransaction: { groupBy: groupByMock, aggregate: aggregateMock },
+        inventory: { updateMany: jest.fn(async () => ({ count: 0 })) },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const opLog = { log: jest.fn(async () => undefined) };
+      const svc = new StockCountsService(prisma, opLog as any, { record: jest.fn() } as any);
+
+      // Non-SUPER_ADMIN self-approval must be rejected by SoD
+      await expect(
+        svc.approve('sc-1', {}, { sub: 'u1', email: 'whadmin@test.local', role: 'WAREHOUSE_ADMIN' }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // SUPER_ADMIN self-approval succeeds with SoD_OVERRIDE audit log and single groupBy (0 aggregate calls!)
+      const okRes = await svc.approve('sc-1', {}, { sub: 'sa1', email: 'whadmin@test.local', role: 'SUPER_ADMIN' });
+      expect(okRes.status).toBe('APPROVED');
+      expect(groupByMock).toHaveBeenCalledTimes(1);
+      expect(aggregateMock).not.toHaveBeenCalled();
+      expect(opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          afterData: expect.objectContaining({ sodOverride: true }),
+        }),
+        tx,
+      );
+    });
+
+    it('enforces practical SoD on RateCardsService.approve() (blocks FINANCE self-approve, logs SUPER_ADMIN override)', async () => {
+      const card = {
+        id: 'rc-1',
+        name: 'Test Card',
+        type: 'FULFILLMENT',
+        status: 'PENDING_REVIEW',
+        isDefault: false,
+        submittedBy: 'fin-1',
+        reviewNote: null,
+        items: [{ id: 'it-1', itemCode: 'OUTBOUND_HANDLING', tierBasis: 'NONE', chargeUnit: 'PER_ORDER', unitPrice: 3, quoteOnRequest: false, rangeStart: null, rangeEnd: null }],
+      };
+      const prisma: any = {
+        rateCard: {
+          findUnique: jest.fn(async () => card),
+          update: jest.fn(async ({ data }: any) => ({ ...card, ...data })),
+        },
+        $transaction: jest.fn(async (fn: any) => fn(prisma)),
+      };
+      const opLog = { log: jest.fn(async () => undefined) };
+      const svc = new RateCardsService(prisma, opLog as any);
+
+      await expect(svc.approve('rc-1', 'ok', 'fin-1', 'FINANCE')).rejects.toThrow(ForbiddenException);
+
+      const approved = await svc.approve('rc-1', 'solo admin override', 'fin-1', 'SUPER_ADMIN');
+      expect(approved.status).toBe('ACTIVE');
+      expect(opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          afterData: expect.objectContaining({ sodOverride: true }),
+        }),
+        prisma,
+      );
+    });
+
+    it('scopes ProductSerial duplicate check to (customerId, productId, serialNo)', async () => {
+      const findMany = jest.fn(async () => []);
+      const createMany = jest.fn(async () => ({ count: 1 }));
+      const tx: any = { productSerial: { findMany, createMany } };
+      const svc = new SerialsService({} as any, { log: jest.fn() } as any);
+
+      await svc.registerReceivedSerialsInTx(tx, {
+        warehouseId: 'wh-1',
+        customerId: 'cust-B',
+        productId: 'prod-B',
+        receivingOrderId: 'rec-1',
+        serialNos: ['SN-0001'],
+      });
+
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { customerId: 'cust-B', productId: 'prod-B', serialNo: { in: ['SN-0001'] } },
+        }),
+      );
+    });
+  });
+});

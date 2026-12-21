@@ -3,6 +3,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsDateString,
   IsInt,
   IsNumber,
   IsOptional,
@@ -62,6 +63,8 @@ export class CreateOutboundOrderDto {
   @IsOptional() @IsString() customerRef?: string;
   @IsOptional() @IsString() platformRef?: string;
   @IsOptional() @IsString() platformCode?: string;
+  @IsOptional() @IsString() platformChannel?: string; // PRD-306: TIKTOK_SEMI | TEMU_SEMI | SHEIN_SEMI | AMAZON_FBM | SHOPIFY
+  @IsOptional() @IsDateString() shipByDeadlineAt?: string; // PRD-306: 24h/48h 平台 SLA 截单时间
   @IsOptional() @IsString() orderSource?: string;
   @IsOptional() @IsString() creator?: string;
   @IsOptional() @IsString() inboundOrderNo?: string;

@@ -72,7 +72,11 @@ export interface ListBillsParams {
 
 export interface Actual { code: string; amount: number }
 
-export type ConfirmationCode = 'EXPORT_ZERO_RATED' | 'TAX_REVIEW_ACCEPTED' | 'STORAGE_GAPS_ACCEPTED';
+export type ConfirmationCode =
+  | 'EXPORT_ZERO_RATED'
+  | 'TAX_REVIEW_ACCEPTED'
+  | 'STORAGE_GAPS_ACCEPTED'
+  | 'UNPRICED_WAIVED';
 
 export interface CustomerOption { id: string; code: string; name: string }
 
@@ -83,6 +87,7 @@ export const CONFIRMATION_TRIGGERS: { code: ConfirmationCode; needle: string; la
   { code: 'EXPORT_ZERO_RATED', needle: '出口零税率', label: '已复核出口零税率（EXPORT_ZERO_RATED）' },
   { code: 'TAX_REVIEW_ACCEPTED', needle: '无法识别', label: '已确认目的地省份无法识别、该单按未计税处理（TAX_REVIEW_ACCEPTED）' },
   { code: 'STORAGE_GAPS_ACCEPTED', needle: '仓储费缺少库存快照', label: '已确认缺少库存快照的日期不计仓储费（STORAGE_GAPS_ACCEPTED）' },
+  { code: 'UNPRICED_WAIVED', needle: '__UNPRICED_ITEMS__', label: '已复核待核价项目，财务显式豁免按 0 元结账（UNPRICED_WAIVED，仅财务/超管）' },
 ];
 
 export const toNum = (v: number | string | null | undefined): number => {

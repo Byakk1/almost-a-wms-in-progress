@@ -625,6 +625,47 @@ export class StockCountsService {
       }
 
       const since = count.startedAt ?? count.createdAt;
+
+      // PRD-309: Practical Segregation of Duties (SoD) — non-SUPER_ADMIN counters cannot self-approve.
+      const selfCounted = Boolean(
+        resolved.email &&
+          count.lines.some((l) => l.countedBy && l.countedBy.toLowerCase() === resolved.email!.toLowerCase()),
+      );
+      if (selfCounted && resolved.role !== 'SUPER_ADMIN') {
+        throw new ForbiddenException(
+          '职责分离（SoD）：盘点录入人与审批人不可为同一账号，请交由其他管理员或超级管理员复核审批',
+        );
+      }
+      const sodOverride = selfCounted && resolved.role === 'SUPER_ADMIN';
+
+      // PRD-309: Single batched GROUP BY query eliminates N+1 per-line inventoryTransaction.aggregate calls.
+      const movementMap = new Map<string, number>();
+      const movKey = (productId: string, locationId: string, batchNo: string | null) =>
+        `${productId}@@${locationId}@@${batchNo ?? ''}`;
+      if (typeof (tx.inventoryTransaction as any).groupBy === 'function' && count.lines.length > 0) {
+        const productIds = [...new Set(count.lines.map((l) => l.productId))];
+        const locationIds = [...new Set(count.lines.map((l) => l.locationId))];
+        const grouped = await (tx.inventoryTransaction as any).groupBy({
+          by: ['productId', 'locationId', 'batchNo'],
+          _sum: { qtyChange: true },
+          where: {
+            warehouseId: count.warehouseId,
+            productId: { in: productIds },
+            locationId: { in: locationIds },
+            createdAt: { gte: since },
+            type: { in: [...MOVEMENT_TYPES] },
+          },
+        });
+        for (const g of grouped as Array<{
+          productId: string;
+          locationId: string;
+          batchNo: string | null;
+          _sum: { qtyChange: number | null };
+        }>) {
+          movementMap.set(movKey(g.productId, g.locationId, g.batchNo ?? null), Number(g._sum.qtyChange ?? 0));
+        }
+      }
+
       const evaluated: Array<{
         line: (typeof count.lines)[number];
         movementSinceStart: number;
@@ -636,18 +677,23 @@ export class StockCountsService {
 
       for (const line of count.lines) {
         const finalQty = line.finalQty ?? line.recountQty ?? line.countedQty ?? 0;
-        const txAgg = await tx.inventoryTransaction.aggregate({
-          _sum: { qtyChange: true },
-          where: {
-            warehouseId: count.warehouseId,
-            productId: line.productId,
-            locationId: line.locationId,
-            batchNo: line.batchNo ?? null,
-            createdAt: { gte: since },
-            type: { in: [...MOVEMENT_TYPES] },
-          },
-        });
-        const movementSinceStart = Number(txAgg._sum.qtyChange ?? 0);
+        let movementSinceStart = 0;
+        if (typeof (tx.inventoryTransaction as any).groupBy === 'function') {
+          movementSinceStart = movementMap.get(movKey(line.productId, line.locationId, line.batchNo ?? null)) ?? 0;
+        } else {
+          const txAgg = await tx.inventoryTransaction.aggregate({
+            _sum: { qtyChange: true },
+            where: {
+              warehouseId: count.warehouseId,
+              productId: line.productId,
+              locationId: line.locationId,
+              batchNo: line.batchNo ?? null,
+              createdAt: { gte: since },
+              type: { in: [...MOVEMENT_TYPES] },
+            },
+          });
+          movementSinceStart = Number(txAgg._sum.qtyChange ?? 0);
+        }
         const expectedQty = line.snapshotQty + movementSinceStart;
         const varianceQty = finalQty - expectedQty;
         const variancePct =
@@ -669,10 +715,32 @@ export class StockCountsService {
         );
       }
 
+      // PRD-309: Batch-approve zero-variance, zero-movement non-opening lines in 1 SQL round-trip.
+      const zeroFastPathIds: string[] = [];
+      const toProcess: typeof evaluated = [];
+      for (const item of evaluated) {
+        if (
+          item.varianceQty === 0 &&
+          item.movementSinceStart === 0 &&
+          !(count.isOpening && item.finalQty > 0) &&
+          item.line.finalQty === item.finalQty
+        ) {
+          zeroFastPathIds.push(item.line.id);
+        } else {
+          toProcess.push(item);
+        }
+      }
+      if (zeroFastPathIds.length > 0 && typeof tx.stockCountLine?.updateMany === 'function') {
+        await tx.stockCountLine.updateMany({
+          where: { id: { in: zeroFastPathIds } },
+          data: { status: 'APPROVED', varianceQty: 0, movementSinceStart: 0 },
+        });
+      }
+
       let adjustedLines = 0;
       let openingLines = 0;
 
-      for (const item of evaluated) {
+      for (const item of toProcess) {
         const { line, movementSinceStart, finalQty, varianceQty } = item;
 
         await tx.stockCountLine.update({
@@ -778,14 +846,17 @@ export class StockCountsService {
             openingLines++;
           }
         }
+      }
 
-        // Unfreeze inventory rows that were frozen by short-pick exception once counted & approved.
-        if (typeof tx.inventory?.updateMany === 'function') {
-          await tx.inventory.updateMany({
-            where: { id: line.inventoryId, inventoryStatus: 'FROZEN' },
-            data: { inventoryStatus: 'QUALIFIED' },
-          });
-        }
+      // PRD-309: Batch-unfreeze all inventory rows frozen by short-pick exceptions in 1 SQL statement.
+      const allCountedInvIds = [
+        ...new Set(evaluated.map((e) => e.line.inventoryId).filter((invId): invId is string => Boolean(invId))),
+      ];
+      if (allCountedInvIds.length > 0 && typeof tx.inventory?.updateMany === 'function') {
+        await tx.inventory.updateMany({
+          where: { id: { in: allCountedInvIds }, inventoryStatus: 'FROZEN' },
+          data: { inventoryStatus: 'QUALIFIED' },
+        });
       }
 
       const acc = computeAccuracy(
@@ -809,14 +880,15 @@ export class StockCountsService {
             openingLines,
             locationIraPct: acc.locationIraPct,
             skuAccuracyPct: acc.skuAccuracyPct,
+            ...(sodOverride ? { sodOverride: true } : {}),
           },
-          description: `审批通过盘点单 ${count.countNo}（调账 ${adjustedLines} 行，期初建账 ${openingLines} 行，库位 IRA ${acc.locationIraPct}%）`,
+          description: `审批通过盘点单 ${count.countNo}（调账 ${adjustedLines} 行，期初建账 ${openingLines} 行，库位 IRA ${acc.locationIraPct}%）${sodOverride ? ' [SoD_OVERRIDE]' : ''}`,
         },
         tx,
       );
 
       return tx.stockCount.findUniqueOrThrow({ where: { id } });
-    });
+    }, { timeout: 60000 });
   }
 
   async cancel(id: string) {

@@ -143,9 +143,9 @@ export class RateCardsController {
   async approve(
     @Param('id') id: string,
     @Body() body: { note?: string },
-    @Req() req: { user?: { sub?: string } },
+    @Req() req: { user?: { sub?: string; role?: string } },
   ) {
-    return ok(await this.svc.approve(id, body?.note, req.user?.sub));
+    return ok(await this.svc.approve(id, body?.note, req.user?.sub, req.user?.role));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

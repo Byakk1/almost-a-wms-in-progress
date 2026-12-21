@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import request from '../../utils/request';
 import { useDashboardResource } from './useDashboardResource';
 import { useTabStore } from '../../store/tabs';
+import { useRole } from '../../router/permissions';
 import { useI18n } from '../../i18n';
 import QuickOrderModal from '../../components/workbench/QuickOrderModal';
 import {
@@ -99,6 +100,7 @@ function statusToTone(raw: string): V4Tone {
 
 const Dashboard: React.FC = () => {
   const { tr } = useI18n();
+  const role = useRole();
   const navigate = useNavigate();
   const addTab = useTabStore((s) => s.addTab);
 
@@ -106,6 +108,20 @@ const Dashboard: React.FC = () => {
   const [feedFilter, setFeedFilter] = useState<'all' | 'outbound' | 'receiving' | 'exception'>('all');
   const [show30DayKpis, setShow30DayKpis] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [snapshotGapDays, setSnapshotGapDays] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (role !== 'SUPER_ADMIN' && role !== 'WAREHOUSE_ADMIN' && role !== 'FINANCE') return;
+    request
+      .get('/storage-snapshots/gaps', { params: { days: 7 }, silentError: true } as any)
+      .then((res: any) => {
+        const missing = res?.data?.missingDays;
+        setSnapshotGapDays(Array.isArray(missing) ? missing : []);
+      })
+      .catch(() => {
+        // Non-blocking ops banner
+      });
+  }, [role]);
 
   const [feedRows, setFeedRows] = useState<ShipmentFeedRow[]>([]);
   const [alertItems, setAlertItems] = useState<AlertCardItem[]>([]);
@@ -302,6 +318,36 @@ const Dashboard: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {/* PRD-305: P0 Storage Snapshot Continuity Alert Banner */}
+      {snapshotGapDays.length > 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-[13px]"
+          style={{
+            borderColor: 'var(--red)',
+            backgroundColor: 'color-mix(in srgb, var(--red) 8%, var(--surface))',
+            color: 'var(--heading)',
+          }}
+        >
+          <div className="flex items-center gap-2.5">
+            <IconAlert size={18} />
+            <span>
+              <strong>{tr('Storage Snapshot Gap Detected:', '仓租日快照缺失告警：')}</strong>{' '}
+              {tr(
+                `Missing ${snapshotGapDays.length} day(s) in the last 7 days (${snapshotGapDays.join(', ')}). Monthly storage billing may be incomplete.`,
+                `近 7 天缺少 ${snapshotGapDays.length} 天日快照（${snapshotGapDays.join('、')}），请立即排查定时任务并补跑快照，防止月结仓租漏算。`,
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => openPage('/fee/billing', 'Customer Bills')}
+            className="v4-btn-ghost h-8 px-3 text-[12px] font-semibold"
+          >
+            {tr('Inspect Billing & Snapshots', '前往账单与快照中心')}
+          </button>
+        </div>
+      )}
+
       {/* Row 1: 4 Live Floating KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
         <V4KpiCard

@@ -9,7 +9,12 @@ import { Type } from 'class-transformer';
  * Each one maps to exactly one warning the engine raises; the engine refuses to
  * clear a flag that was not explicitly confirmed (PRD §10 decision 2 / §5.2).
  */
-export const CONFIRMATION_CODES = ['EXPORT_ZERO_RATED', 'TAX_REVIEW_ACCEPTED', 'STORAGE_GAPS_ACCEPTED'] as const;
+export const CONFIRMATION_CODES = [
+  'EXPORT_ZERO_RATED',
+  'TAX_REVIEW_ACCEPTED',
+  'STORAGE_GAPS_ACCEPTED',
+  'UNPRICED_WAIVED',
+] as const;
 export type ConfirmationCode = (typeof CONFIRMATION_CODES)[number];
 
 /** A carrier-invoiced amount for a PASS_THROUGH surcharge (e.g. FUEL). */

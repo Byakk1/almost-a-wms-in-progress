@@ -2,12 +2,19 @@ import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsDateString,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   MaxLength,
 } from 'class-validator';
+
+export const PUTAWAY_STRATEGIES = [
+  'EMPTY_BY_ZONE',
+  'CONSOLIDATE_SAME_SKU_LOT',
+  'DIRECT_TO_PICK',
+] as const;
 
 export class CreatePutawayRuleDto {
   @IsString()
@@ -18,6 +25,12 @@ export class CreatePutawayRuleDto {
   @IsNotEmpty({ message: '请填写推荐库区（zone）' })
   @MaxLength(64)
   zone!: string;
+
+  @IsOptional()
+  @IsIn(PUTAWAY_STRATEGIES as unknown as string[], {
+    message: `上架策略可选：${PUTAWAY_STRATEGIES.join(' / ')}`,
+  })
+  strategy?: (typeof PUTAWAY_STRATEGIES)[number];
 
   @IsOptional()
   @IsString()
@@ -48,6 +61,12 @@ export class UpdatePutawayRuleDto {
   @IsNotEmpty()
   @MaxLength(64)
   zone?: string;
+
+  @IsOptional()
+  @IsIn(PUTAWAY_STRATEGIES as unknown as string[], {
+    message: `上架策略可选：${PUTAWAY_STRATEGIES.join(' / ')}`,
+  })
+  strategy?: (typeof PUTAWAY_STRATEGIES)[number];
 
   @IsOptional()
   @IsString()

@@ -4,7 +4,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { ok } from '../common/api-response';
 import { FinalizeBillDto, GenerateBillDto, ListBillsQueryDto } from './dto/bill.dto';
 
-type StaffReq = { user?: { sub?: string } };
+type StaffReq = { user?: { sub?: string; role?: string } };
 
 /**
  * Role split (PRD §10 decision 7): generating and reading a bill is a service
@@ -23,7 +23,7 @@ export class BillsController {
   @Post('generate')
   async generateBill(@Body() body: GenerateBillDto, @Req() req?: StaffReq) {
     const result = await this.billsService.generateMonthlyBill(
-      body.customerId, body.period, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub,
+      body.customerId, body.period, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub, req?.user?.role,
     );
     return ok(result);
   }
@@ -50,7 +50,11 @@ export class BillsController {
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post(':id/finalize')
   async finalize(@Param('id') id: string, @Body() body: FinalizeBillDto, @Req() req?: StaffReq) {
-    return ok(await this.billsService.finalize(id, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub));
+    return ok(
+      await this.billsService.finalize(
+        id, body.actuals ?? [], body.confirmations ?? [], req?.user?.sub, req?.user?.role,
+      ),
+    );
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

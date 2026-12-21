@@ -138,6 +138,7 @@ export const actionPermissions: Record<string, Role[]> = {
   'outbound.cancel': ADMIN, // outbound-orders/:id/cancel POST; exception resolve with action CANCEL
   'outbound.exceptionResolve': OPS, // outbound-exceptions/:id/resolve POST
   'outbound.postShipClaim': ADMIN, // outbound-exceptions/:id/resolve action CLAIM_CLOSED
+  'outbound.overridePricing': ['SUPER_ADMIN', 'FINANCE'], // outbound-orders/:id/override-pricing-hold (PRD-301)
   'return.create': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE'], // returns POST
   'return.operate': OPS, // returns/:id/receive|inspect|complete POST
   'return.cancel': ADMIN, // returns/:id/cancel POST

@@ -59,6 +59,16 @@ export class CreateLocationDto {
   @IsInt()
   @Min(0)
   maxQty?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  dedicatedCustomerId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  dedicatedProductId?: string | null;
 }
 
 export class UpdateLocationDto {
@@ -117,4 +127,14 @@ export class UpdateLocationDto {
   @IsInt()
   @Min(0)
   maxQty?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  dedicatedCustomerId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  dedicatedProductId?: string | null;
 }

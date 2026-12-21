@@ -1,9 +1,11 @@
-import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
 import { StorageSnapshotService } from '../storage/storage-snapshot.service';
+import { ReplenishmentService } from '../replenishment/replenishment.service';
+import { WavesService } from '../waves/waves.service';
 import { JobLockService } from './job-lock.service';
 
 export const REGISTERED_JOBS = [
@@ -12,7 +14,10 @@ export const REGISTERED_JOBS = [
   'shopify.pull',
   'shopify.inventory.push',
   'storage.snapshot',
+  'storage.snapshot.audit',
   'location.reservation.expire',
+  'replenishment.scan',
+  'wave.auto_dispatch',
 ] as const;
 
 export type RegisteredJobName = (typeof REGISTERED_JOBS)[number];
@@ -34,6 +39,8 @@ export class ScheduledJobsService implements OnModuleInit {
     private readonly integrations: IntegrationsService,
     private readonly erpConnectors: ErpConnectorsService,
     private readonly storageSnapshots: StorageSnapshotService,
+    @Optional() private readonly replenishment?: ReplenishmentService,
+    @Optional() private readonly waves?: WavesService,
   ) {}
 
   private isCronEnabled(): boolean {
@@ -89,10 +96,28 @@ export class ScheduledJobsService implements OnModuleInit {
     await this.runJobNow('storage.snapshot');
   }
 
+  @Cron('30 0 * * *')
+  async tickStorageSnapshotAudit() {
+    if (!this.isCronEnabled() || process.env.SNAPSHOT_JOB === 'off') return;
+    await this.runJobNow('storage.snapshot.audit');
+  }
+
   @Cron('*/1 * * * *')
   async tickExpireLocationReservations() {
     if (!this.isCronEnabled()) return;
     await this.runJobNow('location.reservation.expire');
+  }
+
+  @Cron('*/15 * * * *')
+  async tickReplenishmentScan() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('replenishment.scan');
+  }
+
+  @Cron('*/10 * * * *')
+  async tickWaveAutoDispatch() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('wave.auto_dispatch');
   }
 
   async expireOverdueLocationReservations(): Promise<{ expiredCount: number }> {
@@ -108,6 +133,93 @@ export class ScheduledJobsService implements OnModuleInit {
       },
     });
     return { expiredCount: res.count };
+  }
+
+  /**
+   * PRD-305: Audit daily storage snapshot continuity (default 7-day lookback).
+   * When any calendar day is missing, publishes an idempotent pinned URGENT staff
+   * Announcement and delivers an alert payload to OPS_ALERT_WEBHOOK_URL if configured.
+   */
+  async auditStorageSnapshots(lookbackDays = 7): Promise<{
+    ok: boolean;
+    missingDays: string[];
+    announcementCreated: boolean;
+    webhookDispatched: boolean;
+  }> {
+    const gap = await this.storageSnapshots.checkGaps(lookbackDays);
+    if (!gap.missingDays || gap.missingDays.length === 0) {
+      return { ok: true, missingDays: [], announcementCreated: false, webhookDispatched: false };
+    }
+
+    const todayTag = new Date().toISOString().slice(0, 10);
+    const title = `[P0 运维告警] 仓租库存日快照缺失 (${todayTag})`;
+    const content =
+      `系统巡检发现近 ${lookbackDays} 天缺少 ${gap.missingDays.length} 天仓储库存日快照：` +
+      `${gap.missingDays.join('、')}。` +
+      `请立即检查定时任务（storage.snapshot）或手动补跑 take-storage-snapshot.ts，避免影响月结仓租准确性。`;
+
+    let announcementCreated = false;
+    if ((this.prisma as any).announcement?.findFirst && (this.prisma as any).announcement?.create) {
+      const existing = await (this.prisma as any).announcement.findFirst({
+        where: { title, status: 'PUBLISHED' },
+        select: { id: true },
+      });
+      if (!existing) {
+        await (this.prisma as any).announcement.create({
+          data: {
+            title,
+            content,
+            category: 'BILLING',
+            audience: 'STAFF',
+            priority: 'URGENT',
+            isPinned: true,
+            status: 'PUBLISHED',
+            publishedAt: new Date(),
+            createdBy: 'system:storage.snapshot.audit',
+          },
+        });
+        announcementCreated = true;
+      }
+    }
+
+    let webhookDispatched = false;
+    const webhookUrl = process.env.OPS_ALERT_WEBHOOK_URL?.trim();
+    if (webhookUrl && typeof fetch === 'function') {
+      try {
+        const res = await fetch(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: `${title}\n${content}`,
+            msg_type: 'text',
+            content: { text: `${title}\n${content}` },
+            severity: 'CRITICAL',
+            event: 'STORAGE_SNAPSHOT_GAP',
+            title,
+            missingDays: gap.missingDays,
+            lookbackDays,
+            checkedAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        webhookDispatched = res.ok;
+        if (!res.ok) {
+          this.logger.warn(`OPS_ALERT_WEBHOOK_URL returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        this.logger.warn(
+          `OPS_ALERT_WEBHOOK_URL dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    this.logger.error(`[ALERT] Storage snapshot gap detected: ${gap.missingDays.join(', ')}`);
+    return {
+      ok: false,
+      missingDays: gap.missingDays,
+      announcementCreated,
+      webhookDispatched,
+    };
   }
 
   async runJobNow(job: string, opts?: { fullSync?: boolean }) {
@@ -132,9 +244,21 @@ export class ScheduledJobsService implements OnModuleInit {
         return this.lock.runWithLock('storage.snapshot', 120, () =>
           this.storageSnapshots.take(new Date()),
         );
+      case 'storage.snapshot.audit':
+        return this.lock.runWithLock('storage.snapshot.audit', 60, () =>
+          this.auditStorageSnapshots(7),
+        );
       case 'location.reservation.expire':
         return this.lock.runWithLock('location.reservation.expire', 45, () =>
           this.expireOverdueLocationReservations(),
+        );
+      case 'replenishment.scan':
+        return this.lock.runWithLock<unknown>('replenishment.scan', 90, async () =>
+          this.replenishment ? this.replenishment.scanAndGenerate({}) : { skipped: true },
+        );
+      case 'wave.auto_dispatch':
+        return this.lock.runWithLock<unknown>('wave.auto_dispatch', 90, async () =>
+          this.waves ? this.waves.runDueTemplates() : { skipped: true },
         );
       default:
         throw new BadRequestException(

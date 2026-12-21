@@ -10,6 +10,7 @@ import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
+import { CreateWaveTemplateDto, UpdateWaveTemplateDto } from './dto/wave-template.dto';
 import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
@@ -1178,5 +1179,182 @@ export class WavesService {
         batchCompleted: allReady,
       };
     });
+  }
+
+  // ─── PRD-307: Scheduled Automatic Wave Templates ─────────────────────
+
+  async listTemplates(warehouseId?: string) {
+    const wh = scopedWarehouseId() ?? warehouseId;
+    return this.prisma.waveTemplate.findMany({
+      where: wh ? { warehouseId: wh } : {},
+      include: { warehouse: { select: { id: true, code: true, name: true } } },
+      orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async createTemplate(dto: CreateWaveTemplateDto, actor?: Actor) {
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId);
+    if (!warehouseId) throw new BadRequestException('必须指定所属仓库（warehouseId）');
+    const created = await this.prisma.waveTemplate.create({
+      data: {
+        warehouseId,
+        name: dto.name.trim(),
+        strategy: dto.strategy ?? 'PICK_AND_PASS',
+        carrier: dto.carrier?.trim() || null,
+        orderShape: dto.orderShape ?? 'ALL',
+        platformChannel: dto.platformChannel?.trim().toUpperCase() || null,
+        maxOrders: dto.maxOrders ?? 50,
+        cutoffHoursAhead: dto.cutoffHoursAhead ?? null,
+        scheduleCron: dto.scheduleCron?.trim() || '0 10,14 * * *',
+        isActive: dto.isActive ?? true,
+      },
+      include: { warehouse: { select: { id: true, code: true, name: true } } },
+    });
+    await this.opLog.log({
+      entityType: 'WAVE_TEMPLATE',
+      entityId: created.id,
+      action: 'CREATE',
+      afterData: { name: created.name, strategy: created.strategy, carrier: created.carrier },
+      description: `新建自动组波模板 ${created.name}`,
+      operatorId: actor?.sub,
+    });
+    return created;
+  }
+
+  async updateTemplate(id: string, dto: UpdateWaveTemplateDto, actor?: Actor) {
+    const existing = await this.prisma.waveTemplate.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('自动组波模板不存在');
+    assertWarehouseAccess(existing.warehouseId);
+    const updated = await this.prisma.waveTemplate.update({
+      where: { id },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.strategy !== undefined ? { strategy: dto.strategy } : {}),
+        ...(dto.carrier !== undefined ? { carrier: dto.carrier?.trim() || null } : {}),
+        ...(dto.orderShape !== undefined ? { orderShape: dto.orderShape || 'ALL' } : {}),
+        ...(dto.platformChannel !== undefined
+          ? { platformChannel: dto.platformChannel?.trim().toUpperCase() || null }
+          : {}),
+        ...(dto.maxOrders !== undefined ? { maxOrders: dto.maxOrders } : {}),
+        ...(dto.cutoffHoursAhead !== undefined ? { cutoffHoursAhead: dto.cutoffHoursAhead } : {}),
+        ...(dto.scheduleCron !== undefined ? { scheduleCron: dto.scheduleCron.trim() } : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+      },
+      include: { warehouse: { select: { id: true, code: true, name: true } } },
+    });
+    await this.opLog.log({
+      entityType: 'WAVE_TEMPLATE',
+      entityId: id,
+      action: 'UPDATE',
+      beforeData: { name: existing.name, isActive: existing.isActive },
+      afterData: { name: updated.name, isActive: updated.isActive },
+      description: `更新自动组波模板 ${updated.name}`,
+      operatorId: actor?.sub,
+    });
+    return updated;
+  }
+
+  async deleteTemplate(id: string, actor?: Actor) {
+    const existing = await this.prisma.waveTemplate.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('自动组波模板不存在');
+    assertWarehouseAccess(existing.warehouseId);
+    await this.prisma.waveTemplate.delete({ where: { id } });
+    await this.opLog.log({
+      entityType: 'WAVE_TEMPLATE',
+      entityId: id,
+      action: 'DELETE',
+      beforeData: { name: existing.name },
+      description: `删除自动组波模板 ${existing.name}`,
+      operatorId: actor?.sub,
+    });
+    return { deleted: true, id };
+  }
+
+  async runTemplate(id: string) {
+    const tpl = await this.prisma.waveTemplate.findUnique({ where: { id } });
+    if (!tpl) throw new NotFoundException('自动组波模板不存在');
+    assertWarehouseAccess(tpl.warehouseId);
+    return this.executeTemplateInternal(tpl);
+  }
+
+  private async executeTemplateInternal(tpl: {
+    id: string;
+    warehouseId: string;
+    name: string;
+    strategy: string;
+    carrier: string | null;
+    orderShape: string | null;
+    platformChannel: string | null;
+    maxOrders: number;
+    cutoffHoursAhead: number | null;
+  }) {
+    const now = new Date();
+    const cutoffBefore =
+      tpl.cutoffHoursAhead && tpl.cutoffHoursAhead > 0
+        ? new Date(now.getTime() + tpl.cutoffHoursAhead * 3_600_000).toISOString()
+        : undefined;
+
+    // Select eligible ALLOCATED orders matching platformChannel/cutoff if specified
+    const candidates = await this.prisma.outboundOrder.findMany({
+      where: {
+        warehouseId: tpl.warehouseId,
+        status: 'ALLOCATED',
+        ...(tpl.carrier ? { carrier: tpl.carrier } : {}),
+        ...(tpl.platformChannel ? { platformChannel: tpl.platformChannel } : {}),
+        ...(cutoffBefore ? { shipByDeadlineAt: { not: null, lte: new Date(cutoffBefore) } } : {}),
+        waveOrders: { none: { wave: { status: { in: ACTIVE_WAVE_STATUSES } } } },
+      },
+      include: { items: { select: { requiredQty: true } } },
+      orderBy: [{ shipByDeadlineAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
+      take: Math.max(1, tpl.maxOrders) * 2,
+    });
+
+    const filtered = candidates
+      .filter((o) => {
+        if (!tpl.orderShape || tpl.orderShape === 'ALL') return true;
+        const isSingle = o.items.length === 1 && o.items[0].requiredQty === 1;
+        return tpl.orderShape === 'SINGLE_ITEM' ? isSingle : !isSingle;
+      })
+      .slice(0, Math.max(1, tpl.maxOrders));
+
+    await this.prisma.waveTemplate.update({
+      where: { id: tpl.id },
+      data: { lastRunAt: now },
+    });
+
+    if (filtered.length === 0) {
+      return { templateId: tpl.id, templateName: tpl.name, createdWave: null, matchedOrders: 0 };
+    }
+
+    const wave = await this.create({
+      warehouseId: tpl.warehouseId,
+      orderIds: filtered.map((o) => o.id),
+      strategy: (tpl.strategy as 'PICK_AND_PASS' | 'BATCH_SOW') || 'PICK_AND_PASS',
+    });
+    return {
+      templateId: tpl.id,
+      templateName: tpl.name,
+      createdWave: { id: wave.id, waveNo: wave.waveNo, orderCount: wave.orderCount },
+      matchedOrders: filtered.length,
+    };
+  }
+
+  /** Called by ScheduledJobsService (`wave.auto_dispatch`) to evaluate active templates. */
+  async runDueTemplates() {
+    const templates = await this.prisma.waveTemplate.findMany({
+      where: { isActive: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const results: Array<{ templateId: string; templateName: string; matchedOrders: number; waveNo: string | null }> = [];
+    for (const tpl of templates) {
+      const res = await this.executeTemplateInternal(tpl);
+      results.push({
+        templateId: res.templateId,
+        templateName: res.templateName,
+        matchedOrders: res.matchedOrders,
+        waveNo: res.createdWave?.waveNo ?? null,
+      });
+    }
+    return { evaluatedTemplates: templates.length, wavesCreated: results.filter((r) => r.waveNo).length, results };
   }
 }

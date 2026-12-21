@@ -79,8 +79,13 @@ export class SerialsService {
     if (unique.size !== cleaned.length) {
       throw new BadRequestException('本次提交的序列号包含重复值，请去重后重新扫码');
     }
+    // PRD-309: Scope serial uniqueness to (customerId, productId, serialNo) so different shippers never collide.
     const existing = await tx.productSerial.findMany({
-      where: { serialNo: { in: cleaned } },
+      where: {
+        customerId: params.customerId,
+        productId: params.productId,
+        serialNo: { in: cleaned },
+      },
       select: { serialNo: true },
     });
     if (existing.length > 0) {
@@ -143,7 +148,11 @@ export class SerialsService {
     assertWarehouseAccess(order.warehouseId);
 
     const rows = await tx.productSerial.findMany({
-      where: { serialNo: { in: cleaned } },
+      where: {
+        customerId: order.customerId,
+        ...(expectedProductId ? { productId: expectedProductId } : {}),
+        serialNo: { in: cleaned },
+      },
     });
     if (rows.length !== cleaned.length) {
       const found = new Set(rows.map((r) => r.serialNo));

@@ -88,6 +88,9 @@ export class ReceivingOrdersService {
     containerNo?: string;
     sealNo?: string;
     externalAsnNo?: string;
+    arrivalType?: string;
+    palletCount?: number;
+    cartonCount?: number;
     items?: Array<{ productId: string; expectedQty: number }>;
   }) {
     // The service line decides which storage rate the stock is billed at.
@@ -142,6 +145,9 @@ export class ReceivingOrdersService {
             containerNo: body.containerNo?.trim() || null,
             sealNo: body.sealNo?.trim() || null,
             externalAsnNo: body.externalAsnNo?.trim() || null,
+            arrivalType: body.arrivalType?.trim() || 'PARCEL',
+            palletCount: body.palletCount ?? null,
+            cartonCount: body.cartonCount ?? null,
             status: 'PENDING',
             items: body.items
               ? {

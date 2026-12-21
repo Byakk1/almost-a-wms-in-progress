@@ -42,6 +42,7 @@ enum PutawayTaskStatus {
 enum OutboundOrderStatus {
   PENDING
   ON_HOLD_FUNDS
+  ON_HOLD_PRICING
   ALLOCATED
   WAVE_ASSIGNED
   PICKING
@@ -114,6 +115,7 @@ model Warehouse {
   address         String?
   pickupAddress   String? // Phase 2: 仓库默认揽收地址
   timezone        String           @default("UTC")
+  unitSystem      String           @default("METRIC") // PRD-304: METRIC (kg/cm/CBM) | IMPERIAL (lb/oz/in/cu.ft)
   isActive        Boolean          @default(true)
   users           User[]
   locations       Location[]
@@ -124,6 +126,7 @@ model Warehouse {
   outboundOrders  OutboundOrder[]
   transitOrders   TransitOrder[]
   waves             Wave[]
+  waveTemplates     WaveTemplate[]
   stockCounts       StockCount[]
   returnOrders      ReturnOrder[]
   shipmentManifests  ShipmentManifest[]
@@ -180,6 +183,8 @@ model Customer {
   frozenBalance      Decimal        @default(0) @db.Decimal(14, 2) // P0-1: 已分配/已发未出账订单预冻结金额
   customDimDivisor   Int? // P0-1: 客户专属体积重除数 (如 6000)，空则走价卡默认
   enforcePrepaidHold Boolean        @default(true) // P0-1: 分配库存前是否启用资金余额/授信冻结闸门
+  minMonthlyCharge   Decimal?       @db.Decimal(14, 2) // Phase 0 (PRD-303): 月最低消费保底金额
+  freeStorageDays    Int? // Phase 0 (PRD-303): 入库免仓租天数（优先于价卡默认免租档）
   status             CustomerStatus @default(ACTIVE)
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
@@ -356,9 +361,11 @@ model Location {
   locationType String         @default("STORAGE") // PICK | STORAGE (P2-06)
   locationTypeConfigId String? // S3-T3: Bin dimensions / maxWeightKg / maxVolumeCbm / allowMixedSku
   locationTypeConfig   LocationTypeConfig? @relation(fields: [locationTypeConfigId], references: [id], onDelete: SetNull)
-  minQty       Int            @default(0) // P2-06: min threshold for PICK bin replenishment
-  maxQty       Int            @default(0) // P2-06: target max qty for PICK bin replenishment
-  status       LocationStatus @default(EMPTY)
+  minQty               Int            @default(0) // P2-06: min threshold for PICK bin replenishment
+  maxQty               Int            @default(0) // P2-06: target max qty for PICK bin replenishment
+  dedicatedCustomerId  String? // PRD-307: fixed pick-face owner binding (fixes empty pick-bin dead zone)
+  dedicatedProductId   String? // PRD-307: fixed pick-face SKU binding
+  status               LocationStatus @default(EMPTY)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 
@@ -376,6 +383,7 @@ model Location {
   @@unique([warehouseId, code])
   @@index([warehouseId, locationType])
   @@index([locationTypeConfigId])
+  @@index([warehouseId, dedicatedProductId])
 }
 
 model Inventory {
@@ -438,6 +446,9 @@ model ReceivingOrder {
   containerNo        String? // S2-T2: 集装箱号 / 柜号
   sealNo             String? // S2-T2: 铅封号
   externalAsnNo      String? // S2-T2: 外部系统 ASN 单号
+  arrivalType        String               @default("PARCEL") // Phase 0 (PRD-303): PARCEL | PALLETIZED | CONTAINER_20GP_FLOOR | CONTAINER_40HQ_FLOOR | CONTAINER_45HQ_FLOOR | CONTAINER_PALLETIZED
+  palletCount        Int? // Phase 0 (PRD-303): 实收托盘数
+  cartonCount        Int? // Phase 0 (PRD-303): 实收外箱数
   discrepancyStatus  String               @default("NONE") // S2-T2: NONE | OPEN | RESOLVED（不阻断良品上架与月结入库计费）
   arrivedAt          DateTime?
   completedAt        DateTime?
@@ -658,6 +669,10 @@ model OutboundOrder {
   isOdaRemote        Boolean @default(false) // Phase 2: ODA 偏远地区标记
   addressCheckStatus String? // Phase 2: PASS | WARNING | BLOCKED
   addressCheckNotes  String? // Phase 2: 地址校验/规则评估摘要
+  pricingStatus      String? // Phase 0 (PRD-301): PRICED | MISSING_WEIGHT | RATE_CARD_MISSING | QUOTE_ON_REQUEST | FX_MISSING | QUOTE_ERROR | MANUAL_OVERRIDE
+  pricingSnapshot    Json? // Phase 0 (PRD-301): 预估冻结时的价卡/汇率/计费重快照
+  platformChannel    String? // PRD-306: TIKTOK_SEMI | TEMU_SEMI | SHEIN_SEMI | AMAZON_FBM | SHOPIFY | CUSTOM
+  shipByDeadlineAt   DateTime? // PRD-306: 24h/48h 平台履约截单 SLA 截止时间
 
   items                 OutboundItem[]
   exceptions            OutboundException[]
@@ -1052,6 +1067,7 @@ model PutawayRule {
   warehouseId     String
   warehouse       Warehouse @relation(fields: [warehouseId], references: [id])
   zone            String // recommend EMPTY locations from this zone
+  strategy        String    @default("EMPTY_BY_ZONE") // PRD-307: EMPTY_BY_ZONE | CONSOLIDATE_SAME_SKU_LOT | DIRECT_TO_PICK
   productCategory String? // matched vs Product.itemType; '*' or NULL = catch-all
   priority        Int       @default(0) // higher priority wins when multiple rules match
   isActive        Boolean   @default(true)
@@ -1132,8 +1148,11 @@ model RateCard {
   cardRole          String    @default("SELL") // P0-1: SELL (货主报价卡) | COST (物流商底价卡)
   carrier           String? // SHIPPING only — one card per carrier
   currency          String    @default("CAD")
-  dimDivisor        Int       @default(5000) // P0-1: 体积重除数 (默认 5000，北美陆运可设 6000)
+  unitSystem        String    @default("METRIC") // PRD-304: METRIC | IMPERIAL
+  dimDivisor        Int       @default(5000) // P0-1: 体积重除数 (公制默认 5000，英制默认 139)
   dimExemptionRatio Decimal?  @db.Decimal(4, 2) // P0-1: 免泡比阈值 (体积重 <= 实重 × 系数 时按实重计)
+  peakSeasonMonths  String? // Phase 0 (PRD-303): 旺季月份逗号列表（如 "10,11,12"），仅 STORAGE 价卡生效
+  peakMultiplier    Decimal?  @db.Decimal(6, 3) // Phase 0 (PRD-303): 旺季仓租乘数（如 1.500）
   isDefault         Boolean   @default(false) // list price used when a customer has no assignment
   effectiveAt DateTime
   expiredAt   DateTime? // null = open-ended
@@ -1422,9 +1441,11 @@ model ReplenishmentTask {
   fromLocation   Location  @relation("ReplenishFromLocation", fields: [fromLocationId], references: [id])
   toLocationId   String
   toLocation     Location  @relation("ReplenishToLocation", fields: [toLocationId], references: [id])
-  requestedQty   Int
-  movedQty       Int       @default(0)
-  status         String    @default("PENDING") // PENDING | IN_PROGRESS | COMPLETED | CANCELLED
+  requestedQty        Int
+  movedQty            Int       @default(0)
+  reservedInventoryId String? // PRD-307: source STORAGE Inventory row hard-reserved on task creation
+  reservedQty         Int       @default(0) // PRD-307: frozen qty currently held on reservedInventoryId
+  status              String    @default("PENDING") // PENDING | IN_PROGRESS | COMPLETED | CANCELLED
   triggerReason  String?
   operatorId     String?
   completedAt    DateTime?
@@ -2154,7 +2175,7 @@ model PickCart {
 
 model ProductSerial {
   id               String         @id @default(cuid())
-  serialNo         String         @unique
+  serialNo         String
   warehouseId      String
   warehouse        Warehouse      @relation(fields: [warehouseId], references: [id])
   customerId       String
@@ -2173,6 +2194,8 @@ model ProductSerial {
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 
+  @@unique([customerId, productId, serialNo])
+  @@index([serialNo])
   @@index([warehouseId, productId, status])
   @@index([customerId, status])
   @@index([outboundOrderId])
@@ -2978,4 +3001,33 @@ model ZoneSimulationReport {
 
   @@index([customerId, createdAt])
   @@index([carrier, createdAt])
+}
+
+model SqlMigrationLedger {
+  filename  String   @id
+  sha256    String
+  appliedAt DateTime @default(now())
+
+  @@map("_cherry_sql_migrations")
+}
+
+// PRD-307: Scheduled Automatic Wave Dispatch Templates
+model WaveTemplate {
+  id               String    @id @default(cuid())
+  warehouseId      String
+  warehouse        Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  name             String
+  strategy         String    @default("PICK_AND_PASS") // PICK_AND_PASS | BATCH_SOW
+  carrier          String?
+  orderShape       String? // ALL | SINGLE_ITEM | MULTI_ITEM
+  platformChannel  String? // Optional filter e.g. TIKTOK_SEMI | TEMU_SEMI
+  maxOrders        Int       @default(50)
+  cutoffHoursAhead Int? // Include orders with shipByDeadlineAt within N hours (or all if null)
+  scheduleCron     String    @default("0 10,14 * * *") // Informational / HH:MM slots
+  isActive         Boolean   @default(true)
+  lastRunAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([warehouseId, isActive])
 }

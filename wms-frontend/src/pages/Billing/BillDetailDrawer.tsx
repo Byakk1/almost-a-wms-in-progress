@@ -112,9 +112,18 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
     () => (bill?.items ?? []).filter((it) => normalizeKind(it.kind) === 'SURCHARGE' && it.isProvisional),
     [bill],
   );
+  const hasUnpricedProvisional = useMemo(
+    () => (bill?.items ?? []).some((it) => normalizeKind(it.kind) === 'UNPRICED' && it.isProvisional),
+    [bill],
+  );
   const applicableConfirmations = useMemo(
-    () => CONFIRMATION_TRIGGERS.filter((t) => warnings.some((w) => w.includes(t.needle))),
-    [warnings],
+    () =>
+      CONFIRMATION_TRIGGERS.filter((t) =>
+        t.code === 'UNPRICED_WAIVED'
+          ? hasUnpricedProvisional
+          : warnings.some((w) => w.includes(t.needle)),
+      ),
+    [warnings, hasUnpricedProvisional],
   );
 
   const afterMutation = async () => {

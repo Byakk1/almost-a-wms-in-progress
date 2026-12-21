@@ -43,9 +43,10 @@ export const RECEIVING_TRANSITIONS: TransitionMap<string> = {
 // ─── Outbound State Machine ─────────────────────────────────────────
 
 export const OUTBOUND_TRANSITIONS: TransitionMap<string> = {
-  PENDING:        ['ON_HOLD_FUNDS', 'ALLOCATED', 'CANCELLED', 'EXCEPTION'],
-  ON_HOLD_FUNDS:  ['PENDING', 'ALLOCATED', 'CANCELLED'],
-  ALLOCATED:      ['WAVE_ASSIGNED', 'PICKING', 'CANCELLED', 'EXCEPTION'],
+  PENDING:         ['ON_HOLD_FUNDS', 'ON_HOLD_PRICING', 'ALLOCATED', 'CANCELLED', 'EXCEPTION'],
+  ON_HOLD_FUNDS:   ['PENDING', 'ON_HOLD_PRICING', 'ALLOCATED', 'CANCELLED'],
+  ON_HOLD_PRICING: ['PENDING', 'ON_HOLD_FUNDS', 'ALLOCATED', 'CANCELLED'],
+  ALLOCATED:       ['WAVE_ASSIGNED', 'PICKING', 'CANCELLED', 'EXCEPTION'],
   WAVE_ASSIGNED:  ['PICKING', 'ALLOCATED', 'CANCELLED', 'EXCEPTION'],  // ALLOCATED = un-assign on wave cancel
   PICKING:        ['PICKED', 'EXCEPTION'],
   PICKED:         ['PACKING', 'EXCEPTION'],
@@ -336,7 +337,7 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
     EXCEPTION: '异常', EXCEPTION_CLOSED: '异常已关闭',
   }],
   [OUTBOUND_TRANSITIONS, {
-    PENDING: '待分配', ON_HOLD_FUNDS: '欠费挂起', ALLOCATED: '已分配', WAVE_ASSIGNED: '已加波次', PICKING: '拣货中', PICKED: '拣货完成',
+    PENDING: '待分配', ON_HOLD_FUNDS: '欠费挂起', ON_HOLD_PRICING: '待核价挂起', ALLOCATED: '已分配', WAVE_ASSIGNED: '已加波次', PICKING: '拣货中', PICKED: '拣货完成',
     PACKING: '打包中', PACKED: '已打包', SHIPPED: '已发货', SIGNED: '已签收', EXCEPTION: '异常', CANCELLED: '已取消',
   }],
   [WAVE_TRANSITIONS, { PENDING: '待发放', RELEASED: '已发放', COMPLETED: '已完成', CANCELLED: '已取消' }],

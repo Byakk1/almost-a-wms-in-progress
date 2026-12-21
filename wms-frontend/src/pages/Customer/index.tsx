@@ -566,6 +566,22 @@ const CustomerList: React.FC = () => {
               <Switch />
             </Form.Item>
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Form.Item
+              name="minMonthlyCharge"
+              label={tr('Min Monthly Charge', '月最低消费保底')}
+              tooltip={tr('If monthly bill is below this floor, auto-bill shortfall', '月账单低于合同保底额时自动补差')}
+            >
+              <InputNumber min={0} precision={2} style={{ width: '100%' }} placeholder="0.00" />
+            </Form.Item>
+            <Form.Item
+              name="freeStorageDays"
+              label={tr('Free Storage Days', '入库免仓租天数')}
+              tooltip={tr('Waive daily storage rent for lots within N days of inbound', '入库前 N 天免收仓租（留空走价卡默认）')}
+            >
+              <InputNumber min={0} max={365} precision={0} style={{ width: '100%' }} placeholder="0" />
+            </Form.Item>
+          </div>
         </Form>
       </Modal>
     </div>

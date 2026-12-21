@@ -13,6 +13,7 @@
  *   node scripts/bootstrap-clean-db.mjs --allow-prod        # explicitly permit bootstrapping DATABASE_URL
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -147,17 +148,33 @@ async function main() {
       await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-demo.sql'), 'prisma/seed-demo.sql');
     }
 
-    // Step 4: Replay all additive SQL files in deterministic alphabetical order
+    // Step 4: Replay all additive SQL files in deterministic alphabetical order & record in _cherry_sql_migrations
     console.log('\n[4/6] Replaying all additive SQL files in prisma/sql/...');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS "_cherry_sql_migrations" (
+        "filename" TEXT NOT NULL,
+        "sha256" TEXT NOT NULL,
+        "appliedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "_cherry_sql_migrations_pkey" PRIMARY KEY ("filename")
+      );
+    `);
     const sqlDir = path.join(BACKEND_DIR, 'prisma', 'sql');
     const sqlFiles = fs
       .readdirSync(sqlDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
     for (const f of sqlFiles) {
-      await runSqlFile(client, path.join(sqlDir, f), `prisma/sql/${f}`);
+      const full = path.join(sqlDir, f);
+      await runSqlFile(client, full, `prisma/sql/${f}`);
+      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(full, 'utf8'), 'utf8').digest('hex');
+      await client.query(
+        `INSERT INTO "_cherry_sql_migrations" ("filename", "sha256", "appliedAt")
+         VALUES ($1, $2, NOW())
+         ON CONFLICT ("filename") DO UPDATE SET "sha256" = EXCLUDED."sha256", "appliedAt" = NOW()`,
+        [f, sha256],
+      );
     }
-    console.log(`  [OK] Replayed ${sqlFiles.length}/${sqlFiles.length} SQL files with zero errors.`);
+    console.log(`  [OK] Replayed & recorded ${sqlFiles.length}/${sqlFiles.length} SQL files with zero errors.`);
   } finally {
     await client.end();
   }

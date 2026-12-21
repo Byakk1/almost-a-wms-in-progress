@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { assertTransition, RATE_CARD_TRANSITIONS } from '../common/state-machine';
@@ -180,8 +180,11 @@ export class RateCardsService {
           cardRole: dto.cardRole ?? 'SELL',
           carrier: dto.carrier ?? null,
           currency: dto.currency ?? 'CAD',
-          dimDivisor: dto.dimDivisor ?? 5000,
+          unitSystem: dto.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC',
+          dimDivisor: dto.dimDivisor ?? (dto.unitSystem === 'IMPERIAL' ? 139 : 5000),
           dimExemptionRatio: dto.dimExemptionRatio ?? null,
+          peakSeasonMonths: dto.peakSeasonMonths?.trim() || null,
+          peakMultiplier: dto.peakMultiplier ?? null,
           isDefault: dto.isDefault ?? false,
           effectiveAt: new Date(dto.effectiveAt),
           expiredAt: dto.expiredAt ? new Date(dto.expiredAt) : null,
@@ -354,11 +357,21 @@ export class RateCardsService {
     return updated;
   }
 
-  /** Phase 4 (M6.1): Approve PENDING_REVIEW card -> ACTIVE (validates tiers & freezes prices). */
-  async approve(id: string, note?: string, operatorId?: string) {
+  /** Phase 4 (M6.1) + PRD-309 SoD: Approve PENDING_REVIEW card -> ACTIVE (validates tiers & freezes prices). */
+  async approve(id: string, note?: string, operatorId?: string, actorRole?: string) {
     const card = await this.prisma.rateCard.findUnique({ where: { id }, include: { items: true } });
     if (!card) throw new NotFoundException('价卡不存在');
     assertTransition(card.status, 'ACTIVE', RATE_CARD_TRANSITIONS, '价卡');
+
+    // PRD-309: Practical Segregation of Duties (SoD) — non-SUPER_ADMIN submitters cannot self-approve.
+    const isSelfApprove = Boolean(card.submittedBy && operatorId && card.submittedBy === operatorId);
+    if (isSelfApprove && actorRole !== 'SUPER_ADMIN') {
+      throw new ForbiddenException(
+        '职责分离（SoD）：价卡提交人与审核人不可为同一账号，请交由其他财务或超级管理员审核',
+      );
+    }
+    const sodOverride = isSelfApprove && actorRole === 'SUPER_ADMIN';
+
     if (!card.items.length) throw new BadRequestException('价卡没有任何明细，无法审核通过');
     if (card.type === 'SHIPPING') {
       const zones = await this.prisma.shippingZone.count({ where: { rateCardId: id } });
@@ -383,8 +396,8 @@ export class RateCardsService {
           entityId: id,
           action: 'APPROVE',
           beforeData: { status: card.status },
-          afterData: { status: u.status, reviewNote: u.reviewNote },
-          description: `财务审核通过并启用价卡「${u.name}」`,
+          afterData: { status: u.status, reviewNote: u.reviewNote, ...(sodOverride ? { sodOverride: true } : {}) },
+          description: `财务审核通过并启用价卡「${u.name}」${sodOverride ? ' [SoD_OVERRIDE]' : ''}`,
         },
         tx,
       );
@@ -651,7 +664,7 @@ export class RateCardsService {
     cardRole?: string;
     carrier?: string;
     at?: Date;
-  }): Promise<{ dimDivisor: number; dimExemptionRatio: number | null }> {
+  }): Promise<{ dimDivisor: number; dimExemptionRatio: number | null; unitSystem: 'METRIC' | 'IMPERIAL' }> {
     let customerDivisor =
       typeof params.customDimDivisor === 'number' && params.customDimDivisor > 0
         ? params.customDimDivisor
@@ -668,6 +681,7 @@ export class RateCardsService {
 
     let cardDivisor: number | null = null;
     let dimExemptionRatio: number | null = null;
+    let unitSystem: 'METRIC' | 'IMPERIAL' = 'METRIC';
     try {
       const candidates = await this.resolveCandidates({
         customerId: params.customerId,
@@ -678,6 +692,9 @@ export class RateCardsService {
       });
       const firstCard = candidates[0]?.card;
       if (firstCard) {
+        if (firstCard.unitSystem === 'IMPERIAL') {
+          unitSystem = 'IMPERIAL';
+        }
         if (typeof firstCard.dimDivisor === 'number' && firstCard.dimDivisor > 0) {
           cardDivisor = firstCard.dimDivisor;
         }
@@ -690,9 +707,11 @@ export class RateCardsService {
       // Fall back to default divisor if no card exists yet
     }
 
+    const defaultDivisor = unitSystem === 'IMPERIAL' ? 139 : 5000;
     return {
-      dimDivisor: customerDivisor ?? cardDivisor ?? 5000,
+      dimDivisor: customerDivisor ?? cardDivisor ?? defaultDivisor,
       dimExemptionRatio,
+      unitSystem,
     };
   }
 
@@ -829,10 +848,16 @@ export class RateCardsService {
     }
     const head = {
       rateCardId: card.id, rateCardName: card.name, cardRole: card.cardRole ?? 'SELL',
-      dimDivisor: card.dimDivisor ?? 5000,
+      unitSystem: (card.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC') as 'METRIC' | 'IMPERIAL',
+      dimDivisor: card.dimDivisor ?? (card.unitSystem === 'IMPERIAL' ? 139 : 5000),
       dimExemptionRatio:
         card.dimExemptionRatio !== null && card.dimExemptionRatio !== undefined
           ? Number(card.dimExemptionRatio)
+          : null,
+      peakSeasonMonths: card.peakSeasonMonths ?? null,
+      peakMultiplier:
+        card.peakMultiplier !== null && card.peakMultiplier !== undefined
+          ? Number(card.peakMultiplier)
           : null,
       source, currency: card.currency,
       zone, itemId: item.id, itemCode: item.itemCode, itemName: item.itemName,

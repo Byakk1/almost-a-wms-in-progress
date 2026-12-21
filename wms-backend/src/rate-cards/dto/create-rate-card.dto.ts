@@ -3,7 +3,7 @@ import {
   IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsNumber,
   IsOptional, IsString, Max, Min, ValidateNested,
 } from 'class-validator';
-import { CHARGE_UNITS, RATE_CARD_ROLES, RATE_CARD_TYPES, TIER_BASES } from '../rate-card.constants';
+import { CHARGE_UNITS, RATE_CARD_ROLES, RATE_CARD_TYPES, TIER_BASES, UNIT_SYSTEMS } from '../rate-card.constants';
 
 /**
  * One priced line. Two shapes share this DTO:
@@ -105,6 +105,12 @@ export class CreateRateCardDto {
   currency?: string;
 
   @IsOptional()
+  @IsIn(UNIT_SYSTEMS as unknown as string[], {
+    message: `度量衡无效，可选：${UNIT_SYSTEMS.join(' / ')}`,
+  })
+  unitSystem?: string;
+
+  @IsOptional()
   @IsInt({ message: '体积重除数必须为正整数（dimDivisor）' })
   @Min(100, { message: '体积重除数不能小于 100' })
   @Max(100000, { message: '体积重除数不能大于 100000' })
@@ -115,6 +121,16 @@ export class CreateRateCardDto {
   @Min(1, { message: '免泡比阈值不得小于 1.0' })
   @Max(20, { message: '免泡比阈值不得大于 20.0' })
   dimExemptionRatio?: number;
+
+  @IsOptional()
+  @IsString()
+  peakSeasonMonths?: string;
+
+  @IsOptional()
+  @IsNumber({}, { message: '旺季仓租乘数必须为数字（peakMultiplier）' })
+  @Min(1, { message: '旺季仓租乘数不得小于 1.0' })
+  @Max(10, { message: '旺季仓租乘数不得大于 10.0' })
+  peakMultiplier?: number;
 
   @IsOptional() @IsBoolean()
   isDefault?: boolean;

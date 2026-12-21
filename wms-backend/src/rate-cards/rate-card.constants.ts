@@ -15,6 +15,10 @@ export type RateCardType = (typeof RATE_CARD_TYPES)[number];
 export const RATE_CARD_ROLES = ['SELL', 'COST'] as const;
 export type RateCardRole = (typeof RATE_CARD_ROLES)[number];
 
+// ─── Unit system (PRD-304: Metric vs Imperial dual track) ────────────
+export const UNIT_SYSTEMS = ['METRIC', 'IMPERIAL'] as const;
+export type UnitSystemCode = (typeof UNIT_SYSTEMS)[number];
+
 // ─── Card lifecycle ─────────────────────────────────────────────────
 
 export const RATE_CARD_STATUSES = ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'ACTIVE', 'ARCHIVED'] as const;
@@ -28,7 +32,11 @@ export type RateCardStatus = (typeof RATE_CARD_STATUSES)[number];
 export const CHARGE_UNITS = [
   'PER_CBM_DAY', // 仓储：立方米·天
   'PER_CBM',
+  'PER_CUFT_DAY', // PRD-304 美制仓储：立方英尺·天
+  'PER_CUFT',
   'PER_KG',
+  'PER_LB', // PRD-304 美制重量：每磅
+  'PER_OZ', // PRD-304 美制轻小件：每盎司
   'PER_PALLET', // 托
   'PER_CARTON', // 箱
   'PER_CONTAINER', // 柜：20GP / 40HQ / 45HQ
@@ -45,8 +53,11 @@ export type ChargeUnit = (typeof CHARGE_UNITS)[number];
 export const TIER_BASES = [
   'NONE', // flat price, not a tier
   'WEIGHT_KG',
+  'WEIGHT_LB', // PRD-304 美制重量档（磅）
+  'WEIGHT_OZ', // PRD-304 美制轻小件档（盎司）
   'STORAGE_DAYS',
   'VOLUME_CBM',
+  'VOLUME_CUFT', // PRD-304 美制体积档（立方英尺）
   'QUANTITY',
 ] as const;
 export type TierBasis = (typeof TIER_BASES)[number];

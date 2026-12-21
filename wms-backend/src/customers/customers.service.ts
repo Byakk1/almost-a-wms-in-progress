@@ -33,6 +33,8 @@ type CustomerApiRow = {
   availableFunds: number;
   customDimDivisor: number | null;
   enforcePrepaidHold: boolean;
+  minMonthlyCharge: number | null;
+  freeStorageDays: number | null;
   createdAt: string;
 };
 
@@ -106,6 +108,8 @@ export class CustomersService {
     billingCurrency?: string;
     customDimDivisor?: number | null;
     enforcePrepaidHold?: boolean;
+    minMonthlyCharge?: number | null;
+    freeStorageDays?: number | null;
     salesOwnerId?: string;
     departmentId?: string;
   }) {
@@ -124,6 +128,14 @@ export class CustomersService {
               ? Math.trunc(Number(body.customDimDivisor))
               : null,
           enforcePrepaidHold: body.enforcePrepaidHold ?? true,
+          minMonthlyCharge:
+            body.minMonthlyCharge !== undefined && body.minMonthlyCharge !== null && Number(body.minMonthlyCharge) >= 0
+              ? Number(body.minMonthlyCharge)
+              : null,
+          freeStorageDays:
+            body.freeStorageDays !== undefined && body.freeStorageDays !== null && Number(body.freeStorageDays) >= 0
+              ? Math.trunc(Number(body.freeStorageDays))
+              : null,
           salesOwnerId: body.salesOwnerId || null,
           departmentId: body.departmentId || null,
           balance: 0,
@@ -178,6 +190,8 @@ export class CustomersService {
       billingCurrency: string;
       customDimDivisor: number | null;
       enforcePrepaidHold: boolean;
+      minMonthlyCharge: number | null;
+      freeStorageDays: number | null;
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,
@@ -206,6 +220,22 @@ export class CustomersService {
               }
             : {}),
           ...(body.enforcePrepaidHold !== undefined ? { enforcePrepaidHold: Boolean(body.enforcePrepaidHold) } : {}),
+          ...(body.minMonthlyCharge !== undefined
+            ? {
+                minMonthlyCharge:
+                  body.minMonthlyCharge !== null && Number(body.minMonthlyCharge) >= 0
+                    ? Number(body.minMonthlyCharge)
+                    : null,
+              }
+            : {}),
+          ...(body.freeStorageDays !== undefined
+            ? {
+                freeStorageDays:
+                  body.freeStorageDays !== null && Number(body.freeStorageDays) >= 0
+                    ? Math.trunc(Number(body.freeStorageDays))
+                    : null,
+              }
+            : {}),
           ...(body.salesOwnerId !== undefined ? { salesOwnerId: body.salesOwnerId || null } : {}),
           ...(body.departmentId !== undefined ? { departmentId: body.departmentId || null } : {}),
         },
@@ -313,6 +343,8 @@ export class CustomersService {
       frozenBalance?: unknown;
       customDimDivisor?: number | null;
       enforcePrepaidHold?: boolean;
+      minMonthlyCharge?: unknown;
+      freeStorageDays?: number | null;
       createdAt: Date;
     },
     level?: 'NORMAL' | 'VIP' | 'VVIP',
@@ -341,6 +373,11 @@ export class CustomersService {
       availableFunds,
       customDimDivisor: row.customDimDivisor ?? null,
       enforcePrepaidHold: row.enforcePrepaidHold ?? true,
+      minMonthlyCharge:
+        row.minMonthlyCharge !== undefined && row.minMonthlyCharge !== null
+          ? Number(row.minMonthlyCharge)
+          : null,
+      freeStorageDays: row.freeStorageDays ?? null,
       createdAt: this.formatDate(row.createdAt),
     };
   }

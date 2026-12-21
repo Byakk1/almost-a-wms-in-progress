@@ -2,7 +2,14 @@ import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nest
 import { ok } from '../common/api-response';
 import { CustomerPortalGuard } from '../portal/customer-portal.guard';
 import { ErpConnectorsService } from './erp-connectors.service';
-import { ErpCancelOrderDto, ErpCreateOrderDto, ErpCreateSkuDto } from './dto/erp-connectors.dto';
+import {
+  ErpCancelOrderDto,
+  ErpCreateOrderDto,
+  ErpCreateReceivingOrderDto,
+  ErpCreateReturnOrderDto,
+  ErpCreateSkuDto,
+  ErpUploadPlatformLabelDto,
+} from './dto/erp-connectors.dto';
 
 type OpenErpReq = { user: { sub: string; customerId: string; email?: string; role?: string } };
 
@@ -45,6 +52,22 @@ export class OpenErpController {
     return ok(await this.svc.erpCreateOrder(req.user.customerId, body, { sub: req.user.sub }));
   }
 
+  @Get('orders/:refOrId')
+  async getOrder(@Req() req: OpenErpReq, @Param('refOrId') refOrId: string) {
+    return ok(await this.svc.erpGetOrder(req.user.customerId, refOrId));
+  }
+
+  @Post('orders/:refOrId/platform-label')
+  async uploadPlatformLabel(
+    @Req() req: OpenErpReq,
+    @Param('refOrId') refOrId: string,
+    @Body() body: ErpUploadPlatformLabelDto,
+  ) {
+    return ok(
+      await this.svc.erpUploadPlatformLabel(req.user.customerId, refOrId, body, { sub: req.user.sub }),
+    );
+  }
+
   @Post('orders/:refOrId/cancel')
   async cancelOrder(
     @Req() req: OpenErpReq,
@@ -52,5 +75,15 @@ export class OpenErpController {
     @Body() _body?: ErpCancelOrderDto,
   ) {
     return ok(await this.svc.erpCancelOrder(req.user.customerId, refOrId));
+  }
+
+  @Post('receiving-orders')
+  async createReceivingOrder(@Req() req: OpenErpReq, @Body() body: ErpCreateReceivingOrderDto) {
+    return ok(await this.svc.erpCreateReceivingOrder(req.user.customerId, body, { sub: req.user.sub }));
+  }
+
+  @Post('returns')
+  async createReturnOrder(@Req() req: OpenErpReq, @Body() body: ErpCreateReturnOrderDto) {
+    return ok(await this.svc.erpCreateReturnOrder(req.user.customerId, body, { sub: req.user.sub }));
   }
 }

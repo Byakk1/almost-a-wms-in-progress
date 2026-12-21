@@ -11,7 +11,7 @@ import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrit
 import { releaseLocationIfEmpty } from '../common/location-status.util';
 import { releaseOrderAllocations } from '../common/return-to-stock.util';
 import { releaseOrderFundsHoldInTx } from '../common/wallet-hold.util';
-import { computeChargeableWeight, DEFAULT_VOLUMETRIC_DIVISOR } from '../billing-charges/dim-weight';
+import { computeChargeableWeight, DEFAULT_VOLUMETRIC_DIVISOR, kgToLb, kgToOz } from '../billing-charges/dim-weight';
 import { normalizeDestination, parseWarehouseAddress } from '../common/destination';
 import { SerialsService } from '../serials/serials.service';
 import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
@@ -39,7 +39,8 @@ import type { Actor } from '../users/users.service';
 const BOX_VOL_DIVISOR = DEFAULT_VOLUMETRIC_DIVISOR;
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
-const WEIGHT_SCALED_UNITS = new Set(['PER_KG']);
+const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
+const WEIGHT_SCALED_UNITS = new Set(['PER_KG', 'PER_LB', 'PER_OZ']);
 const QTY_SCALED_UNITS = new Set(['PER_ITEM', 'PER_CARTON', 'PER_PALLET', 'PER_LABEL']);
 
 /** Same roles as POST /outbound-orders/:id/cancel. */
@@ -62,7 +63,15 @@ export class OutboundOrdersService {
 
   // ─── List ───────────────────────────────────────────────────────────
 
-  async list(query: { page?: number; pageSize?: number; status?: string; channel?: string; trackingNo?: string }) {
+  async list(query: {
+    page?: number;
+    pageSize?: number;
+    status?: string;
+    channel?: string;
+    trackingNo?: string;
+    platformChannel?: string;
+    slaUrgentHours?: number;
+  }) {
     const page = Number(query.page ?? 1);
     const pageSize = Number(query.pageSize ?? 20);
 
@@ -74,6 +83,16 @@ export class OutboundOrdersService {
     }
     if (query.trackingNo?.trim()) {
       where.trackingNo = { contains: query.trackingNo.trim(), mode: 'insensitive' };
+    }
+    if (query.platformChannel?.trim()) {
+      where.platformChannel = query.platformChannel.trim().toUpperCase();
+    }
+    if (query.slaUrgentHours !== undefined && Number(query.slaUrgentHours) > 0) {
+      const horizon = new Date(Date.now() + Number(query.slaUrgentHours) * 3_600_000);
+      where.shipByDeadlineAt = { not: null, lte: horizon };
+      if (!query.status) {
+        where.status = { notIn: ['SHIPPED', 'SIGNED', 'CANCELLED'] };
+      }
     }
 
     const [rows, total] = await Promise.all([
@@ -242,6 +261,8 @@ export class OutboundOrdersService {
           data: {
             orderNo,
             ...fields, // customerId, warehouseId + whitelisted fulfillment scalars
+            ...(fields.platformChannel ? { platformChannel: fields.platformChannel.trim().toUpperCase() } : {}),
+            ...(fields.shipByDeadlineAt ? { shipByDeadlineAt: new Date(fields.shipByDeadlineAt) } : {}),
             warehouseId,
             submittedAt: new Date(),
             status: 'PENDING',
@@ -528,17 +549,37 @@ export class OutboundOrdersService {
       packageWidth?: unknown;
       packageHeight?: unknown;
       warehouse?: { code?: string | null; address?: string | null } | null;
+      labels?: Array<{ source?: string | null; status?: string | null; carrierAccount?: { ownerType?: string | null } | null }>;
       items: Array<{ requiredQty: number; product?: { weight?: unknown; length?: unknown; width?: unknown; height?: unknown } | null }>;
     },
     customer: { billingCurrency?: string | null; customDimDivisor?: number | null },
-  ): Promise<{ estimatedAmount: number; currency: string }> {
+  ): Promise<{
+    pricingStatus:
+      | 'PRICED'
+      | 'MISSING_WEIGHT'
+      | 'RATE_CARD_MISSING'
+      | 'QUOTE_ON_REQUEST'
+      | 'FX_MISSING'
+      | 'QUOTE_ERROR';
+    estimatedAmount: number | null;
+    currency: string;
+    reason?: string;
+    snapshot: Record<string, unknown>;
+  }> {
     const billCurrency = (customer.billingCurrency || 'CAD').trim().toUpperCase();
-    if (!this.rateCards || typeof this.rateCards.quote !== 'function') {
-      return { estimatedAmount: 0, currency: billCurrency };
-    }
-
     const now = new Date();
     const atIso = now.toISOString();
+
+    if (!this.rateCards || typeof this.rateCards.quote !== 'function') {
+      return {
+        pricingStatus: 'QUOTE_ERROR',
+        estimatedAmount: null,
+        currency: billCurrency,
+        reason: '价卡报价服务不可用，无法进行预付费冻结估算',
+        snapshot: { at: atIso, currency: billCurrency, status: 'QUOTE_ERROR' },
+      };
+    }
+
     const dimPolicy =
       typeof this.rateCards.resolveDimPolicy === 'function'
         ? await this.rateCards.resolveDimPolicy({
@@ -577,7 +618,13 @@ export class OutboundOrdersService {
     }).chargeableWeightKg;
 
     if (weightKg <= 0) {
-      return { estimatedAmount: 0, currency: billCurrency };
+      return {
+        pricingStatus: 'MISSING_WEIGHT',
+        estimatedAmount: null,
+        currency: billCurrency,
+        reason: '订单与商品均缺少有效重量或尺寸，无法计算预冻结金额（禁止按 0 元放行）',
+        snapshot: { at: atIso, currency: billCurrency, actualWeight, itemVolCm3, status: 'MISSING_WEIGHT' },
+      };
     }
 
     const fxRows = tx?.currency?.findMany
@@ -588,36 +635,118 @@ export class OutboundOrdersService {
       const rate = Number(r.exchangeRateToBase);
       if (Number.isFinite(rate) && rate > 0) fxMap.set(r.code.trim().toUpperCase(), rate);
     }
-    const toBillCurrency = (amt: number, src?: string | null) => {
+
+    const fxUsed: Array<{ from: string; to: string; rate: number; component: string }> = [];
+    class FxMissingError extends Error {
+      constructor(
+        public readonly from: string,
+        public readonly to: string,
+        public readonly component: string,
+      ) {
+        super(`缺少有效汇率配置（${from} → ${to}，费项：${component}），禁止按 1:1 放行`);
+      }
+    }
+
+    const toBillCurrency = (amt: number, src: string | null | undefined, component: string) => {
       const s = (src || billCurrency).trim().toUpperCase();
       if (s === billCurrency) return round2(amt);
       const fr = fxMap.get(s);
       const tr = fxMap.get(billCurrency);
-      if (!fr || !tr) return round2(amt);
+      if (!fr || !tr) {
+        throw new FxMissingError(s, billCurrency, component);
+      }
+      const rate = round4(fr / tr);
+      fxUsed.push({ from: s, to: billCurrency, rate, component });
       return round2(amt * (fr / tr));
     };
 
-    const quoteScaled = async (dto: Record<string, unknown>, qtyScale: number) => {
+    const quoteScaledStrict = async (
+      dto: Record<string, unknown>,
+      qtyScale: number,
+      component: string,
+      required: boolean,
+    ): Promise<
+      | { ok: true; amount: number; cardName?: string; sourceCurrency?: string }
+      | {
+          ok: false;
+          status: 'RATE_CARD_MISSING' | 'QUOTE_ON_REQUEST' | 'FX_MISSING' | 'QUOTE_ERROR';
+          reason: string;
+        }
+    > => {
       try {
         const probe = await this.rateCards!.quote({ ...(dto as any), quantity: 1 });
-        if (probe.quoteOnRequest || probe.amount === null) return 0;
+        if (probe.quoteOnRequest) {
+          if (!required) return { ok: true, amount: 0 };
+          return {
+            ok: false,
+            status: 'QUOTE_ON_REQUEST',
+            reason: `${component}命中面议价（Quote on Request），需人工核价后放行`,
+          };
+        }
+        if (probe.amount === null || probe.amount === undefined) {
+          if (!required) return { ok: true, amount: 0 };
+          return {
+            ok: false,
+            status: 'RATE_CARD_MISSING',
+            reason: `${component}未匹配到有效价卡金额`,
+          };
+        }
         let q: Awaited<ReturnType<RateCardsService['quote']>> = probe;
-        if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit) && weightKg !== 1) {
-          q = await this.rateCards!.quote({ ...(dto as any), quantity: weightKg });
+        if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit)) {
+          const scaledWeight =
+            probe.chargeUnit === 'PER_LB'
+              ? kgToLb(weightKg)
+              : probe.chargeUnit === 'PER_OZ'
+                ? kgToOz(weightKg)
+                : weightKg;
+          if (scaledWeight > 0 && scaledWeight !== 1) {
+            q = await this.rateCards!.quote({ ...(dto as any), quantity: scaledWeight });
+          }
         } else if (QTY_SCALED_UNITS.has(probe.chargeUnit) && qtyScale > 0 && qtyScale !== 1) {
           q = await this.rateCards!.quote({ ...(dto as any), quantity: qtyScale });
         }
-        return q.amount !== null ? toBillCurrency(q.amount, q.currency) : 0;
-      } catch {
-        return 0;
+        if (q.quoteOnRequest) {
+          if (!required) return { ok: true, amount: 0 };
+          return {
+            ok: false,
+            status: 'QUOTE_ON_REQUEST',
+            reason: `${component}按量缩放后为面议价，需人工核价后放行`,
+          };
+        }
+        if (q.amount === null || q.amount === undefined) {
+          if (!required) return { ok: true, amount: 0 };
+          return {
+            ok: false,
+            status: 'RATE_CARD_MISSING',
+            reason: `${component}按量缩放后未匹配到有效价卡金额`,
+          };
+        }
+        return {
+          ok: true,
+          amount: toBillCurrency(q.amount, q.currency, component),
+          cardName: q.rateCardName,
+          sourceCurrency: q.currency,
+        };
+      } catch (err) {
+        if (err instanceof FxMissingError) {
+          return { ok: false, status: 'FX_MISSING', reason: err.message };
+        }
+        if (!required) return { ok: true, amount: 0 };
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isMissing = /未找到|不存在|未匹配|no active|not found/i.test(errMsg);
+        return {
+          ok: false,
+          status: isMissing ? 'RATE_CARD_MISSING' : 'QUOTE_ERROR',
+          reason: `${component}报价失败：${errMsg}`,
+        };
       }
     };
 
     const totalPieces = order.items.reduce((s, it) => s + Number(it.requiredQty ?? 0), 0) || 1;
     let total = 0;
 
-    // 1. Outbound handling (+ optional extra pick)
-    total += await quoteScaled(
+    // 1. Outbound handling (REQUIRED for prepaid hold) + optional extra pick
+    const handlingRes = await quoteScaledStrict(
       {
         customerId: order.customerId,
         type: 'FULFILLMENT',
@@ -627,29 +756,64 @@ export class OutboundOrdersService {
         at: atIso,
       },
       totalPieces,
+      '出库操作费 (OUTBOUND_HANDLING)',
+      true,
     );
+    if (!handlingRes.ok) {
+      return {
+        pricingStatus: handlingRes.status,
+        estimatedAmount: null,
+        currency: billCurrency,
+        reason: handlingRes.reason,
+        snapshot: { at: atIso, currency: billCurrency, weightKg, failedComponent: 'OUTBOUND_HANDLING', status: handlingRes.status },
+      };
+    }
+    total += handlingRes.amount;
+
+    let extraPickAmount = 0;
     if (totalPieces > 1) {
-      try {
-        const extraQty = totalPieces - 1;
-        const ep = await this.rateCards.quote({
+      const extraQty = totalPieces - 1;
+      const epRes = await quoteScaledStrict(
+        {
           customerId: order.customerId,
           type: 'FULFILLMENT',
           itemCode: 'OUTBOUND_EXTRA_PICK',
           value: extraQty,
           quantity: extraQty,
           at: atIso,
-        });
-        if (!ep.quoteOnRequest && ep.amount !== null) {
-          total += toBillCurrency(ep.amount, ep.currency);
-        }
-      } catch {
-        // Optional extra-pick item not configured
+        },
+        extraQty,
+        '出库续件费 (OUTBOUND_EXTRA_PICK)',
+        false,
+      );
+      if (!epRes.ok) {
+        return {
+          pricingStatus: epRes.status,
+          estimatedAmount: null,
+          currency: billCurrency,
+          reason: epRes.reason,
+          snapshot: { at: atIso, currency: billCurrency, weightKg, failedComponent: 'OUTBOUND_EXTRA_PICK', status: epRes.status },
+        };
       }
+      extraPickAmount = epRes.amount;
+      total += extraPickAmount;
     }
 
     // 2. Freight + live FuelSurchargeRate
+    // Exempt warehouse freight if customer attached a BYOA label OR Semi-Managed PLATFORM_PROVIDED label.
+    const isByoa = (order.labels ?? []).some(
+      (l) =>
+        l.status !== 'VOIDED' &&
+        (l.source === 'PLATFORM_PROVIDED' || l.carrierAccount?.ownerType === 'CUSTOMER'),
+    );
+    const hasCarrier = Boolean(order.carrier?.trim());
+    const hasZip = Boolean(order.recipientZip?.trim());
+    const shippingDeferred = !isByoa && !hasCarrier;
+
     let freight = 0;
-    if (order.recipientZip) {
+    let fuelAmount = 0;
+    let freightCardName: string | undefined;
+    if (!isByoa && hasCarrier && hasZip) {
       let origin: string | undefined;
       if (tx?.dictionary?.findMany && order.warehouse) {
         const rows = await tx.dictionary.findMany({
@@ -669,7 +833,7 @@ export class OutboundOrdersService {
           }
         }
       }
-      freight = await quoteScaled(
+      const freightRes = await quoteScaledStrict(
         {
           customerId: order.customerId,
           type: 'SHIPPING',
@@ -681,7 +845,28 @@ export class OutboundOrdersService {
           at: atIso,
         },
         1,
+        `尾程运费 (${order.carrier})`,
+        true,
       );
+      if (!freightRes.ok) {
+        return {
+          pricingStatus: freightRes.status,
+          estimatedAmount: null,
+          currency: billCurrency,
+          reason: freightRes.reason,
+          snapshot: {
+            at: atIso,
+            currency: billCurrency,
+            weightKg,
+            carrier: order.carrier,
+            destination: order.recipientZip,
+            failedComponent: 'SHIPPING',
+            status: freightRes.status,
+          },
+        };
+      }
+      freight = freightRes.amount;
+      freightCardName = freightRes.cardName;
       total += freight;
 
       if (freight > 0 && order.carrier && tx?.fuelSurchargeRate?.findFirst) {
@@ -695,13 +880,15 @@ export class OutboundOrdersService {
           orderBy: { effectiveFrom: 'desc' },
         });
         if (fuel) {
-          total += round2((freight * Number(fuel.ratePct)) / 100);
+          fuelAmount = round2((freight * Number(fuel.ratePct)) / 100);
+          total += fuelAmount;
         }
       }
     }
 
-    // 3. ODA Remote Area surcharge
-    if (order.isOdaRemote && order.recipientZip && tx?.odaRemoteArea?.findMany) {
+    // 3. ODA Remote Area surcharge (strict FX check)
+    let odaAmount = 0;
+    if (!isByoa && order.isOdaRemote && order.recipientZip && tx?.odaRemoteArea?.findMany) {
       const dest = normalizeDestination(order.recipientCountry, order.recipientProvince);
       if (dest.countryCode) {
         const compactPostal = order.recipientZip.replace(/\s+/g, '').toUpperCase();
@@ -727,30 +914,77 @@ export class OutboundOrdersService {
             return b.postalPrefix.length - a.postalPrefix.length;
           });
         if (matched[0]?.surchargeAmount != null) {
-          total += toBillCurrency(Number(matched[0].surchargeAmount), matched[0].currency);
+          try {
+            odaAmount = toBillCurrency(Number(matched[0].surchargeAmount), matched[0].currency, 'ODA 偏远附加费');
+            total += odaAmount;
+          } catch (err) {
+            if (err instanceof FxMissingError) {
+              return {
+                pricingStatus: 'FX_MISSING',
+                estimatedAmount: null,
+                currency: billCurrency,
+                reason: err.message,
+                snapshot: { at: atIso, currency: billCurrency, weightKg, failedComponent: 'ODA_REMOTE', status: 'FX_MISSING' },
+              };
+            }
+            throw err;
+          }
         }
       }
     }
 
-    return { estimatedAmount: round2(total), currency: billCurrency };
+    return {
+      pricingStatus: 'PRICED',
+      estimatedAmount: round2(total),
+      currency: billCurrency,
+      snapshot: {
+        at: atIso,
+        currency: billCurrency,
+        weightKg,
+        dimDivisor: dimPolicy.dimDivisor,
+        handling: handlingRes.amount,
+        handlingCard: handlingRes.cardName ?? null,
+        extraPick: extraPickAmount,
+        freight,
+        freightCard: freightCardName ?? null,
+        fuel: fuelAmount,
+        oda: odaAmount,
+        isByoa,
+        shippingDeferred,
+        fxUsed,
+        estimatedTotal: round2(total),
+      },
+    };
   }
 
-  async allocate(id: string) {
+  async allocate(
+    id: string,
+    manualOverride?: { manualFreezeAmount: number; reason: string; actor?: Actor },
+  ) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
         include: {
           items: { include: { product: true } },
           warehouse: { select: { code: true, address: true } },
+          labels: {
+            select: {
+              source: true,
+              status: true,
+              carrierAccount: { select: { ownerType: true } },
+            },
+          },
         },
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
 
-      // P0-1: Prepaid / Credit Wallet Hold Gate before locking warehouse inventory.
+      // PRD-301 / P0-1: Prepaid / Credit Wallet Hold Gate (Fail-Closed on Pricing Errors) before locking inventory.
       let freezeAmount = 0;
       let freezeCurrency: string | null = null;
+      let pricingStatus: string | null = null;
+      let pricingSnapshot: Record<string, unknown> | null = null;
       if (tx.customer?.findUnique) {
         if (typeof tx.$executeRaw === 'function') {
           await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
@@ -770,18 +1004,78 @@ export class OutboundOrdersService {
           },
         });
         if (customer && customer.enforcePrepaidHold !== false) {
-          const est = await this.estimateOrderFreeze(tx, order as any, customer);
+          const billCurrency = (customer.billingCurrency || 'CAD').trim().toUpperCase();
+          const est = manualOverride
+            ? {
+                pricingStatus: 'MANUAL_OVERRIDE' as const,
+                estimatedAmount: round2(manualOverride.manualFreezeAmount),
+                currency: billCurrency,
+                reason: manualOverride.reason,
+                snapshot: {
+                  manualOverride: true,
+                  manualFreezeAmount: round2(manualOverride.manualFreezeAmount),
+                  reason: manualOverride.reason,
+                  operatorId: manualOverride.actor?.sub ?? null,
+                  at: new Date().toISOString(),
+                },
+              }
+            : await this.estimateOrderFreeze(tx, order as any, customer);
+
+          pricingStatus = est.pricingStatus;
+          pricingSnapshot = est.snapshot;
+
+          if (est.pricingStatus !== 'PRICED' && est.pricingStatus !== 'MANUAL_OVERRIDE') {
+            const reason =
+              est.reason || `预估报价失败（${est.pricingStatus}），已挂起待财务核价（禁止 0 元放行）`;
+            if (order.status !== 'ON_HOLD_PRICING') {
+              assertTransition(order.status, 'ON_HOLD_PRICING', OUTBOUND_TRANSITIONS, '出库单');
+            }
+            const held = await tx.outboundOrder.update({
+              where: { id },
+              data: {
+                status: 'ON_HOLD_PRICING',
+                exceptionReason: reason,
+                pricingStatus: est.pricingStatus,
+                pricingSnapshot: est.snapshot as any,
+              },
+            });
+            await this.opLog.log(
+              {
+                entityType: 'OUTBOUND_ORDER',
+                entityId: id,
+                action: 'HOLD_PRICING',
+                beforeData: { status: order.status },
+                afterData: {
+                  status: 'ON_HOLD_PRICING',
+                  pricingStatus: est.pricingStatus,
+                  reason,
+                  currency: est.currency,
+                },
+                description: `出库单 ${order.orderNo} 触发预付费核价风控闸门进入待核价挂起（${reason}）`,
+              },
+              tx,
+            );
+            return {
+              ...held,
+              heldForPricing: true,
+              pricingStatus: est.pricingStatus,
+              reason,
+              currency: est.currency,
+            };
+          }
+
+          const requiredAmount = est.estimatedAmount ?? 0;
           const balance = round2(Number(customer.balance ?? 0));
           const frozenBalance = round2(Number(customer.frozenBalance ?? 0));
           const creditLimit = round2(Number(customer.creditLimit ?? 0));
           const availableFunds = round2(balance - frozenBalance + creditLimit);
 
           const insufficient =
-            availableFunds < 0 || (est.estimatedAmount > 0 && availableFunds < est.estimatedAmount);
+            availableFunds < 0 || (requiredAmount > 0 && availableFunds < requiredAmount);
           if (insufficient) {
             const reason =
               `可用资金不足（余额 ${balance} - 已冻结 ${frozenBalance} + 授信 ${creditLimit} = ${availableFunds} ${est.currency}，` +
-              `本单预估费用 ${est.estimatedAmount} ${est.currency}），已挂起等待充值或调额`;
+              `本单预估费用 ${requiredAmount} ${est.currency}），已挂起等待充值或调额`;
             if (order.status !== 'ON_HOLD_FUNDS') {
               assertTransition(order.status, 'ON_HOLD_FUNDS', OUTBOUND_TRANSITIONS, '出库单');
             }
@@ -790,6 +1084,8 @@ export class OutboundOrdersService {
               data: {
                 status: 'ON_HOLD_FUNDS',
                 exceptionReason: reason,
+                pricingStatus: est.pricingStatus,
+                pricingSnapshot: est.snapshot as any,
               },
             });
             await this.opLog.log(
@@ -801,7 +1097,7 @@ export class OutboundOrdersService {
                 afterData: {
                   status: 'ON_HOLD_FUNDS',
                   availableFunds,
-                  requiredAmount: est.estimatedAmount,
+                  requiredAmount,
                   currency: est.currency,
                 },
                 description: `出库单 ${order.orderNo} 触发资金风控闸门进入欠费挂起（${reason}）`,
@@ -812,25 +1108,28 @@ export class OutboundOrdersService {
               ...held,
               heldForFunds: true,
               availableFunds,
-              requiredAmount: est.estimatedAmount,
+              requiredAmount,
               currency: est.currency,
             };
           }
 
-          if (est.estimatedAmount > 0) {
-            freezeAmount = est.estimatedAmount;
+          if (requiredAmount > 0) {
+            freezeAmount = requiredAmount;
             freezeCurrency = est.currency;
           }
         }
       }
 
-      // Claim PENDING / ON_HOLD_FUNDS -> ALLOCATED first to hold the order row lock against concurrent calls.
+      // Claim PENDING / ON_HOLD_FUNDS / ON_HOLD_PRICING -> ALLOCATED first to hold the order row lock against concurrent calls.
+      const wasOnHold = order.status === 'ON_HOLD_FUNDS' || order.status === 'ON_HOLD_PRICING';
       const claimed = await tx.outboundOrder.updateMany({
-        where: { id, status: { in: ['PENDING', 'ON_HOLD_FUNDS'] } },
+        where: { id, status: { in: ['PENDING', 'ON_HOLD_FUNDS', 'ON_HOLD_PRICING'] } },
         data: {
           status: 'ALLOCATED',
           allocatedAt: new Date(),
-          exceptionReason: order.status === 'ON_HOLD_FUNDS' ? null : order.exceptionReason,
+          exceptionReason: wasOnHold ? null : order.exceptionReason,
+          ...(pricingStatus ? { pricingStatus } : {}),
+          ...(pricingSnapshot ? { pricingSnapshot: pricingSnapshot as any } : {}),
           ...(freezeAmount > 0
             ? {
                 estimatedFreezeAmount: freezeAmount,
@@ -977,20 +1276,69 @@ export class OutboundOrdersService {
   }
 
   /**
-   * P0-1: Re-check customer funds for an ON_HOLD_FUNDS order and allocate immediately
-   * if balance + creditLimit now covers the estimated charges; throws 400 with exact shortfall otherwise.
+   * P0-1 / PRD-301: Re-check pricing & customer funds for an ON_HOLD_FUNDS / ON_HOLD_PRICING order
+   * and allocate immediately if pricing succeeds and balance + creditLimit covers estimated charges.
    */
   async releaseFundsHold(id: string) {
     const existing = await this.findOrThrow(id);
-    if (existing.status !== 'ON_HOLD_FUNDS') {
+    if (existing.status !== 'ON_HOLD_FUNDS' && existing.status !== 'ON_HOLD_PRICING') {
       assertTransition(existing.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
     }
     const res: any = await this.allocate(id);
+    if (res?.heldForPricing) {
+      throw new BadRequestException(
+        `仍无法完成核价，无法释放挂起（${res.pricingStatus}）：${res.reason}`,
+      );
+    }
     if (res?.heldForFunds) {
       throw new BadRequestException(
         `资金仍不足，无法释放挂起：可用 ${res.availableFunds} ${res.currency}，需 ${res.requiredAmount} ${res.currency}，请先充值或调整授信额度`,
       );
     }
+    return res;
+  }
+
+  /**
+   * PRD-301: Finance / SuperAdmin manual override for ON_HOLD_PRICING orders.
+   * Accepts an explicitly authorized manual freeze amount + audit reason, checks available funds,
+   * and proceeds to inventory allocation atomically.
+   */
+  async overridePricingHold(
+    id: string,
+    dto: { manualFreezeAmount: number; reason: string },
+    actor?: Actor,
+  ) {
+    const existing = await this.findOrThrow(id);
+    if (existing.status !== 'ON_HOLD_PRICING' && existing.status !== 'PENDING') {
+      throw new BadRequestException(
+        `仅待核价挂起（ON_HOLD_PRICING）或待分配（PENDING）出库单允许特批核价放行（当前：${existing.status}）`,
+      );
+    }
+    const reason = dto.reason?.trim();
+    if (!reason) throw new BadRequestException('请填写特批核价放行原因');
+    const res: any = await this.allocate(id, {
+      manualFreezeAmount: Number(dto.manualFreezeAmount),
+      reason,
+      actor,
+    });
+    if (res?.heldForFunds) {
+      throw new BadRequestException(
+        `特批冻结金额 ${dto.manualFreezeAmount} ${res.currency} 超过客户可用资金（可用 ${res.availableFunds} ${res.currency}），订单已转入欠费挂起`,
+      );
+    }
+    await this.opLog.log({
+      entityType: 'OUTBOUND_ORDER',
+      entityId: id,
+      action: 'OVERRIDE_PRICING_HOLD',
+      beforeData: { status: existing.status },
+      afterData: {
+        status: res.status,
+        manualFreezeAmount: round2(Number(dto.manualFreezeAmount)),
+        reason,
+      },
+      description: `财务/超管人工核定预冻结金额 ${round2(Number(dto.manualFreezeAmount))} 特批放行出库单 ${existing.orderNo}（原因：${reason}）`,
+      operatorId: actor?.sub,
+    });
     return res;
   }
 
@@ -1561,11 +1909,117 @@ export class OutboundOrdersService {
       const trackingNo = bodyTracking ?? order.trackingNo;
       if (!carrier) throw new BadRequestException('缺少承运商：请选择承运商后再发货');
       if (!trackingNo) throw new BadRequestException('缺少跟踪号：请填写跟踪号后再发货');
+
+      // PRD-306: Enforce strict trackingNo match when a Semi-Managed PLATFORM_PROVIDED label is bound
+      // to prevent mislabeling penalties on Temu / TikTok Shop / SHEIN.
+      if (tx.orderLabel?.findFirst) {
+        const platformLabel = await tx.orderLabel.findFirst({
+          where: {
+            outboundOrderId: id,
+            source: 'PLATFORM_PROVIDED',
+            status: 'ACTIVE',
+            trackingNo: { not: null },
+          },
+          select: { trackingNo: true, fileName: true },
+        });
+        if (
+          platformLabel?.trackingNo &&
+          platformLabel.trackingNo.trim().toUpperCase() !== trackingNo.trim().toUpperCase()
+        ) {
+          throw new BadRequestException(
+            `半托管平台面单防错校验失败：扫描跟踪号「${trackingNo}」与订单绑定的平台官方单号「${platformLabel.trackingNo}」不一致，禁止发运`,
+          );
+        }
+      }
       // Only a carrier chosen at ship time is checked: billing finds the freight card by
       // exact carrier name, so an off-list name would ship an order that can never be
       // priced. Stored carriers came from imports and may be legitimate legacy values.
       if (bodyCarrier && !(await this.listCarriers(tx)).includes(bodyCarrier)) {
         throw new BadRequestException(`承运商「${bodyCarrier}」不在可选列表中，请从下拉列表选择`);
+      }
+
+      // PRD-301: If carrier was deferred at allocation time (no carrier yet when allocated),
+      // verify freight pricing & incremental prepaid funds before releasing physical stock.
+      const prevSnap =
+        order.pricingSnapshot && typeof order.pricingSnapshot === 'object' && !Array.isArray(order.pricingSnapshot)
+          ? (order.pricingSnapshot as Record<string, unknown>)
+          : null;
+      if (
+        prevSnap?.shippingDeferred === true &&
+        order.pricingStatus !== 'MANUAL_OVERRIDE' &&
+        tx.customer?.findUnique &&
+        this.rateCards
+      ) {
+        if (typeof tx.$executeRaw === 'function') {
+          await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
+        }
+        const customer = await tx.customer.findUnique({
+          where: { id: order.customerId },
+          select: {
+            id: true,
+            balance: true,
+            frozenBalance: true,
+            creditLimit: true,
+            billingCurrency: true,
+            customDimDivisor: true,
+            enforcePrepaidHold: true,
+          },
+        });
+        if (customer && customer.enforcePrepaidHold !== false) {
+          const fullOrder = await tx.outboundOrder.findUnique({
+            where: { id },
+            include: {
+              items: { include: { product: true } },
+              warehouse: { select: { code: true, address: true } },
+              labels: {
+                select: {
+                  status: true,
+                  carrierAccount: { select: { ownerType: true } },
+                },
+              },
+            },
+          });
+          if (fullOrder) {
+            const reEst = await this.estimateOrderFreeze(
+              tx,
+              { ...(fullOrder as any), carrier },
+              customer,
+            );
+            if (reEst.pricingStatus !== 'PRICED') {
+              throw new BadRequestException(
+                `发运前尾程核价失败（${reEst.pricingStatus}）：${reEst.reason ?? '请补全运费价卡或汇率后再发运'}`,
+              );
+            }
+            const alreadyFrozen = round2(Number(order.estimatedFreezeAmount ?? 0));
+            const newTotal = reEst.estimatedAmount ?? 0;
+            const deltaFreeze = round2(Math.max(0, newTotal - alreadyFrozen));
+            if (deltaFreeze > 0) {
+              const availableFunds = round2(
+                Number(customer.balance ?? 0) -
+                  Number(customer.frozenBalance ?? 0) +
+                  Number(customer.creditLimit ?? 0),
+              );
+              if (availableFunds < deltaFreeze) {
+                throw new BadRequestException(
+                  `发运前补冻尾程运费失败：需补冻 ${deltaFreeze} ${reEst.currency}，可用资金仅 ${availableFunds} ${reEst.currency}`,
+                );
+              }
+              await tx.customer.update({
+                where: { id: order.customerId },
+                data: { frozenBalance: { increment: deltaFreeze } },
+              });
+              await tx.outboundOrder.update({
+                where: { id },
+                data: {
+                  estimatedFreezeAmount: newTotal,
+                  freezeCurrency: reEst.currency,
+                  pricingStatus: reEst.pricingStatus,
+                  pricingSnapshot: reEst.snapshot as any,
+                },
+              });
+            }
+          }
+        }
       }
 
       // Claim PACKED -> SHIPPED first so concurrent ship() calls cannot double-deduct stock.
@@ -1986,7 +2440,7 @@ export class OutboundOrdersService {
       assertTransition(order.status, 'CANCELLED', OUTBOUND_TRANSITIONS, '出库单');
 
       const claimed = await tx.outboundOrder.updateMany({
-        where: { id, shippedAt: null, status: { in: ['PENDING', 'ON_HOLD_FUNDS', 'ALLOCATED', 'WAVE_ASSIGNED', 'EXCEPTION'] } },
+        where: { id, shippedAt: null, status: { in: ['PENDING', 'ON_HOLD_FUNDS', 'ON_HOLD_PRICING', 'ALLOCATED', 'WAVE_ASSIGNED', 'EXCEPTION'] } },
         data: { status: 'CANCELLED', cancelledAt: new Date() },
       });
       if (claimed.count === 0) {

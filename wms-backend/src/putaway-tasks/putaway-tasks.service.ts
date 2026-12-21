@@ -87,14 +87,86 @@ export class PutawayTasksService {
           orderBy: [{ zone: 'asc' }, { code: 'asc' }],
         }),
       ]);
+      const needsConsolidate = rules.some((r) => r.strategy === 'CONSOLIDATE_SAME_SKU_LOT');
+      const needsDirectToPick = rules.some((r) => r.strategy === 'DIRECT_TO_PICK');
+
+      const productIds = [...new Set(pendingRows.map((t) => t.productId).filter(Boolean))];
+      const [occupiedSameSkuBins, dedicatedPickBins] = await Promise.all([
+        needsConsolidate && productIds.length > 0
+          ? this.prisma.inventory
+              .findMany({
+                where: {
+                  warehouseId: { in: warehouseIds },
+                  productId: { in: productIds },
+                  totalQty: { gt: 0 },
+                  location: { status: { not: 'DISABLED' } },
+                },
+                include: {
+                  location: {
+                    select: { id: true, code: true, zone: true, maxQty: true },
+                  },
+                },
+              })
+              .then((invs) =>
+                invs
+                  .filter((inv) => inv.location)
+                  .map((inv) => ({
+                    locationId: inv.location!.id,
+                    locationCode: inv.location!.code,
+                    warehouseId: inv.warehouseId,
+                    zone: inv.location!.zone,
+                    customerId: inv.customerId,
+                    productId: inv.productId,
+                    batchNo: inv.batchNo ?? null,
+                    currentQty: inv.totalQty,
+                    maxQty: inv.location!.maxQty ?? null,
+                  })),
+              )
+          : Promise.resolve([]),
+        needsDirectToPick && productIds.length > 0
+          ? this.prisma.location
+              .findMany({
+                where: {
+                  warehouseId: { in: warehouseIds },
+                  locationType: 'PICK',
+                  status: { not: 'DISABLED' },
+                  dedicatedProductId: { in: productIds },
+                },
+                include: {
+                  inventoryItems: {
+                    select: { totalQty: true },
+                  },
+                },
+              })
+              .then((locs) =>
+                locs.map((loc) => ({
+                  id: loc.id,
+                  code: loc.code,
+                  warehouseId: loc.warehouseId,
+                  zone: loc.zone,
+                  locationType: loc.locationType,
+                  dedicatedCustomerId: loc.dedicatedCustomerId,
+                  dedicatedProductId: loc.dedicatedProductId,
+                  maxQty: loc.maxQty,
+                  currentQty: loc.inventoryItems.reduce((sum, i) => sum + i.totalQty, 0),
+                })),
+              )
+          : Promise.resolve([]),
+      ]);
+
       recommendations = this.putawayRules.recommendForTasks(
         pendingRows.map((t) => ({
           id: t.id,
           warehouseId: t.warehouseId,
           itemType: t.product?.itemType ?? null,
+          customerId: t.product?.customerId ?? null,
+          productId: t.productId,
+          batchNo: t.originBatchNo ?? null,
+          qty: t.qty,
         })),
         rules,
         emptyLocations,
+        { occupiedSameSkuBins, dedicatedPickBins },
       );
     }
 

@@ -64,6 +64,27 @@ export class CreateReceivingOrderDto {
   externalAsnNo?: string;
 
   @IsOptional()
+  @IsIn([
+    'PARCEL',
+    'PALLETIZED',
+    'CONTAINER_20GP_FLOOR',
+    'CONTAINER_40HQ_FLOOR',
+    'CONTAINER_45HQ_FLOOR',
+    'CONTAINER_PALLETIZED',
+  ])
+  arrivalType?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  palletCount?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  cartonCount?: number;
+
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateReceivingItemDto)

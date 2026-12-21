@@ -7,5 +7,6 @@ import { WavesService } from './waves.service';
 @Module({
   controllers: [WavesController],
   providers: [WavesService],
+  exports: [WavesService],
 })
 export class WavesModule {}

@@ -77,8 +77,9 @@ export class ReplenishmentService {
         where: { locationId: pickLoc.id, inventoryStatus: 'QUALIFIED' },
       });
 
-      // Group pick bin stock by (productId, customerId); if empty pick bin, skip unless product known
-      if (pickStock.length === 0) continue;
+      // PRD-307: Group pick bin stock by (productId, customerId). If the PICK bin is completely
+      // sold out (empty), fall back to its dedicated fixed pick-face SKU binding so empty pick
+      // faces are never stranded in a replenishment dead zone.
       const bySku = new Map<string, { productId: string; customerId: string; qty: number }>();
       for (const s of pickStock) {
         const k = `${s.productId}@@${s.customerId}`;
@@ -86,6 +87,15 @@ export class ReplenishmentService {
         cur.qty += s.availableQty;
         bySku.set(k, cur);
       }
+      const dedCustId = (pickLoc as any).dedicatedCustomerId as string | null | undefined;
+      const dedProdId = (pickLoc as any).dedicatedProductId as string | null | undefined;
+      if (dedCustId && dedProdId) {
+        const dk = `${dedProdId}@@${dedCustId}`;
+        if (!bySku.has(dk)) {
+          bySku.set(dk, { productId: dedProdId, customerId: dedCustId, qty: 0 });
+        }
+      }
+      if (bySku.size === 0) continue;
 
       for (const item of bySku.values()) {
         if (item.qty >= pickLoc.minQty) continue;
@@ -124,6 +134,19 @@ export class ReplenishmentService {
         const requestedQty = Math.min(needed, storageInv.availableQty);
         const task = await this.prisma.$transaction(async (tx) => {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('replenish_task_no'))`;
+
+          // PRD-307: Atomically hard-reserve source STORAGE inventory so concurrent outbound
+          // allocations or duplicate replenishment scans cannot steal this stock before transfer.
+          const reserved = await tx.inventory.updateMany({
+            where: { id: storageInv.id, availableQty: { gte: requestedQty } },
+            data: {
+              availableQty: { decrement: requestedQty },
+              frozenQty: { increment: requestedQty },
+            },
+          });
+          if (reserved.count === 0) return null;
+
+          const postReserved = await tx.inventory.findUniqueOrThrow({ where: { id: storageInv.id } });
           const prefix = dailyPrefix('RP');
           const last = await tx.replenishmentTask.findFirst({
             where: { taskNo: { startsWith: prefix } },
@@ -140,25 +163,46 @@ export class ReplenishmentService {
               fromLocationId: storageInv.locationId,
               toLocationId: pickLoc.id,
               requestedQty,
+              reservedInventoryId: storageInv.id,
+              reservedQty: requestedQty,
               status: 'PENDING',
               triggerReason: `拣货位 ${pickLoc.code} 可用 ${item.qty} < 下限 ${pickLoc.minQty}（目标 ${targetMax}）`,
               operatorId: actor?.sub ?? null,
             },
           });
+          await this.invTx.record(
+            {
+              warehouseId: pickLoc.warehouseId,
+              customerId: item.customerId,
+              productId: item.productId,
+              locationId: storageInv.locationId,
+              batchNo: storageInv.batchNo ?? undefined,
+              type: 'FREEZE',
+              qtyBefore: postReserved.availableQty + requestedQty,
+              qtyChange: -requestedQty,
+              qtyAfter: postReserved.availableQty,
+              refType: 'REPLENISHMENT_TASK',
+              refId: row.id,
+              refNo: taskNo,
+              reason: `补货预占源存储位 ${storageInv.location.code} → ${pickLoc.code}`,
+              operatorId: actor?.sub,
+            },
+            tx,
+          );
           await this.opLog.log(
             {
               entityType: 'REPLENISHMENT_TASK',
               entityId: row.id,
               action: 'CREATE',
-              afterData: { taskNo, from: storageInv.location.code, to: pickLoc.code, requestedQty },
-              description: `自动生成补货任务 ${taskNo}：${storageInv.location.code} → ${pickLoc.code} × ${requestedQty}`,
+              afterData: { taskNo, from: storageInv.location.code, to: pickLoc.code, requestedQty, reservedInventoryId: storageInv.id },
+              description: `自动生成补货任务 ${taskNo}（已预占源库位）：${storageInv.location.code} → ${pickLoc.code} × ${requestedQty}`,
               operatorId: actor?.sub,
             },
             tx,
           );
           return row;
         });
-        created.push(task);
+        if (task) created.push(task);
       }
     }
 
@@ -192,36 +236,67 @@ export class ReplenishmentService {
 
       const claimed = await tx.replenishmentTask.updateMany({
         where: { id, status: { in: ['PENDING', 'IN_PROGRESS'] } },
-        data: { status: 'COMPLETED', movedQty: qty, completedAt: new Date(), operatorId: actor?.sub ?? null },
+        data: { status: 'COMPLETED', movedQty: qty, reservedQty: 0, completedAt: new Date(), operatorId: actor?.sub ?? null },
       });
       if (claimed.count === 0) {
         const latest = await tx.replenishmentTask.findUnique({ where: { id }, select: { status: true } });
         assertTransition(latest?.status ?? task.status, 'COMPLETED', REPLENISHMENT_TRANSITIONS, '补货任务');
       }
 
-      const source = await tx.inventory.findFirst({
-        where: {
-          warehouseId: task.warehouseId,
-          productId: task.productId,
-          customerId: task.customerId,
-          locationId: task.fromLocationId,
-          inventoryStatus: 'QUALIFIED',
-          availableQty: { gte: qty },
-        },
-        orderBy: [{ expiryDate: { sort: 'asc', nulls: 'last' } }, { inboundDate: 'asc' }],
-      });
-      if (!source) {
-        throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存不足 ${qty}`);
-      }
+      const reservedInvId = (task as any).reservedInventoryId as string | null | undefined;
+      const reservedQty = Number((task as any).reservedQty ?? 0);
+      let source: any;
+      let postSource: any;
+      let ledgerSourceBefore: number;
+      let ledgerSourceAfter: number;
 
-      const dec = await tx.inventory.updateMany({
-        where: { id: source.id, availableQty: { gte: qty }, totalQty: { gte: qty } },
-        data: { availableQty: { decrement: qty }, totalQty: { decrement: qty } },
-      });
-      if (dec.count === 0) {
-        throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存并发变更，请重试`);
+      if (reservedInvId && reservedQty >= qty) {
+        source = await tx.inventory.findUnique({ where: { id: reservedInvId } });
+        if (!source) {
+          throw new BadRequestException(`预占的源存储位库存记录不存在（${reservedInvId}）`);
+        }
+        const releaseExcess = reservedQty - qty;
+        const decRes = await tx.inventory.updateMany({
+          where: { id: source.id, frozenQty: { gte: reservedQty }, totalQty: { gte: qty } },
+          data: {
+            frozenQty: { decrement: reservedQty },
+            totalQty: { decrement: qty },
+            ...(releaseExcess > 0 ? { availableQty: { increment: releaseExcess } } : {}),
+          },
+        });
+        if (decRes.count === 0) {
+          throw new BadRequestException(`源存储位 ${task.fromLocation.code} 预占冻结库存不足，无法完成补货`);
+        }
+        postSource = await tx.inventory.findUniqueOrThrow({ where: { id: source.id } });
+        ledgerSourceBefore = postSource.totalQty + qty;
+        ledgerSourceAfter = postSource.totalQty;
+      } else {
+        source = await tx.inventory.findFirst({
+          where: {
+            warehouseId: task.warehouseId,
+            productId: task.productId,
+            customerId: task.customerId,
+            locationId: task.fromLocationId,
+            inventoryStatus: 'QUALIFIED',
+            availableQty: { gte: qty },
+          },
+          orderBy: [{ expiryDate: { sort: 'asc', nulls: 'last' } }, { inboundDate: 'asc' }],
+        });
+        if (!source) {
+          throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存不足 ${qty}`);
+        }
+
+        const dec = await tx.inventory.updateMany({
+          where: { id: source.id, availableQty: { gte: qty }, totalQty: { gte: qty } },
+          data: { availableQty: { decrement: qty }, totalQty: { decrement: qty } },
+        });
+        if (dec.count === 0) {
+          throw new BadRequestException(`源存储位 ${task.fromLocation.code} 可用库存并发变更，请重试`);
+        }
+        postSource = await tx.inventory.findUniqueOrThrow({ where: { id: source.id } });
+        ledgerSourceBefore = postSource.availableQty + qty;
+        ledgerSourceAfter = postSource.availableQty;
       }
-      const postSource = await tx.inventory.findUniqueOrThrow({ where: { id: source.id } });
 
       // Move into destination PICK bin (preserving storageType, inboundDate, expiryDate, batchNo)
       const destExisting = await tx.inventory.findFirst({
@@ -276,9 +351,9 @@ export class ReplenishmentService {
           locationId: task.fromLocationId,
           batchNo: source.batchNo ?? undefined,
           type: 'TRANSFER',
-          qtyBefore: postSource.availableQty + qty,
+          qtyBefore: ledgerSourceBefore,
           qtyChange: -qty,
-          qtyAfter: postSource.availableQty,
+          qtyAfter: ledgerSourceAfter,
           refType: 'REPLENISHMENT_TASK',
           refId: task.id,
           refNo: task.taskNo,
@@ -331,11 +406,46 @@ export class ReplenishmentService {
       assertTransition(task.status, 'CANCELLED', REPLENISHMENT_TRANSITIONS, '补货任务');
       const claimed = await tx.replenishmentTask.updateMany({
         where: { id, status: { in: ['PENDING', 'IN_PROGRESS'] } },
-        data: { status: 'CANCELLED' },
+        data: { status: 'CANCELLED', reservedQty: 0 },
       });
       if (claimed.count === 0) {
         const latest = await tx.replenishmentTask.findUnique({ where: { id }, select: { status: true } });
         assertTransition(latest?.status ?? task.status, 'CANCELLED', REPLENISHMENT_TRANSITIONS, '补货任务');
+      }
+      const reservedInvId = (task as any).reservedInventoryId as string | null | undefined;
+      const reservedQty = Number((task as any).reservedQty ?? 0);
+      if (reservedInvId && reservedQty > 0) {
+        const rel = await tx.inventory.updateMany({
+          where: { id: reservedInvId, frozenQty: { gte: reservedQty } },
+          data: {
+            frozenQty: { decrement: reservedQty },
+            availableQty: { increment: reservedQty },
+          },
+        });
+        if (rel.count > 0) {
+          const postRel = await tx.inventory.findUnique({ where: { id: reservedInvId } });
+          if (postRel) {
+            await this.invTx.record(
+              {
+                warehouseId: task.warehouseId,
+                customerId: task.customerId,
+                productId: task.productId,
+                locationId: postRel.locationId,
+                batchNo: postRel.batchNo ?? undefined,
+                type: 'UNFREEZE',
+                qtyBefore: postRel.availableQty - reservedQty,
+                qtyChange: reservedQty,
+                qtyAfter: postRel.availableQty,
+                refType: 'REPLENISHMENT_TASK',
+                refId: task.id,
+                refNo: task.taskNo,
+                reason: `取消补货任务 ${task.taskNo}，释放源库位预占库存`,
+                operatorId: actor?.sub,
+              },
+              tx,
+            );
+          }
+        }
       }
       await this.opLog.log(
         {

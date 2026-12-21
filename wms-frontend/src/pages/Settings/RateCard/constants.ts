@@ -30,7 +30,11 @@ export const STATUS_COLOR: Record<string, string> = {
 export const CHARGE_UNIT_LABEL: Record<string, string> = {
   PER_CBM_DAY: '立方米·天',
   PER_CBM: '立方米',
-  PER_KG: '公斤',
+  PER_CUFT_DAY: '立方英尺·天 (cu.ft·day)',
+  PER_CUFT: '立方英尺 (cu.ft)',
+  PER_KG: '公斤 (kg)',
+  PER_LB: '磅 (lb)',
+  PER_OZ: '盎司 (oz)',
   PER_PALLET: '托',
   PER_CARTON: '箱',
   PER_CONTAINER: '柜',
@@ -42,8 +46,11 @@ export const CHARGE_UNIT_LABEL: Record<string, string> = {
 export const TIER_BASIS_LABEL: Record<string, string> = {
   NONE: '不分档',
   WEIGHT_KG: '重量 (kg)',
+  WEIGHT_LB: '重量 (lb)',
+  WEIGHT_OZ: '轻小件 (oz)',
   STORAGE_DAYS: '库龄 (天)',
   VOLUME_CBM: '体积 (CBM)',
+  VOLUME_CUFT: '体积 (cu.ft)',
   QUANTITY: '数量',
 };
 

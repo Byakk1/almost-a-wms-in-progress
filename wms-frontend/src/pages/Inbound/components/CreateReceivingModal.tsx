@@ -92,7 +92,12 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
       width={720}
       destroyOnHidden
     >
-      <Form form={form} layout="vertical" preserve={false} initialValues={{ items: [{}], storageType: 'DROPSHIP', blindReceipt: false }}>
+      <Form
+        form={form}
+        layout="vertical"
+        preserve={false}
+        initialValues={{ items: [{}], storageType: 'DROPSHIP', arrivalType: 'PARCEL', blindReceipt: false }}
+      >
         <Form.Item
           name="customerId"
           label={tr('Customer', '客户')}
@@ -137,6 +142,29 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
             ]}
           />
         </Form.Item>
+        <div className="grid grid-cols-3 gap-3">
+          <Form.Item
+            name="arrivalType"
+            label={tr('Arrival Mode (Billing)', '到货方式（拆柜/托盘计费）')}
+          >
+            <Select
+              options={[
+                { value: 'PARCEL', label: tr('Parcel / Loose', '快递散箱') },
+                { value: 'PALLETIZED', label: tr('Palletized LTL', '打托卡派') },
+                { value: 'CONTAINER_20GP_FLOOR', label: tr('20GP Floor-Loaded', '20GP 散货整柜') },
+                { value: 'CONTAINER_40HQ_FLOOR', label: tr('40HQ Floor-Loaded', '40HQ 散货整柜') },
+                { value: 'CONTAINER_45HQ_FLOOR', label: tr('45HQ Floor-Loaded', '45HQ 散货整柜') },
+                { value: 'CONTAINER_PALLETIZED', label: tr('Palletized Container', '打托整柜') },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item name="palletCount" label={tr('Pallet Count', '托盘数（选填）')}>
+            <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="0" />
+          </Form.Item>
+          <Form.Item name="cartonCount" label={tr('Carton Count', '外箱数（选填）')}>
+            <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="0" />
+          </Form.Item>
+        </div>
         <Form.Item name="trackingNo" label={tr('Inbound Tracking No (Optional)', '入库物流单号（选填）')}>
           <Input aria-label="Inbound tracking number" placeholder={tr('Optional carrier tracking number', '选填物流单号')} />
         </Form.Item>

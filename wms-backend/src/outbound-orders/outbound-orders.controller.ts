@@ -10,6 +10,7 @@ import { CompletePackingDto } from './dto/complete-packing.dto';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
 import { MarkExceptionDto } from './dto/mark-exception.dto';
+import { OverridePricingHoldDto } from './dto/override-pricing-hold.dto';
 import {
   AssignPlatformBatchDto,
   BatchSignoutDto,
@@ -34,8 +35,12 @@ export class OutboundOrdersController {
     @Query('status') status?: string,
     @Query('channel') channel?: string,
     @Query('trackingNo') trackingNo?: string,
+    @Query('platformChannel') platformChannel?: string,
+    @Query('slaUrgentHours') slaUrgentHours?: number,
   ) {
-    const result = await this.svc.list({ page, pageSize, status, channel, trackingNo });
+    const result = await this.svc.list({
+      page, pageSize, status, channel, trackingNo, platformChannel, slaUrgentHours,
+    });
     return ok(result.data, result.pagination);
   }
 
@@ -118,12 +123,24 @@ export class OutboundOrdersController {
     return ok(await this.svc.allocate(id));
   }
 
-  // ─── Action: P0-1 欠费挂起释放并分配 ─────────────────────────────────
+  // ─── Action: P0-1 欠费/核价挂起释放并分配 ─────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Post('outbound-orders/:id/release-hold')
   async releaseFundsHold(@Param('id') id: string) {
     return ok(await this.svc.releaseFundsHold(id));
+  }
+
+  // ─── Action: PRD-301 财务/超管人工核定预冻结额特批放行 ────────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('outbound-orders/:id/override-pricing-hold')
+  async overridePricingHold(
+    @Param('id') id: string,
+    @Body() body: OverridePricingHoldDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.overridePricingHold(id, body, req.user));
   }
 
   // ─── Action: 开始拣货 ───────────────────────────────────────────────

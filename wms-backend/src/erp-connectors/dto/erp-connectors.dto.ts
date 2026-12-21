@@ -3,6 +3,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsDateString,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -281,6 +282,15 @@ export class ErpCreateOrderDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(40)
+  platformChannel?: string; // PRD-306: TIKTOK_SEMI | TEMU_SEMI | SHEIN_SEMI | AMAZON_FBM | SHOPIFY
+
+  @IsOptional()
+  @IsDateString()
+  shipByDeadlineAt?: string; // PRD-306: 平台最晚出库 SLA 截止时间
+
+  @IsOptional()
+  @IsString()
   @MaxLength(100)
   platformOrderNo?: string;
 
@@ -325,4 +335,103 @@ export class ErpCancelOrderDto {
   @IsString()
   @MaxLength(200)
   reason?: string;
+}
+
+export class ErpAsnItemDto {
+  @IsString()
+  @IsNotEmpty({ message: 'ASN 明细 skuCode 不能为空' })
+  @MaxLength(100)
+  skuCode!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1, { message: 'ASN 预期数量必须 ≥ 1' })
+  expectedQty!: number;
+}
+
+export class ErpCreateReceivingOrderDto {
+  @IsString()
+  @IsNotEmpty({ message: '外部入库预报单号 externalAsnNo 不能为空' })
+  @MaxLength(100)
+  externalAsnNo!: string;
+
+  @IsOptional() @IsString() warehouseCode?: string;
+  @IsOptional() @IsString() warehouseId?: string;
+  @IsOptional() @IsString() trackingNo?: string;
+  @IsOptional() @IsString() storageType?: string;
+  @IsOptional() @IsString() containerNo?: string;
+  @IsOptional() @IsString() sealNo?: string;
+  @IsOptional() @IsString() arrivalType?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) palletCount?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) cartonCount?: number;
+  @IsOptional() @IsString() platform?: string;
+
+  @IsArray()
+  @ArrayMinSize(1, { message: '入库预报至少包含 1 条商品明细' })
+  @ValidateNested({ each: true })
+  @Type(() => ErpAsnItemDto)
+  items!: ErpAsnItemDto[];
+}
+
+export class ErpUploadPlatformLabelDto {
+  @IsString()
+  @IsNotEmpty({ message: '平台官方运单号 trackingNo 不能为空' })
+  @MaxLength(120)
+  trackingNo!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  carrier?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  serviceLevel?: string;
+
+  @IsOptional()
+  @IsIn(['PDF', 'ZPL', 'PNG'])
+  format?: 'PDF' | 'ZPL' | 'PNG';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  fileName?: string;
+
+  @IsOptional()
+  @IsString()
+  contentBase64?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  labelUrl?: string;
+}
+
+export class ErpReturnItemDto {
+  @IsString()
+  @IsNotEmpty({ message: '退货明细 skuCode 不能为空' })
+  @MaxLength(100)
+  skuCode!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1, { message: '退货预期数量必须 ≥ 1' })
+  expectedQty!: number;
+}
+
+export class ErpCreateReturnOrderDto {
+  @IsOptional() @IsString() @MaxLength(100) outboundOrderRef?: string;
+  @IsOptional() @IsString() @MaxLength(120) trackingNo?: string;
+  @IsOptional() @IsString() @MaxLength(80) carrier?: string;
+  @IsOptional() @IsString() warehouseCode?: string;
+  @IsOptional() @IsString() warehouseId?: string;
+  @IsOptional() @IsString() @MaxLength(300) reason?: string;
+  @IsOptional() @IsString() platform?: string;
+
+  @IsArray()
+  @ArrayMinSize(1, { message: '退货预报至少包含 1 条商品明细' })
+  @ValidateNested({ each: true })
+  @Type(() => ErpReturnItemDto)
+  items!: ErpReturnItemDto[];
 }

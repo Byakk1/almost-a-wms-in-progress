@@ -16,8 +16,9 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3001
-      # Prefer external OS cron / Task Scheduler for daily snapshots; override to "on" if running in-process.
-      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+      # PRD-305: Default ON in production (Postgres JobLock prevents multi-replica duplication); set "off" only if using external OS cron.
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
+      OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
       EXPORT_STORAGE_DIR: /app/data/exports
     volumes:
       - export_data:/app/data/exports
@@ -48,5 +49,38 @@ services:
       # Loopback-only binding: terminate HTTPS at an edge reverse proxy in front of 127.0.0.1:8080.
       - "127.0.0.1:${WMS_HTTP_PORT:-8080}:80"
 
+  # PRD-305: Optional containerized daily pg_dump + sha256 backup sidecar.
+  # Enable with: docker compose -f docker-compose.prod.yml --profile backup up -d
+  db-backup:
+    image: postgres:16-alpine
+    profiles: ["backup"]
+    restart: unless-stopped
+    env_file:
+      - ./wms-backend/.env
+    environment:
+      BACKUP_INTERVAL_SEC: ${BACKUP_INTERVAL_SEC:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+    volumes:
+      - db_backups:/backups
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        while true; do
+          TS=$$(date -u +%Y%m%d-%H%M%S)
+          OUT="/backups/wms-$${TS}.dump"
+          echo "[db-backup] Starting pg_dump -> $${OUT}"
+          if pg_dump --format=custom --compress=6 "$$DATABASE_URL" -f "$${OUT}"; then
+            sha256sum "$${OUT}" > "$${OUT}.sha256"
+            find /backups -name "wms-*.dump*" -mtime +"$${BACKUP_RETENTION_DAYS:-30}" -delete || true
+            echo "[db-backup] OK $${OUT}"
+          else
+            echo "[db-backup] FAILED $${OUT}" >&2
+            rm -f "$${OUT}"
+          fi
+          sleep "$${BACKUP_INTERVAL_SEC:-86400}"
+        done
+
 volumes:
   export_data:
+  db_backups:

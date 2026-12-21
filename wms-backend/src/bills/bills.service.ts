@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ConflictException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -11,7 +11,13 @@ import { normalizeDestination, parseWarehouseAddress } from '../common/destinati
 import {
   assembleCharges, SurchargeDef, TaxRateDef, ActualCost, SurchargeCalcType,
 } from '../billing-charges/charge-calculator';
-import { computeChargeableWeight, DEFAULT_VOLUMETRIC_DIVISOR } from '../billing-charges/dim-weight';
+import {
+  cbmToCuft,
+  computeChargeableWeight,
+  DEFAULT_VOLUMETRIC_DIVISOR,
+  kgToLb,
+  kgToOz,
+} from '../billing-charges/dim-weight';
 import { ActualDto, ConfirmationCode, ListBillsQueryDto } from './dto/bill.dto';
 import {
   addDays,
@@ -94,7 +100,7 @@ const BILLABLE_RECEIVING = [
 // cm³ → volumetric kg. Same divisor as BoxesService.measure and FeeService, so a
 // parcel is never quoted on one and billed on another.
 const VOLUMETRIC_DIVISOR = DEFAULT_VOLUMETRIC_DIVISOR;
-const WEIGHT_SCALED_UNITS = new Set(['PER_KG']);
+const WEIGHT_SCALED_UNITS = new Set(['PER_KG', 'PER_LB', 'PER_OZ']);
 const QTY_SCALED_UNITS = new Set(['PER_ITEM', 'PER_CARTON', 'PER_PALLET', 'PER_LABEL']);
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -116,11 +122,14 @@ type ChargeDetailDraft = {
     | 'OUTBOUND_ORDER'
     | 'RECEIVING_ORDER'
     | 'RETURN_ORDER'
+    | 'TRANSIT_ORDER'
+    | 'PICKUP_ORDER'
     | 'PACKAGING_CONSUMPTION'
     | 'FBA_CHARGE'
     | 'VAS_WORK_ORDER'
     | 'MANUAL_CHARGE'
-    | 'STORAGE_SNAPSHOT';
+    | 'STORAGE_SNAPSHOT'
+    | 'CONTRACT_MINIMUM';
   sourceId: string;
   sourceNo: string | null;
   feeType: string;
@@ -135,9 +144,18 @@ type ChargeDetailDraft = {
   meta?: Prisma.InputJsonValue;
 };
 
+export type UnpricedEventDetail = {
+  sourceType: string;
+  sourceId: string | null;
+  sourceNo: string | null;
+  reason: string;
+  eventDate: Date | null;
+};
+
 type Computed = {
   lines: Line[];
   chargeDetails: ChargeDetailDraft[];
+  unpricedDetails: UnpricedEventDetail[];
   total: number;
   warnings: string[];
   isProvisional: boolean;
@@ -151,6 +169,8 @@ type Computed = {
     outboundOrders: number;
     receivingOrders: number;
     returnOrders: number;
+    transitOrders?: number;
+    pickupOrders?: number;
     packagingConsumptions?: number;
   };
   includedManualChargeIds: string[];
@@ -160,22 +180,51 @@ type Computed = {
 const LABEL: Record<string, string> = {
   OUTBOUND_HANDLING: '出库操作费',
   OUTBOUND_EXTRA_PICK: '出库续件操作费',
+  PLATFORM_LABEL_PRINT_FEE: '半托管平台面单打印/贴标费',
   SHIPPING: '基础运费',
   FUEL_SURCHARGE: '燃油附加费',
   ODA_REMOTE: '偏远地区附加费 (ODA)',
   INBOUND_HANDLING: '入库操作费',
   FBA_INBOUND_HANDLING: '入库操作费（FBA转运）',
+  UNLOAD_20GP: '拆柜卸货费（20GP 散货柜）',
+  UNLOAD_40HQ: '拆柜卸货费（40HQ 散货柜）',
+  UNLOAD_45HQ: '拆柜卸货费（45HQ 散货柜）',
+  UNLOAD_CONTAINER_PALLET: '拆柜卸货费（托盘整柜）',
+  INBOUND_PALLET: '入库托盘操作费',
+  INBOUND_CARTON: '入库按箱清点费',
+  CONTAINER_SKU_MIX: '混 SKU 拆柜分拣附加费',
   OVER_RECEIPT_COUNT: '入库超收清点费',
   RETURN_RECEIVE: '退货回仓处理费',
+  TRANSIT_HANDLING: '中转集运操作费',
+  PICKUP_FEE: '上门揽收费',
   PACKAGING_MATERIAL: '包材耗材费',
   FBA_VAS_FEE: 'FBA 增值与手工费',
   VAS_WORK_ORDER_FEE: 'VAS 增值服务工单费',
   MANUAL_RECEIVABLE: '手工应收/调账费',
   CARRIER_CLAWBACK: '尾程差价追补费',
+  MIN_MONTHLY_SHORTFALL: '月最低消费保底补差',
   STORAGE_DROPSHIP: '仓储费（一件代发）',
   STORAGE_FBA: '仓储费（FBA转运）',
   STORAGE_PALLET_FBA: '仓储费（FBA 托盘/容器）',
 };
+
+const ARRIVAL_TYPE_FEE_CODE: Record<string, string> = {
+  CONTAINER_20GP_FLOOR: 'UNLOAD_20GP',
+  CONTAINER_40HQ_FLOOR: 'UNLOAD_40HQ',
+  CONTAINER_45HQ_FLOOR: 'UNLOAD_45HQ',
+  CONTAINER_PALLETIZED: 'UNLOAD_CONTAINER_PALLET',
+  PALLETIZED: 'INBOUND_PALLET',
+};
+
+function parsePeakSeasonMonths(raw?: string | null): Set<number> {
+  const out = new Set<number>();
+  if (!raw?.trim()) return out;
+  for (const part of raw.split(/[,;\s]+/)) {
+    const m = Number(part.trim());
+    if (Number.isInteger(m) && m >= 1 && m <= 12) out.add(m);
+  }
+  return out;
+}
 
 const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
 
@@ -241,13 +290,28 @@ export class BillsService {
 
   // ─── Generate ───────────────────────────────────────────────────────
 
+  private assertUnpricedWaiveRole(confirmations: ConfirmationCode[], actorRole?: string) {
+    if (
+      confirmations.includes('UNPRICED_WAIVED') &&
+      actorRole &&
+      actorRole !== 'SUPER_ADMIN' &&
+      actorRole !== 'FINANCE'
+    ) {
+      throw new ForbiddenException(
+        '仅财务（FINANCE）或超级管理员（SUPER_ADMIN）有权豁免未定价账单项（UNPRICED_WAIVED）',
+      );
+    }
+  }
+
   async generateMonthlyBill(
     customerId: string,
     period: string,
     actuals: ActualDto[] = [],
     confirmations: ConfirmationCode[] = [],
     operatorId?: string,
+    actorRole?: string,
   ) {
+    this.assertUnpricedWaiveRole(confirmations, actorRole);
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
       throw new BadRequestException(`账期格式应为 YYYY-MM，收到 ${period}`);
     }
@@ -408,6 +472,7 @@ export class BillsService {
       isProvisional: computed.isProvisional,
       warnings: computed.warnings,
       lines: computed.lines,
+      unpricedDetails: computed.unpricedDetails,
       sourceEvents: computed.sourceEvents,
     };
   }
@@ -431,6 +496,7 @@ export class BillsService {
         pendingCodes: [] as string[],
         pendingConfirmations: [] as ConfirmationCode[],
         blockers: [] as string[],
+        unpricedDetails: [] as UnpricedEventDetail[],
         total: Number(bill.amount),
       };
     }
@@ -440,6 +506,7 @@ export class BillsService {
       pendingCodes: c.pendingCodes,
       pendingConfirmations: c.pendingConfirmations,
       blockers: c.blockers,
+      unpricedDetails: c.unpricedDetails,
       total: c.total,
     };
   }
@@ -449,7 +516,9 @@ export class BillsService {
     actuals: ActualDto[] = [],
     confirmations: ConfirmationCode[] = [],
     operatorId?: string,
+    actorRole?: string,
   ) {
+    this.assertUnpricedWaiveRole(confirmations, actorRole);
     const bill = await this.getOrThrow(id);
     const notProvisional = () =>
       new BadRequestException(`账单 ${bill.billNo} 不是待确认状态，无需 finalize`);
@@ -741,7 +810,22 @@ export class BillsService {
 
     const warnings: string[] = [];
     const unpriced = new Map<string, number>();
-    const bump = (key: string) => unpriced.set(key, (unpriced.get(key) ?? 0) + 1);
+    const unpricedDetails: UnpricedEventDetail[] = [];
+    const bump = (
+      key: string,
+      detail?: { sourceType: string; sourceId?: string | null; sourceNo?: string | null; eventDate?: Date | null },
+    ) => {
+      unpriced.set(key, (unpriced.get(key) ?? 0) + 1);
+      if (detail) {
+        unpricedDetails.push({
+          sourceType: detail.sourceType,
+          sourceId: detail.sourceId ?? null,
+          sourceNo: detail.sourceNo ?? null,
+          reason: key,
+          eventDate: detail.eventDate ?? null,
+        });
+      }
+    };
 
     // Monthly aggregates. BASE buckets keep the v4.38 shape (qty = events, avg
     // unit price); SURCHARGE and TAX buckets are keyed by code.
@@ -773,6 +857,8 @@ export class BillsService {
       currencyRows,
       customerProfile,
       rawVasOrders,
+      rawTransitOrders,
+      rawPickupOrders,
     ] = await Promise.all([
         this.prisma.surcharge.findMany({
           where: {
@@ -908,7 +994,7 @@ export class BillsService {
         this.prisma.customer?.findUnique
           ? this.prisma.customer.findUnique({
               where: { id: customerId },
-              select: { customDimDivisor: true },
+              select: { customDimDivisor: true, minMonthlyCharge: true, freeStorageDays: true },
             })
           : Promise.resolve(null),
         this.prisma.vasWorkOrder?.findMany
@@ -921,6 +1007,32 @@ export class BillsService {
               include: {
                 warehouse: { select: { address: true, timezone: true } },
                 feeItems: { where: { billable: true } },
+              },
+            })
+          : Promise.resolve([]),
+        (this.prisma as any).transitOrder?.findMany
+          ? (this.prisma as any).transitOrder.findMany({
+              where: {
+                customerId,
+                status: 'SHIPPED',
+                updatedAt: { gte: queryFrom, lt: queryTo },
+              },
+              include: {
+                warehouse: { select: { code: true, address: true, timezone: true } },
+                boxes: true,
+                items: { include: { product: { select: { weight: true } } } },
+              },
+            })
+          : Promise.resolve([]),
+        (this.prisma as any).pickupOrder?.findMany
+          ? (this.prisma as any).pickupOrder.findMany({
+              where: {
+                customerId,
+                status: { in: ['PICKED_UP', 'CONVERTED'] },
+                updatedAt: { gte: queryFrom, lt: queryTo },
+              },
+              include: {
+                warehouse: { select: { code: true, address: true, timezone: true } },
               },
             })
           : Promise.resolve([]),
@@ -1389,8 +1501,9 @@ export class BillsService {
       let freight: number | null = null;
       let freightCard: string | undefined;
 
+      const obSource = { sourceType: 'OUTBOUND_ORDER', sourceId: o.id, sourceNo: o.orderNo, eventDate: o.shippedAt };
       if (weight <= 0) {
-        bump('出库单缺少重量，无法按重量档计费');
+        bump('出库单缺少重量，无法按重量档计费', obSource);
       } else {
         const h = await this.tryQuoteScaled({
           customerId, type: 'FULFILLMENT', itemCode: 'OUTBOUND_HANDLING',
@@ -1398,7 +1511,7 @@ export class BillsService {
           weightForScale: weight, qtyForScale: totalPieces,
         });
         if (h.amount === null) {
-          bump(`出库操作费无法计价：${h.reason}`);
+          bump(`出库操作费无法计价：${h.reason}`, obSource);
         } else {
           const conv = convertCurrency(h.amount, h.currency, `出库操作费 ${o.orderNo}`);
           handling = { feeType: 'OUTBOUND_HANDLING', amount: conv.amount, card: h.card };
@@ -1424,19 +1537,55 @@ export class BillsService {
           }
         }
 
-        // P0-2: BYOA (Bring Your Own Account) — if the order's active shipping label was purchased
-        // using a CUSTOMER-owned carrier account, skip warehouse SHIPPING, FUEL_SURCHARGE & ODA_REMOTE
-        // charges and bill fulfillment handling + packaging only.
+        // P0-2 & PRD-306: BYOA (customer-owned carrier account) OR Semi-Managed Platform-Provided
+        // label (e.g. Temu / TikTok Shop / SHEIN official PDF/ZPL label) — exempt warehouse
+        // SHIPPING, FUEL_SURCHARGE & ODA_REMOTE; bill handling + packaging + optional PLATFORM_LABEL_PRINT_FEE.
         const orderLabels = Array.isArray((o as any).labels) ? ((o as any).labels as Array<any>) : [];
-        const isByoaCustomerCarrier = orderLabels.some(
-          (lb) =>
-            (lb.status === 'ACTIVE' || !lb.status) &&
-            lb.carrierAccount?.ownerType === 'CUSTOMER',
+        const isPlatformProvidedLabel = orderLabels.some(
+          (lb) => (lb.status === 'ACTIVE' || !lb.status) && lb.source === 'PLATFORM_PROVIDED',
         );
+        const isByoaCustomerCarrier =
+          isPlatformProvidedLabel ||
+          orderLabels.some(
+            (lb) =>
+              (lb.status === 'ACTIVE' || !lb.status) &&
+              lb.carrierAccount?.ownerType === 'CUSTOMER',
+          );
+
+        if (isPlatformProvidedLabel) {
+          try {
+            const lblFee = await this.tryQuoteScaled({
+              customerId,
+              type: 'EXTRA',
+              itemCode: 'PLATFORM_LABEL_PRINT_FEE',
+              tierBasis: 'NONE',
+              at: atIso,
+              weightForScale: 1,
+              qtyForScale: Math.max(1, o.boxes?.length || 1),
+            });
+            if (lblFee.amount !== null && lblFee.amount > 0) {
+              const convLbl = convertCurrency(lblFee.amount, lblFee.currency, `平台面单贴标费 ${o.orderNo}`);
+              if (convLbl.amount > 0) {
+                const boxCnt = Math.max(1, o.boxes?.length || 1);
+                extraBaseLines.push({
+                  feeType: 'PLATFORM_LABEL_PRINT_FEE',
+                  amount: convLbl.amount,
+                  card: lblFee.card,
+                  quantity: boxCnt,
+                  unit: 'label',
+                  unitPrice: round4(convLbl.amount / boxCnt),
+                  description: `${LABEL.PLATFORM_LABEL_PRINT_FEE}（${boxCnt} 张）`,
+                });
+              }
+            }
+          } catch {
+            // Optional fee: skip silently if not configured
+          }
+        }
 
         if (!isByoaCustomerCarrier) {
           if (!o.recipientZip) {
-            bump('出库单缺少收件邮编，无法匹配运费分区');
+            bump('出库单缺少收件邮编，无法匹配运费分区', obSource);
           } else {
             const origin = resolveOrigin(o.warehouse);
             if (o.multiPackage && o.boxes && o.boxes.length > 1) {
@@ -1446,7 +1595,7 @@ export class BillsService {
                 const b = o.boxes[idx];
                 const boxWeight = this.boxChargeableWeight(b, dimPolicy);
                 if (boxWeight <= 0) {
-                  bump('出库单多箱包裹缺少重量，无法按箱计费');
+                  bump('出库单多箱包裹缺少重量，无法按箱计费', obSource);
                   allBoxesPriced = false;
                   break;
                 }
@@ -1456,7 +1605,7 @@ export class BillsService {
                   value: boxWeight, at: atIso, weightForScale: boxWeight, qtyForScale: 1,
                 });
                 if (f.amount === null) {
-                  bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`);
+                  bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`, obSource);
                   allBoxesPriced = false;
                   break;
                 }
@@ -1472,7 +1621,7 @@ export class BillsService {
                 value: weight, at: atIso, weightForScale: weight, qtyForScale: totalPieces,
               });
               if (f.amount === null) {
-                bump(`基础运费无法计价：${f.reason}`);
+                bump(`基础运费无法计价：${f.reason}`, obSource);
               } else {
                 const convF = convertCurrency(f.amount, f.currency, `基础运费 ${o.orderNo}`);
                 freight = convF.amount;
@@ -1686,20 +1835,79 @@ export class BillsService {
         (s, i) => s + Number((i as any).overReceivedQty ?? 0),
         0,
       );
-      if (weight <= 0) {
-        bump('入库单商品未登记重量，无法按重量档计费');
+      const arrivalType = ((r as any).arrivalType || 'PARCEL').trim().toUpperCase();
+      const palletCount = Number((r as any).palletCount ?? 0);
+      const cartonCount = Number((r as any).cartonCount ?? 0);
+      const distinctSkuCount = new Set(
+        r.items.filter((i) => Number(i.receivedQty ?? 0) > 0).map((i: any) => i.productId ?? i.product?.id ?? i.id),
+      ).size;
+
+      // PRD-303: Prefer arrival-mode pricing (PER_CONTAINER / PER_PALLET / PER_CARTON) when configured
+      // on customer/default FULFILLMENT/EXTRA cards; otherwise fall back seamlessly to legacy WEIGHT_KG.
+      let inboundFeeType = r.storageType === 'FBA' ? 'FBA_INBOUND_HANDLING' : 'INBOUND_HANDLING';
+      let inboundUnit = 'kg';
+      let inboundQtyForDetail = round4(weight);
+      let q: { amount: number | null; card?: string; currency?: string; reason?: string } | null = null;
+
+      const preferredArrivalCode =
+        ARRIVAL_TYPE_FEE_CODE[arrivalType] ?? (cartonCount > 0 && arrivalType === 'PARCEL' ? 'INBOUND_CARTON' : null);
+      if (preferredArrivalCode) {
+        const arrivalScale =
+          preferredArrivalCode === 'INBOUND_PALLET'
+            ? Math.max(1, palletCount || 1)
+            : preferredArrivalCode === 'INBOUND_CARTON'
+              ? Math.max(1, cartonCount || 1)
+              : 1;
+        const arrivalQuote = await this.tryQuoteScaled({
+          customerId,
+          type: 'FULFILLMENT',
+          itemCode: preferredArrivalCode,
+          tierBasis: 'NONE',
+          at: atIso,
+          weightForScale: Math.max(1, weight),
+          qtyForScale: arrivalScale,
+        });
+        if (arrivalQuote.amount !== null) {
+          q = arrivalQuote;
+          inboundFeeType = preferredArrivalCode;
+          inboundUnit =
+            preferredArrivalCode === 'INBOUND_PALLET'
+              ? 'pallet'
+              : preferredArrivalCode === 'INBOUND_CARTON'
+                ? 'carton'
+                : 'container';
+          inboundQtyForDetail = arrivalScale;
+        }
+      }
+
+      if (!q) {
+        if (weight <= 0) {
+          bump('入库单商品未登记重量，无法按重量档计费', {
+            sourceType: 'RECEIVING_ORDER',
+            sourceId: r.id,
+            sourceNo: r.receivingNo,
+            eventDate: r.completedAt ?? r.updatedAt,
+          });
+          continue;
+        }
+        q = await this.tryQuoteScaled({
+          customerId, type: 'FULFILLMENT', itemCode: inboundFeeType,
+          tierBasis: 'WEIGHT_KG', value: weight, at: atIso,
+          weightForScale: weight, qtyForScale: totalInboundQty || 1,
+        });
+      }
+      if (q.amount === null) {
+        bump(`入库操作费无法计价：${q.reason}`, {
+          sourceType: 'RECEIVING_ORDER',
+          sourceId: r.id,
+          sourceNo: r.receivingNo,
+          eventDate: r.completedAt ?? r.updatedAt,
+        });
         continue;
       }
-      const inboundFeeType = r.storageType === 'FBA' ? 'FBA_INBOUND_HANDLING' : 'INBOUND_HANDLING';
-      const q = await this.tryQuoteScaled({
-        customerId, type: 'FULFILLMENT', itemCode: inboundFeeType,
-        tierBasis: 'WEIGHT_KG', value: weight, at: atIso,
-        weightForScale: weight, qtyForScale: totalInboundQty || 1,
-      });
-      if (q.amount === null) { bump(`入库操作费无法计价：${q.reason}`); continue; }
       const convIn = convertCurrency(q.amount, q.currency, `入库操作费 ${r.receivingNo}`);
 
-      // P1-2: Optional Over-Receipt Counting Fee when flexible over-receipt quarantine occurred.
+      // P1-2 & PRD-303: Optional Over-Receipt Counting Fee + Container SKU-Mix Surcharge.
       const extraInboundLines: Array<{
         feeType: string;
         amount: number;
@@ -1709,6 +1917,36 @@ export class BillsService {
         unitPrice?: number;
         description?: string;
       }> = [];
+      if (arrivalType.startsWith('CONTAINER_') && distinctSkuCount > 1) {
+        try {
+          const skuMixQ = await this.tryQuoteScaled({
+            customerId,
+            type: 'EXTRA',
+            itemCode: 'CONTAINER_SKU_MIX',
+            tierBasis: 'QUANTITY',
+            value: distinctSkuCount,
+            at: atIso,
+            weightForScale: 1,
+            qtyForScale: distinctSkuCount,
+          });
+          if (skuMixQ.amount !== null && skuMixQ.amount > 0) {
+            const convMix = convertCurrency(skuMixQ.amount, skuMixQ.currency, `混 SKU 拆柜分拣费 ${r.receivingNo}`);
+            if (convMix.amount > 0) {
+              extraInboundLines.push({
+                feeType: 'CONTAINER_SKU_MIX',
+                amount: convMix.amount,
+                card: skuMixQ.card,
+                quantity: distinctSkuCount,
+                unit: 'sku',
+                unitPrice: round4(convMix.amount / distinctSkuCount),
+                description: `${LABEL.CONTAINER_SKU_MIX}（${distinctSkuCount} 个 SKU）`,
+              });
+            }
+          }
+        } catch {
+          // Optional fee: skip silently if not configured
+        }
+      }
       if (totalOverReceivedQty > 0) {
         try {
           const ovQ = await this.tryQuoteScaled({
@@ -1754,11 +1992,15 @@ export class BillsService {
           sourceId: r.id,
           sourceNo: r.receivingNo,
           eventDate: r.completedAt ?? r.updatedAt,
-          quantity: round4(weight),
-          unit: 'kg',
+          quantity: inboundQtyForDetail,
+          unit: inboundUnit,
           unitPrice: round4(convIn.amount),
           meta: {
             weightKg: round4(weight),
+            arrivalType,
+            ...(palletCount > 0 ? { palletCount } : {}),
+            ...(cartonCount > 0 ? { cartonCount } : {}),
+            ...(distinctSkuCount > 0 ? { distinctSkuCount } : {}),
             storageType: r.storageType ?? null,
             ...(totalOverReceivedQty > 0 ? { overReceivedQty: totalOverReceivedQty } : {}),
           },
@@ -1779,8 +2021,9 @@ export class BillsService {
       );
       const totalRetQty = ret.items.reduce((s, i) => s + Number(i.receivedQty ?? 0), 0);
       const weight = explicitWeight > 0 ? explicitWeight : itemWeight;
+      const retSource = { sourceType: 'RETURN_ORDER', sourceId: ret.id, sourceNo: ret.returnNo, eventDate: ret.completedAt };
       if (weight <= 0) {
-        bump('退货单未登记重量，无法按重量档计费');
+        bump('退货单未登记重量，无法按重量档计费', retSource);
         continue;
       }
       const q = await this.tryQuoteScaled({
@@ -1794,7 +2037,7 @@ export class BillsService {
         qtyForScale: totalRetQty || 1,
       });
       if (q.amount === null) {
-        bump(`退货回仓处理费无法计价：${q.reason}`);
+        bump(`退货回仓处理费无法计价：${q.reason}`, retSource);
         continue;
       }
       const convRet = convertCurrency(q.amount, q.currency, `退货回仓处理费 ${ret.returnNo}`);
@@ -2007,8 +2250,160 @@ export class BillsService {
       }
     }
 
+    // ─── PRD-303: Transit Orders (中转集运单) & Pickup Orders (上门揽收单) ───
+    const transitOrders = (rawTransitOrders as any[]).filter(
+      (t) => t.updatedAt && localPeriodOf(t.updatedAt, this.resolveEventTz(t.warehouse)) === period,
+    );
+    for (const t of transitOrders) {
+      const boxCount = Array.isArray(t.boxes) ? t.boxes.length : 0;
+      const boxWeight = (t.boxes ?? []).reduce(
+        (s: number, b: any) => s + Number(b.chargeWeight ?? b.actualWeight ?? 0),
+        0,
+      );
+      const itemWeight = (t.items ?? []).reduce(
+        (s: number, it: any) => s + Number(it.product?.weight ?? 0) * Number(it.actualQty || it.expectedQty || 0),
+        0,
+      );
+      const transitWeight = round4(boxWeight > 0 ? boxWeight : itemWeight);
+      let tq =
+        transitWeight > 0
+          ? await this.tryQuoteScaled({
+              customerId,
+              type: 'FULFILLMENT',
+              itemCode: 'TRANSIT_HANDLING',
+              tierBasis: 'WEIGHT_KG',
+              value: transitWeight,
+              at: atIso,
+              weightForScale: transitWeight,
+              qtyForScale: Math.max(1, boxCount || 1),
+            })
+          : { amount: null, reason: '缺少重量' };
+      if (tq.amount === null) {
+        tq = await this.tryQuoteScaled({
+          customerId,
+          type: 'FULFILLMENT',
+          itemCode: 'TRANSIT_HANDLING',
+          tierBasis: 'NONE',
+          at: atIso,
+          weightForScale: Math.max(1, transitWeight),
+          qtyForScale: Math.max(1, boxCount || 1),
+        });
+      }
+      if (tq.amount === null) {
+        bump(`中转集运操作费无法计价：${tq.reason ?? '未配置 TRANSIT_HANDLING 价卡'}`, {
+          sourceType: 'TRANSIT_ORDER',
+          sourceId: t.id,
+          sourceNo: t.orderNo,
+          eventDate: t.updatedAt ?? null,
+        });
+        continue;
+      }
+      const convTr = convertCurrency(tq.amount, tq.currency, `中转操作费 ${t.orderNo}`);
+      const trDest = parseWarehouseAddress(t.warehouse?.address);
+      await fold({
+        freight: null,
+        handling: { feeType: 'TRANSIT_HANDLING', amount: convTr.amount, card: tq.card },
+        eventActuals: [],
+        originCountry: trDest.countryCode,
+        dest: trDest,
+        carrier: null,
+        appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'TRANSIT_ORDER',
+          sourceId: t.id,
+          sourceNo: t.orderNo,
+          eventDate: t.updatedAt ?? null,
+          quantity: boxCount > 0 ? boxCount : Math.max(1, transitWeight),
+          unit: boxCount > 0 ? 'box' : 'kg',
+          unitPrice: round4(convTr.amount),
+          description: `${LABEL.TRANSIT_HANDLING}（${t.orderNo}，${boxCount} 箱 / ${transitWeight} kg）`,
+          meta: {
+            boxCount,
+            weightKg: transitWeight,
+            ...(convTr.converted ? { sourceCurrency: convTr.sourceCurrency, fxRate: convTr.fxRate } : {}),
+          },
+        },
+      });
+    }
+
+    const pickupOrders = (rawPickupOrders as any[]).filter(
+      (p) => p.updatedAt && localPeriodOf(p.updatedAt, this.resolveEventTz(p.warehouse)) === period,
+    );
+    for (const p of pickupOrders) {
+      const boxes = Math.max(1, Number(p.expectedBoxes ?? 1));
+      let pq = await this.tryQuoteScaled({
+        customerId,
+        type: 'EXTRA',
+        itemCode: 'PICKUP_FEE',
+        tierBasis: 'NONE',
+        at: atIso,
+        weightForScale: 1,
+        qtyForScale: boxes,
+      });
+      if (pq.amount === null) {
+        pq = await this.tryQuoteScaled({
+          customerId,
+          type: 'FULFILLMENT',
+          itemCode: 'PICKUP_FEE',
+          tierBasis: 'NONE',
+          at: atIso,
+          weightForScale: 1,
+          qtyForScale: boxes,
+        });
+      }
+      if (pq.amount === null) {
+        bump(`上门揽收费无法计价：${pq.reason ?? '未配置 PICKUP_FEE 价卡'}`, {
+          sourceType: 'PICKUP_ORDER',
+          sourceId: p.id,
+          sourceNo: p.pickupNo,
+          eventDate: p.updatedAt ?? null,
+        });
+        continue;
+      }
+      const convPu = convertCurrency(pq.amount, pq.currency, `上门揽收费 ${p.pickupNo}`);
+      const puDest = parseWarehouseAddress(p.warehouse?.address);
+      await fold({
+        freight: null,
+        handling: { feeType: 'PICKUP_FEE', amount: convPu.amount, card: pq.card },
+        eventActuals: [],
+        originCountry: puDest.countryCode,
+        dest: puDest,
+        carrier: null,
+        appliesTo: ['HANDLING'],
+        source: {
+          sourceType: 'PICKUP_ORDER',
+          sourceId: p.id,
+          sourceNo: p.pickupNo,
+          eventDate: p.updatedAt ?? null,
+          quantity: boxes,
+          unit: 'box',
+          unitPrice: round4(convPu.amount / boxes),
+          description: `${LABEL.PICKUP_FEE}（${p.pickupNo}，${boxes} 箱）`,
+          meta: {
+            expectedBoxes: boxes,
+            pickupAddress: p.pickupAddress ?? null,
+            ...(convPu.converted ? { sourceCurrency: convPu.sourceCurrency, fxRate: convPu.fxRate } : {}),
+          },
+        },
+      });
+    }
+
     // ─── Storage: CBM·day by age band, from the daily snapshots ───────
-    const storage = await this.storageCharges(customerId, utcFrom, utcTo, atIso, bump);
+    const freeStorageDays =
+      (customerProfile as any)?.freeStorageDays !== undefined &&
+      (customerProfile as any)?.freeStorageDays !== null &&
+      Number((customerProfile as any).freeStorageDays) > 0
+        ? Math.trunc(Number((customerProfile as any).freeStorageDays))
+        : 0;
+    const storage = await this.storageCharges(
+      customerId,
+      utcFrom,
+      utcTo,
+      atIso,
+      bump,
+      new Date(),
+      freeStorageDays,
+    );
     for (const g of storage.groups) {
       const convSt = convertCurrency(g.amount, g.currency, `仓储费 ${g.warehouseCode ?? g.warehouseId}`);
       const stDest = parseWarehouseAddress(g.warehouseAddress);
@@ -2041,6 +2436,78 @@ export class BillsService {
     }
     const storageGapsOpen = storage.gapDays.length > 0 && !confirmed.has('STORAGE_GAPS_ACCEPTED');
     const storageOpen = storageGapsOpen || storage.pendingDays.length > 0;
+
+    // ─── PRD-303: Customer Minimum Monthly Charge Shortfall (月最低消费补差) ─
+    const minMonthlyCharge =
+      (customerProfile as any)?.minMonthlyCharge !== undefined &&
+      (customerProfile as any)?.minMonthlyCharge !== null
+        ? round2(Number((customerProfile as any).minMonthlyCharge))
+        : 0;
+    const hasBillableActivity =
+      base.size > 0 ||
+      sur.size > 0 ||
+      orders.length > 0 ||
+      receipts.length > 0 ||
+      returns.length > 0 ||
+      transitOrders.length > 0 ||
+      pickupOrders.length > 0 ||
+      storage.groups.length > 0;
+    if (minMonthlyCharge > 0 && hasBillableActivity) {
+      const currentPreTaxTotal = round2(
+        [...base.values()].reduce((s, b) => s + b.total, 0) +
+          [...sur.values()].reduce((s, b) => s + b.total, 0),
+      );
+      const shortfall = round2(minMonthlyCharge - currentPreTaxTotal);
+      if (shortfall > 0) {
+        const primaryWhAddress =
+          storage.groups[0]?.warehouseAddress ??
+          orders[0]?.warehouse?.address ??
+          receipts[0]?.warehouse?.address ??
+          transitOrders[0]?.warehouse?.address ??
+          pickupOrders[0]?.warehouse?.address ??
+          null;
+        const minDest = parseWarehouseAddress(primaryWhAddress);
+        if (minDest.countryCode && minDest.jurisdiction) {
+          await fold({
+            freight: null,
+            handling: { feeType: 'MIN_MONTHLY_SHORTFALL', amount: shortfall, card: '合同月最低消费保底' },
+            eventActuals: [],
+            originCountry: minDest.countryCode,
+            dest: minDest,
+            carrier: null,
+            appliesTo: ['HANDLING'],
+            source: {
+              sourceType: 'CONTRACT_MINIMUM',
+              sourceId: `${customerId}:${period}:MIN_MONTHLY`,
+              sourceNo: `${period}/MIN-FLOOR`,
+              eventDate: utcTo,
+              quantity: 1,
+              unit: 'month',
+              unitPrice: shortfall,
+              description: `${LABEL.MIN_MONTHLY_SHORTFALL}（合同保底 ${minMonthlyCharge} ${billCurrency} − 实际发生 ${currentPreTaxTotal} ${billCurrency}）`,
+              meta: { minMonthlyCharge, currentPreTaxTotal, shortfall },
+            },
+          });
+        } else {
+          addBase('MIN_MONTHLY_SHORTFALL', shortfall, '合同月最低消费保底');
+          chargeDetails.push({
+            sourceType: 'CONTRACT_MINIMUM',
+            sourceId: `${customerId}:${period}:MIN_MONTHLY`,
+            sourceNo: `${period}/MIN-FLOOR`,
+            feeType: 'MIN_MONTHLY_SHORTFALL',
+            kind: 'BASE',
+            description: `${LABEL.MIN_MONTHLY_SHORTFALL}（合同保底 ${minMonthlyCharge} ${billCurrency} − 实际发生 ${currentPreTaxTotal} ${billCurrency}）`,
+            eventDate: utcTo,
+            quantity: 1,
+            unit: 'month',
+            unitPrice: shortfall,
+            amount: shortfall,
+            currency: billCurrency,
+            meta: { minMonthlyCharge, currentPreTaxTotal, shortfall } as Prisma.InputJsonValue,
+          });
+        }
+      }
+    }
 
     // ─── Assemble the lines ───────────────────────────────────────────
     const lines: Line[] = [];
@@ -2095,16 +2562,25 @@ export class BillsService {
       });
     }
 
+    const unpricedWaived = confirmed.has('UNPRICED_WAIVED');
     for (const [reason, count] of unpriced) {
       warnings.push(`${reason}（${count} 笔）`);
       lines.push({
         feeType: 'UNPRICED', description: `待人工核价：${reason}`,
-        qty: count, unitPrice: 0, totalAmount: 0, kind: 'UNPRICED', isProvisional: false,
+        qty: count, unitPrice: 0, totalAmount: 0, kind: 'UNPRICED', isProvisional: !unpricedWaived,
       });
     }
 
     // ─── Review flags → warnings + provisional ────────────────────────
     const pendingConfirmations: ConfirmationCode[] = [];
+    if (unpriced.size > 0) {
+      const unpricedTotalCount = [...unpriced.values()].reduce((s, c) => s + c, 0);
+      if (unpricedWaived) {
+        warnings.push(`未定价账单项已由财务显式豁免确认（共 ${unpricedTotalCount} 笔）`);
+      } else {
+        pendingConfirmations.push('UNPRICED_WAIVED');
+      }
+    }
     for (const code of pendingCodes) {
       const s = sur.get(code)!;
       warnings.push(`${s.name}（${code}）为实报实销，尚未收到承运商账单，未计入合计（${s.pending} 笔）`);
@@ -2162,12 +2638,14 @@ export class BillsService {
       pendingCodes.size > 0 || pendingConfirmations.length > 0 || blockers.length > 0;
 
     return {
-      lines, chargeDetails, total, warnings, isProvisional,
+      lines, chargeDetails, unpricedDetails, total, warnings, isProvisional,
       pendingCodes: [...pendingCodes], pendingConfirmations, blockers,
       sourceEvents: {
         outboundOrders: orders.length,
         receivingOrders: receipts.length,
         returnOrders: returns.length,
+        transitOrders: transitOrders.length,
+        pickupOrders: pickupOrders.length,
       },
       includedManualChargeIds,
       billedFreezeOrderIds,
@@ -2191,8 +2669,9 @@ export class BillsService {
     from: Date,
     to: Date,
     atIso: string,
-    bump: (reason: string) => void,
+    bump: (reason: string, detail?: { sourceType: string; sourceId?: string | null; sourceNo?: string | null; eventDate?: Date | null }) => void,
     now: Date = new Date(),
+    freeStorageDays: number = 0,
   ) {
     const out = {
       groups: [] as Array<{
@@ -2260,14 +2739,24 @@ export class BillsService {
     // One quote per age band, not per lot-day: the quote reports the band it hit.
     // The band's unit price is used as is — a minimum fee per lot per day would
     // not be a floor on anything a customer recognises, and the storage cards carry none.
-    type Band = { lo: number; hi: number; unitPrice: number | null; card?: string; currency?: string; reason: string };
+    type Band = {
+      lo: number;
+      hi: number;
+      unitPrice: number | null;
+      chargeUnit?: string;
+      card?: string;
+      currency?: string;
+      peakMonths: Set<number>;
+      peakMultiplier: number;
+      reason: string;
+    };
     const bands = new Map<string, Band[]>();
     const priceFor = async (type: StorageType, age: number): Promise<Band> => {
       const known = (bands.get(type) ?? []).find((b) => age >= b.lo && age < b.hi);
       if (known) return known;
       let band: Band;
       try {
-        const q = await this.rateCards.quote({
+        const q: any = await this.rateCards.quote({
           customerId, type: 'STORAGE', itemCode: STORAGE_ITEM_CODE[type],
           tierBasis: 'STORAGE_DAYS', value: age, quantity: 1, at: atIso,
         } as any);
@@ -2275,39 +2764,86 @@ export class BillsService {
           lo: q.rangeStart === null ? 0 : Number(q.rangeStart),
           hi: q.rangeEnd === null ? Infinity : Number(q.rangeEnd),
           unitPrice: q.quoteOnRequest || q.unitPrice === null ? null : q.unitPrice,
+          chargeUnit: q.chargeUnit,
           card: q.rateCardName,
           currency: q.currency,
+          peakMonths: parsePeakSeasonMonths(q.peakSeasonMonths),
+          peakMultiplier:
+            q.peakMultiplier !== null && q.peakMultiplier !== undefined && Number(q.peakMultiplier) > 1
+              ? Number(q.peakMultiplier)
+              : 1,
           reason: '该库龄区间为面议价',
         };
       } catch (e: any) {
-        band = { lo: age, hi: age + 1, unitPrice: null, reason: e?.message ?? '未知错误' };
+        band = {
+          lo: age,
+          hi: age + 1,
+          unitPrice: null,
+          peakMonths: new Set<number>(),
+          peakMultiplier: 1,
+          reason: e?.message ?? '未知错误',
+        };
       }
       bands.set(type, [...(bands.get(type) ?? []), band]);
       return band;
     };
 
     const groups = new Map<string, { warehouseId: string; feeType: string; amount: number; cbmDays: number; card?: string; currency?: string }>();
+    let freeStorageExemptDays = 0;
+    let peakSeasonAppliedDays = 0;
     for (const r of rows) {
       if (r.storageType !== 'DROPSHIP' && r.storageType !== 'FBA') {
-        bump('在库库存未标注业务线（一件代发 / FBA转运），无法确定仓储费率');
+        bump('在库库存未标注业务线（一件代发 / FBA转运），无法确定仓储费率', {
+          sourceType: 'STORAGE_SNAPSHOT',
+          sourceId: r.id,
+          sourceNo: r.inventoryId,
+          eventDate: r.snapshotDate,
+        });
         continue;
       }
       if (r.volumeCbm === null) {
-        bump('在库商品未登记尺寸，无法计算仓储体积');
+        bump('在库商品未登记尺寸，无法计算仓储体积', {
+          sourceType: 'STORAGE_SNAPSHOT',
+          sourceId: r.id,
+          sourceNo: r.inventoryId,
+          eventDate: r.snapshotDate,
+        });
+        continue;
+      }
+      if (freeStorageDays > 0 && r.ageDays <= freeStorageDays) {
+        freeStorageExemptDays += 1;
         continue;
       }
       const band = await priceFor(r.storageType, r.ageDays);
       if (band.unitPrice === null) {
-        bump(`仓储费无法计价：${band.reason}`);
+        bump(`仓储费无法计价：${band.reason}`, {
+          sourceType: 'STORAGE_SNAPSHOT',
+          sourceId: r.id,
+          sourceNo: r.inventoryId,
+          eventDate: r.snapshotDate,
+        });
         continue;
       }
       const feeType = STORAGE_ITEM_CODE[r.storageType];
       const key = `${r.warehouseId}/${feeType}`;
       const g = groups.get(key) ?? { warehouseId: r.warehouseId, feeType, amount: 0, cbmDays: 0, card: band.card, currency: band.currency };
       const cbm = Number(r.volumeCbm);
-      g.amount += band.unitPrice * cbm;
+      const snapMonth = r.snapshotDate instanceof Date ? r.snapshotDate.getUTCMonth() + 1 : new Date(r.snapshotDate).getUTCMonth() + 1;
+      const effMult = band.peakMultiplier > 1 && band.peakMonths.has(snapMonth) ? band.peakMultiplier : 1;
+      if (effMult > 1) peakSeasonAppliedDays += 1;
+      const billableVolume =
+        band.chargeUnit === 'PER_CUFT_DAY' || band.chargeUnit === 'PER_CUFT'
+          ? cbmToCuft(cbm)
+          : cbm;
+      g.amount += band.unitPrice * effMult * billableVolume;
       g.cbmDays += cbm;
       groups.set(key, g);
+    }
+    if (freeStorageExemptDays > 0) {
+      out.notes.push(`已应用客户入库免租期（前 ${freeStorageDays} 天免仓租），共免计 ${freeStorageExemptDays} 条库存日快照。`);
+    }
+    if (peakSeasonAppliedDays > 0) {
+      out.notes.push(`已应用旺季仓租乘数，共覆盖 ${peakSeasonAppliedDays} 条旺季库存日快照。`);
     }
 
     // P1-2: Bill FBA / transit LPN container daily snapshots (prefer PER_PALLET_DAY card, else fallback to CBM·day)
@@ -2569,26 +3105,63 @@ export class BillsService {
         value: args.value,
         at: args.at,
       };
-      const probe = await this.rateCards.quote({ ...baseDto, quantity: 1 });
-      if (probe.quoteOnRequest || probe.amount === null) {
-        return { amount: null, card: probe.rateCardName, currency: probe.currency, chargeUnit: probe.chargeUnit, reason: '该区间为面议价' };
-      }
-      let finalQuote: Awaited<ReturnType<RateCardsService['quote']>> = probe;
-      if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit) && args.weightForScale > 0 && args.weightForScale !== 1) {
-        finalQuote = await this.rateCards.quote({ ...baseDto, quantity: args.weightForScale });
-      } else if (QTY_SCALED_UNITS.has(probe.chargeUnit) && args.qtyForScale > 0 && args.qtyForScale !== 1) {
-        finalQuote = await this.rateCards.quote({ ...baseDto, quantity: args.qtyForScale });
-      }
-      if (finalQuote.quoteOnRequest || finalQuote.amount === null) {
-        return { amount: null, card: finalQuote.rateCardName, currency: finalQuote.currency, chargeUnit: finalQuote.chargeUnit, reason: '该区间为面议价' };
-      }
-      return {
-        amount: finalQuote.amount,
-        card: finalQuote.rateCardName,
-        currency: finalQuote.currency,
-        chargeUnit: finalQuote.chargeUnit,
-        reason: '',
+      const tryAttempt = async (attemptDto: Record<string, unknown>) => {
+        const probe = await this.rateCards.quote({ ...(attemptDto as any), quantity: 1 });
+        if (probe.quoteOnRequest || probe.amount === null) {
+          return { amount: null, card: probe.rateCardName, currency: probe.currency, chargeUnit: probe.chargeUnit, reason: '该区间为面议价' };
+        }
+        let finalQuote: Awaited<ReturnType<RateCardsService['quote']>> = probe;
+        if (WEIGHT_SCALED_UNITS.has(probe.chargeUnit) && args.weightForScale > 0) {
+          const scaledWeight =
+            probe.chargeUnit === 'PER_LB'
+              ? kgToLb(args.weightForScale)
+              : probe.chargeUnit === 'PER_OZ'
+                ? kgToOz(args.weightForScale)
+                : args.weightForScale;
+          if (scaledWeight > 0 && scaledWeight !== 1) {
+            finalQuote = await this.rateCards.quote({ ...(attemptDto as any), quantity: scaledWeight });
+          }
+        } else if (QTY_SCALED_UNITS.has(probe.chargeUnit) && args.qtyForScale > 0 && args.qtyForScale !== 1) {
+          finalQuote = await this.rateCards.quote({ ...(attemptDto as any), quantity: args.qtyForScale });
+        }
+        if (finalQuote.quoteOnRequest || finalQuote.amount === null) {
+          return { amount: null, card: finalQuote.rateCardName, currency: finalQuote.currency, chargeUnit: finalQuote.chargeUnit, reason: '该区间为面议价' };
+        }
+        return {
+          amount: finalQuote.amount,
+          card: finalQuote.rateCardName,
+          currency: finalQuote.currency,
+          chargeUnit: finalQuote.chargeUnit,
+          reason: '',
+        };
       };
+
+      try {
+        return await tryAttempt(baseDto);
+      } catch (primaryErr: any) {
+        if (args.tierBasis === 'WEIGHT_KG' && typeof args.value === 'number' && args.value > 0) {
+          const lb = kgToLb(args.value);
+          const oz = kgToOz(args.value);
+          const imperialAttempts: Array<{ tierBasis: string; value: number }> =
+            lb < 1
+              ? [
+                  { tierBasis: 'WEIGHT_OZ', value: oz },
+                  { tierBasis: 'WEIGHT_LB', value: lb },
+                ]
+              : [
+                  { tierBasis: 'WEIGHT_LB', value: lb },
+                  { tierBasis: 'WEIGHT_OZ', value: oz },
+                ];
+          for (const imp of imperialAttempts) {
+            try {
+              return await tryAttempt({ ...baseDto, tierBasis: imp.tierBasis, value: imp.value });
+            } catch {
+              // continue to next imperial tier basis
+            }
+          }
+        }
+        return { amount: null, reason: primaryErr?.message ?? '未知错误' };
+      }
     } catch (e: any) {
       return { amount: null, reason: e?.message ?? '未知错误' };
     }

@@ -50,6 +50,7 @@ import {
 type OutboundStatus =
   | 'PENDING'
   | 'ON_HOLD_FUNDS'
+  | 'ON_HOLD_PRICING'
   | 'ALLOCATED'
   | 'WAVE_ASSIGNED'
   | 'PICKING'
@@ -74,6 +75,8 @@ interface OutboundOrderRow {
   fee?: string | null;
   estimatedFreezeAmount?: string | number | null;
   freezeCurrency?: string | null;
+  platformChannel?: string | null;
+  shipByDeadlineAt?: string | null;
 }
 
 interface RowAction {
@@ -81,7 +84,7 @@ interface RowAction {
   en: string;
   zh: string;
   endpoint?: string;
-  modal?: 'pick' | 'pack' | 'ship' | 'resolve' | 'exception';
+  modal?: 'pick' | 'pack' | 'ship' | 'resolve' | 'exception' | 'override-pricing';
   perm?: string;
   danger?: boolean;
 }
@@ -114,6 +117,11 @@ const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
   ],
   ON_HOLD_FUNDS: [
     { key: 'release-hold', en: 'Verify & Release Hold', zh: '核验余额并释放', endpoint: 'release-hold', perm: 'outbound.allocate' },
+    CANCEL,
+  ],
+  ON_HOLD_PRICING: [
+    { key: 'release-hold', en: 'Re-Price & Allocate', zh: '重新核价并分配', endpoint: 'release-hold', perm: 'outbound.allocate' },
+    { key: 'override-pricing', en: 'Manual Override', zh: '财务核价特批', modal: 'override-pricing', perm: 'outbound.overridePricing' },
     CANCEL,
   ],
   ALLOCATED: [
@@ -155,6 +163,7 @@ const ACTIONS: Partial<Record<OutboundStatus, RowAction[]>> = {
 const STATUS_META: Record<OutboundStatus, { en: string; zh: string; tone: V4Tone }> = {
   PENDING: { en: 'Pending', zh: '待分配', tone: 'neutral' },
   ON_HOLD_FUNDS: { en: 'Funds Hold', zh: '欠费挂起', tone: 'red' },
+  ON_HOLD_PRICING: { en: 'Pricing Hold', zh: '待核价挂起', tone: 'red' },
   ALLOCATED: { en: 'Allocated', zh: '已分配', tone: 'chart2' },
   WAVE_ASSIGNED: { en: 'Wave Assigned', zh: '已加波次', tone: 'chart2' },
   PICKING: { en: 'Picking', zh: '拣货中', tone: 'primary' },
@@ -224,6 +233,8 @@ const DETAIL_GROUPS: Array<{
       { key: 'customerRef', en: 'Customer Ref', zh: '客户参考号' },
       { key: 'platformRef', en: 'Platform Ref', zh: '平台参考号' },
       { key: 'platformCode', en: 'Platform Code', zh: '平台代码' },
+      { key: 'platformChannel', en: 'Platform Channel', zh: '半托管渠道' },
+      { key: 'shipByDeadlineAt', en: 'Ship-By SLA', zh: '发货截止 SLA' },
       { key: 'orderSource', en: 'Order Source', zh: '订单来源' },
       { key: 'creator', en: 'Creator', zh: '创建人' },
       { key: 'inboundOrderNo', en: 'Inbound Order', zh: '所属入库单' },
@@ -587,10 +598,10 @@ const BOARD_STAGES: Array<{
     key: 'pending',
     titleEn: 'Pending / Allocated',
     titleZh: '待分配 / 已分配',
-    subtitleEn: 'Awaiting allocation, funds hold, or wave release',
-    subtitleZh: '待分配库存、欠费挂起或编入波次',
+    subtitleEn: 'Awaiting allocation, funds/pricing hold, or wave release',
+    subtitleZh: '待分配库存、欠费/待核价挂起或编入波次',
     tone: 'amber',
-    statuses: ['PENDING', 'ON_HOLD_FUNDS', 'ALLOCATED', 'WAVE_ASSIGNED'],
+    statuses: ['PENDING', 'ON_HOLD_FUNDS', 'ON_HOLD_PRICING', 'ALLOCATED', 'WAVE_ASSIGNED'],
   },
   {
     key: 'picking',
@@ -626,6 +637,7 @@ const OutboundList: React.FC = () => {
   const [orderNo, setOrderNo] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [slaUrgentHours, setSlaUrgentHours] = useState('');
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
 
   const [detailOpen, setDetailOpen] = useState(false);
@@ -639,15 +651,18 @@ const OutboundList: React.FC = () => {
   const [shipFor, setShipFor] = useState<ShipTarget | null>(null);
   const [resolving, setResolving] = useState<ResolveTarget | null>(null);
   const [exceptionFor, setExceptionFor] = useState<OutboundOrderRow | null>(null);
+  const [overridePricingFor, setOverridePricingFor] = useState<OutboundOrderRow | null>(null);
+  const [overrideForm] = Form.useForm();
+  const [overrideSubmitting, setOverrideSubmitting] = useState(false);
 
   const fetchOutbound = useCallback(
     async (
       nextPage = page,
       nextPageSize = pageSize,
-      filters?: { orderNo?: string; customerName?: string; status?: string },
+      filters?: { orderNo?: string; customerName?: string; status?: string; slaUrgentHours?: string },
       mode = viewMode,
     ) => {
-      const f = filters ?? { orderNo, customerName, status: statusFilter };
+      const f = filters ?? { orderNo, customerName, status: statusFilter, slaUrgentHours };
       setLoading(true);
       try {
         const res: any = await request.get('/outbound-orders', {
@@ -657,6 +672,7 @@ const OutboundList: React.FC = () => {
             orderNo: f.orderNo?.trim() || undefined,
             customerName: f.customerName?.trim() || undefined,
             status: f.status || undefined,
+            slaUrgentHours: f.slaUrgentHours ? Number(f.slaUrgentHours) : undefined,
           },
         });
         const list: OutboundOrderRow[] = res?.data ?? [];
@@ -668,13 +684,13 @@ const OutboundList: React.FC = () => {
         setLoading(false);
       }
     },
-    [page, pageSize, orderNo, customerName, statusFilter, viewMode],
+    [page, pageSize, orderNo, customerName, statusFilter, slaUrgentHours, viewMode],
   );
 
   useEffect(() => {
     fetchOutbound(page, pageSize, undefined, viewMode);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, statusFilter, viewMode]);
+  }, [page, pageSize, statusFilter, slaUrgentHours, viewMode]);
 
   const reload = () => fetchOutbound(page, pageSize, undefined, viewMode);
   const closePanels = () => {
@@ -696,8 +712,9 @@ const OutboundList: React.FC = () => {
     setOrderNo('');
     setCustomerName('');
     setStatusFilter('');
+    setSlaUrgentHours('');
     setPage(1);
-    fetchOutbound(1, pageSize, { orderNo: '', customerName: '', status: '' }, viewMode);
+    fetchOutbound(1, pageSize, { orderNo: '', customerName: '', status: '', slaUrgentHours: '' }, viewMode);
   };
 
   const [detailLabels, setDetailLabels] = useState<any[]>([]);
@@ -796,7 +813,14 @@ const OutboundList: React.FC = () => {
   const runAction = async (id: string, endpoint: string) => {
     try {
       const res: any = await request.post(`/outbound-orders/${id}/${endpoint}`);
-      if (res?.data?.heldForFunds) {
+      if (res?.data?.heldForPricing) {
+        message.warning(
+          tr(
+            `Pricing check failed (${res.data.pricingStatus ?? 'ERROR'}) — order moved to Pricing Hold: ${res.data.reason ?? ''}`,
+            `预付费核价失败（${res.data.pricingStatus ?? 'ERROR'}），订单已挂起为「待核价挂起」：${res.data.reason ?? ''}`,
+          ),
+        );
+      } else if (res?.data?.heldForFunds) {
         message.warning(
           tr(
             `Insufficient funds (${res.data.availableFunds} < ${res.data.requiredAmount} ${res.data.currency ?? ''}) — order moved to Funds Hold`,
@@ -833,6 +857,10 @@ const OutboundList: React.FC = () => {
       if (action.modal === 'pack') setPackFor(row.id);
       if (action.modal === 'ship') setShipFor(row);
       if (action.modal === 'exception') setExceptionFor(row);
+      if (action.modal === 'override-pricing') {
+        overrideForm.resetFields();
+        setOverridePricingFor(row);
+      }
       if (action.modal === 'resolve') {
         const res: any = await request.get(`/outbound-orders/${row.id}`);
         const open = (res?.data as OrderDetail | undefined)?.exceptions?.find((e) => e.status === 'OPEN');
@@ -938,6 +966,40 @@ const OutboundList: React.FC = () => {
       render: (row) => {
         const meta = STATUS_META[row.status] ?? { en: row.status, zh: row.status, tone: 'neutral' as V4Tone };
         return <V4StatusPill label={tr(meta.en, meta.zh)} tone={meta.tone} />;
+      },
+    },
+    {
+      key: 'shipByDeadlineAt',
+      title: tr('Ship SLA', '发货时效'),
+      width: 150,
+      render: (row) => {
+        if (!row.shipByDeadlineAt && !row.platformChannel) {
+          return <span className="text-v4-muted">—</span>;
+        }
+        const terminal = ['SHIPPED', 'SIGNED', 'CANCELLED'].includes(row.status);
+        let slaPill: React.ReactNode = null;
+        if (row.shipByDeadlineAt) {
+          const hrsLeft = (new Date(row.shipByDeadlineAt).getTime() - Date.now()) / 3_600_000;
+          if (terminal) {
+            slaPill = <span className="v4-mono text-[11px] text-v4-muted">{fmtDate(row.shipByDeadlineAt).slice(5, 16)}</span>;
+          } else if (hrsLeft <= 0) {
+            slaPill = <V4StatusPill label={tr('SLA Overdue', '已超SLA')} tone="red" showDot={false} />;
+          } else if (hrsLeft < 4) {
+            slaPill = <V4StatusPill label={`${hrsLeft.toFixed(1)}h`} tone="red" showDot={false} />;
+          } else if (hrsLeft < 12) {
+            slaPill = <V4StatusPill label={`${Math.ceil(hrsLeft)}h`} tone="amber" showDot={false} />;
+          } else {
+            slaPill = <V4StatusPill label={`${Math.ceil(hrsLeft)}h`} tone="neutral" showDot={false} />;
+          }
+        }
+        return (
+          <div className="flex flex-col gap-0.5">
+            {slaPill}
+            {row.platformChannel && (
+              <span className="text-[11px] font-medium text-v4-muted">{row.platformChannel}</span>
+            )}
+          </div>
+        );
       },
     },
     {
@@ -1157,6 +1219,20 @@ const OutboundList: React.FC = () => {
                     {tr(STATUS_META[st].en, STATUS_META[st].zh)}
                   </option>
                 ))}
+              </select>
+              <select
+                aria-label={tr('SLA urgency filter', '时效紧急度')}
+                value={slaUrgentHours}
+                onChange={(e) => {
+                  setSlaUrgentHours(e.target.value);
+                  setPage(1);
+                }}
+                className="v4-select"
+              >
+                <option value="">{tr('All SLA', '全部时效')}</option>
+                <option value="4">{tr('SLA ≤ 4h (Urgent)', '4小时内截止（紧急）')}</option>
+                <option value="12">{tr('SLA ≤ 12h', '12小时内截止')}</option>
+                <option value="24">{tr('SLA ≤ 24h', '24小时内截止')}</option>
               </select>
             </>
           }
@@ -1709,6 +1785,52 @@ const OutboundList: React.FC = () => {
         onSubmit={submitException}
         onClose={() => setExceptionFor(null)}
       />
+      <Modal
+        open={!!overridePricingFor}
+        title={
+          overridePricingFor
+            ? tr(`Manual Pricing Override · ${overridePricingFor.orderNo}`, `财务核价特批放行 · ${overridePricingFor.orderNo}`)
+            : tr('Manual Pricing Override', '财务核价特批放行')
+        }
+        confirmLoading={overrideSubmitting}
+        onCancel={() => setOverridePricingFor(null)}
+        onOk={async () => {
+          if (!overridePricingFor) return;
+          const v = await overrideForm.validateFields();
+          setOverrideSubmitting(true);
+          try {
+            await request.post(`/outbound-orders/${overridePricingFor.id}/override-pricing-hold`, {
+              manualFreezeAmount: Number(v.manualFreezeAmount),
+              reason: v.reason,
+            });
+            message.success(tr('Pricing hold overridden & allocated', '已人工核定冻结额并分配库存'));
+            setOverridePricingFor(null);
+            reload();
+          } catch {
+            // interceptor handles toast
+          } finally {
+            setOverrideSubmitting(false);
+          }
+        }}
+        destroyOnHidden
+      >
+        <Form form={overrideForm} layout="vertical">
+          <Form.Item
+            name="manualFreezeAmount"
+            label={tr('Authorized Freeze Amount', '人工核定预冻结金额')}
+            rules={[{ required: true, type: 'number', min: 0, message: tr('Enter amount ≥ 0', '请输入 ≥ 0 的金额') }]}
+          >
+            <InputNumber min={0} precision={2} style={{ width: '100%' }} placeholder="0.00" />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label={tr('Override Reason (Audited)', '特批原因（写入审计日志）')}
+            rules={[{ required: true, message: tr('Reason is required', '请填写特批原因') }]}
+          >
+            <Input.TextArea rows={3} maxLength={500} placeholder={tr('e.g. Confirmed custom freight quote with customer', '例如：已与客户书面确认大件专车报价')} />
+          </Form.Item>
+        </Form>
+      </Modal>
     </div>
   );
 };
