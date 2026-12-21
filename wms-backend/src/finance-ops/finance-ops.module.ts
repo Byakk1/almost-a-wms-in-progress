@@ -7,11 +7,12 @@ import { ReceivablesService } from './receivables.service';
 import { FinanceOpsController } from './finance-ops.controller';
 import { CarrierReconciliationService } from './carrier-reconciliation.service';
 import { CarrierReconciliationController } from './carrier-reconciliation.controller';
+import { ProfitabilityService } from './profitability.service';
 
 @Module({
   imports: [PrismaModule, FeeModule, RateCardsModule],
   controllers: [FinanceOpsController, CarrierReconciliationController],
-  providers: [FinanceTemplatesService, ReceivablesService, CarrierReconciliationService],
-  exports: [FinanceTemplatesService, ReceivablesService, CarrierReconciliationService],
+  providers: [FinanceTemplatesService, ReceivablesService, CarrierReconciliationService, ProfitabilityService],
+  exports: [FinanceTemplatesService, ReceivablesService, CarrierReconciliationService, ProfitabilityService],
 })
 export class FinanceOpsModule {}

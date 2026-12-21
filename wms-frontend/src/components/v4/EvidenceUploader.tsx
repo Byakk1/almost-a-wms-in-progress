@@ -39,7 +39,7 @@ interface EvidenceUploaderProps {
   onUploaded?: (record: EvidenceRecord) => void;
 }
 
-const ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'video/mp4']);
+const ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm']);
 const MAX_SIZE_BYTES = 15 * 1024 * 1024;
 
 async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
@@ -186,7 +186,7 @@ export const EvidenceUploader: React.FC<EvidenceUploaderProps> = ({
             <input
               ref={inputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp,video/mp4"
+              accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
               capture="environment"
               onChange={handleFileChange}
               style={{ display: 'none' }}

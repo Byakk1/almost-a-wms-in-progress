@@ -3,6 +3,7 @@ import { Button, Input, InputNumber, Switch, Table, Tag } from 'antd';
 import { PrinterOutlined } from '@ant-design/icons';
 import { FloorShell, playScanTone } from './FloorShell';
 import { V4Card, V4StatusPill } from '../../components/v4';
+import PackingHardwareBar, { type PackingHardwareBarHandle } from '../../components/v4/PackingHardwareBar';
 import { useI18n } from '../../i18n';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
@@ -42,12 +43,15 @@ const PackBySkuStation: React.FC = () => {
   const [lastPacked, setLastPacked] = useState<{
     orderId: string;
     orderNo: string;
+    warehouseId?: string | null;
     sku: string;
     qty: number;
     printStatus?: string;
     zplPayload?: string;
   } | null>(null);
   const inputRef = useRef<any>(null);
+  const hwRef = useRef<PackingHardwareBarHandle>(null);
+  const [scaleLock, setScaleLock] = useState<{ locked: boolean; minKg: number | null }>({ locked: false, minKg: null });
 
   const toggleAutoPrint = (checked: boolean) => {
     setAutoPrint(checked);
@@ -139,6 +143,20 @@ const PackBySkuStation: React.FC = () => {
   const handleScan = async () => {
     const code = scanCode.trim();
     if (!code || packing) return;
+    if (
+      scaleLock.locked &&
+      scaleLock.minKg != null &&
+      weightOverride != null &&
+      weightOverride < scaleLock.minKg - 0.005
+    ) {
+      message.error(
+        tr(
+          `Scale weight is locked at ${scaleLock.minKg.toFixed(3)} kg — manual under-weighing is blocked`,
+          `电子秤已锁定实重 ${scaleLock.minKg.toFixed(3)} kg，禁止手工改小重量`,
+        ),
+      );
+      return;
+    }
     setPacking(true);
     try {
       const res: any = await request.post('/outbound-orders/pack-by-sku/scan', {
@@ -147,6 +165,7 @@ const PackBySkuStation: React.FC = () => {
       });
       const data = res?.data;
       playScanTone('ok');
+      await hwRef.current?.capturePhotoIfReady();
       let printInfo: { printStatus?: string; zplPayload?: string } = {};
       if (autoPrint && data?.orderId) {
         printInfo = await triggerLabelPrint(data.orderId, data.orderNo, false);
@@ -154,6 +173,7 @@ const PackBySkuStation: React.FC = () => {
       setLastPacked({
         orderId: data.orderId,
         orderNo: data.orderNo,
+        warehouseId: data.warehouseId ?? (queue[0] as any)?.warehouseId ?? null,
         sku: data.sku,
         qty: data.packedQty,
         ...printInfo,
@@ -184,6 +204,16 @@ const PackBySkuStation: React.FC = () => {
       badge={<V4StatusPill label={tr(`${queue.length} in queue`, `待打单品 ${queue.length}`)} tone="chart2" />}
     >
       <V4Card>
+        <div className="mb-3">
+          <PackingHardwareBar
+            ref={hwRef}
+            warehouseId={lastPacked?.warehouseId ?? (queue[0] as any)?.warehouseId ?? null}
+            orderId={lastPacked?.orderId ?? queue[0]?.orderId ?? null}
+            orderNo={lastPacked?.orderNo ?? queue[0]?.orderNo ?? null}
+            onWeightReading={(kg) => setWeightOverride(kg)}
+            onScaleLockChange={(locked, minKg) => setScaleLock({ locked, minKg })}
+          />
+        </div>
         <div className="flex flex-wrap items-center gap-3">
           <Input
             ref={inputRef}

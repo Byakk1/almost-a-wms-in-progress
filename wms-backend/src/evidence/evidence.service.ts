@@ -23,6 +23,7 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
   'image/webp': 'webp',
   'video/mp4': 'mp4',
+  'video/webm': 'webm',
 };
 
 @Injectable()

@@ -4,10 +4,11 @@ import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import { V4Card, V4PageHeader, V4Segmented } from '../../../components/v4';
+import PnlLmsPanel from './PnlLmsPanel';
 
 const LedgerCreditPage: React.FC = () => {
   const { tr } = useI18n();
-  const [tab, setTab] = useState<'manual' | 'credit' | 'storage' | 'ledger'>('manual');
+  const [tab, setTab] = useState<'manual' | 'credit' | 'storage' | 'ledger' | 'pnl' | 'lms'>('manual');
   const [manualCharges, setManualCharges] = useState<any[]>([]);
   const [creditApps, setCreditApps] = useState<any[]>([]);
   const [storageFees, setStorageFees] = useState<any[]>([]);
@@ -119,6 +120,8 @@ const LedgerCreditPage: React.FC = () => {
               { value: 'credit', label: `${tr('Credit Approvals', '额度审核')} (${creditApps.length})` },
               { value: 'storage', label: `${tr('Storage Usage', '客户仓租查询')} (${storageFees.length})` },
               { value: 'ledger', label: `${tr('All Fee Ledger', '全链路费用查询')} (${feeLedger.length})` },
+              { value: 'pnl', label: tr('Customer P&L', '客户真实毛利 P&L') },
+              { value: 'lms', label: tr('LMS Lite (UPH/LPH)', '员工工时绩效') },
             ]}
           />
         </div>
@@ -242,6 +245,10 @@ const LedgerCreditPage: React.FC = () => {
               { title: tr('Status', '状态'), dataIndex: 'status', width: 115, render: (v) => <Tag>{v}</Tag> },
             ]}
           />
+        )}
+
+        {(tab === 'pnl' || tab === 'lms') && (
+          <PnlLmsPanel mode={tab} warehouses={warehouses} />
         )}
       </V4Card>
 

@@ -3,6 +3,7 @@ import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { FinanceTemplatesService } from './finance-templates.service';
 import { ReceivablesService } from './receivables.service';
+import { ProfitabilityService } from './profitability.service';
 import {
   AddZoneSchemeEntriesDto,
   ApplyWeightTemplateDto,
@@ -30,6 +31,7 @@ export class FinanceOpsController {
   constructor(
     private readonly templates: FinanceTemplatesService,
     private readonly receivables: ReceivablesService,
+    private readonly profitability: ProfitabilityService,
   ) {}
 
   // ─── Zone Schemes & Weight Templates (M6.2) ──────────────────────────
@@ -246,5 +248,19 @@ export class FinanceOpsController {
   @Get('fee-ledger')
   async queryFeeLedger(@Query('customerId') customerId?: string, @Query('period') period?: string) {
     return ok(await this.receivables.queryFeeLedger({ customerId, period }));
+  }
+
+  // ─── PRD-312: Customer Real Contribution P&L & LMS Lite ──────────────
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Get('customer-pnl')
+  async customerPnl(@Query('period') period?: string, @Query('warehouseId') warehouseId?: string) {
+    return ok(await this.profitability.customerPnl({ period, warehouseId }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'WAREHOUSE_ADMIN')
+  @Get('lms-leaderboard')
+  async lmsLeaderboard(@Query('period') period?: string, @Query('warehouseId') warehouseId?: string) {
+    return ok(await this.profitability.lmsLeaderboard({ period, warehouseId }));
   }
 }

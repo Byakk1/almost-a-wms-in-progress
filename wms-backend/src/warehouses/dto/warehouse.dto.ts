@@ -1,4 +1,5 @@
-import { IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString, Matches, MaxLength, Min } from 'class-validator';
+import { Type } from 'class-transformer';
 
 export class CreateWarehouseDto {
   @IsString()
@@ -30,6 +31,12 @@ export class CreateWarehouseDto {
   @IsOptional()
   @IsIn(['METRIC', 'IMPERIAL'], { message: '度量衡仅支持 METRIC / IMPERIAL' })
   unitSystem?: 'METRIC' | 'IMPERIAL';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  hourlyLaborRate?: number;
 }
 
 export class UpdateWarehouseDto {
@@ -57,6 +64,12 @@ export class UpdateWarehouseDto {
   @IsOptional()
   @IsIn(['METRIC', 'IMPERIAL'], { message: '度量衡仅支持 METRIC / IMPERIAL' })
   unitSystem?: 'METRIC' | 'IMPERIAL';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  hourlyLaborRate?: number;
 }
 
 export class ToggleWarehouseStatusDto {

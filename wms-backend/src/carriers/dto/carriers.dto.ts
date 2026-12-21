@@ -3,6 +3,7 @@ import {
   IsArray,
   IsBoolean,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -136,6 +137,40 @@ export class RateShopDto {
   @IsString()
   @MaxLength(64)
   carrier?: string;
+}
+
+export class AutoRateShopDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  maxTransitDays?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  allowAir?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  markupPct?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  autoBuy?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  includeLocalCostCards?: boolean;
+
+  @IsOptional()
+  @IsIn(CARRIER_LABEL_FORMATS)
+  labelFormat?: (typeof CARRIER_LABEL_FORMATS)[number];
+
+  @IsOptional()
+  @IsBoolean()
+  forceRegenerate?: boolean;
 }
 
 export class BuyLabelDto {

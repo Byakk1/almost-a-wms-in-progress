@@ -747,15 +747,36 @@ const OutboundList: React.FC = () => {
     }
   };
 
-  const handleRateShop = async (orderId: string, accountId?: string) => {
+  const handleRateShop = async (orderId: string, accountId?: string, autoBuy = false) => {
     setRateShopOpen(true);
     setRateShopLoading(true);
     setRateShopResult(null);
     try {
-      const res: any = await request.post(`/carriers/orders/${orderId}/rate-shop`, {
-        carrierAccountId: accountId || undefined,
-      });
-      setRateShopResult(res?.data ?? null);
+      if (!accountId) {
+        const res: any = await request.post(`/carriers/orders/${orderId}/auto-rate-shop`, {
+          includeLocalCostCards: true,
+          autoBuy,
+          forceRegenerate: Boolean(detailData?.trackingNo),
+        });
+        const data = res?.data ?? null;
+        setRateShopResult(data ? { ...data, isAutoShop: true } : null);
+        if (autoBuy && data?.purchasedLabel?.trackingNo) {
+          message.success(
+            tr(
+              `Auto-purchased cheapest label: ${data.purchasedLabel.trackingNo} (${data.purchasedLabel.carrier})`,
+              `已自动购买最优渠道面单：${data.purchasedLabel.trackingNo}（${data.purchasedLabel.carrier}）`,
+            ),
+          );
+          setRateShopOpen(false);
+          await openDetail(orderId);
+          reload();
+        }
+      } else {
+        const res: any = await request.post(`/carriers/orders/${orderId}/rate-shop`, {
+          carrierAccountId: accountId,
+        });
+        setRateShopResult(res?.data ?? null);
+      }
     } catch {
       // handled by interceptor
     } finally {
@@ -767,7 +788,8 @@ const OutboundList: React.FC = () => {
     setBuyingRateId(quote.rateId);
     try {
       const res: any = await request.post(`/carriers/orders/${orderId}/buy-label`, {
-        carrierAccountId: rateShopResult?.carrierAccountId || selectedCarrierAccountId || undefined,
+        carrierAccountId:
+          quote.carrierAccountId || rateShopResult?.carrierAccountId || selectedCarrierAccountId || undefined,
         carrier: quote.carrier,
         serviceLevel: quote.serviceLevel,
         rateId: quote.rateId,
@@ -1665,7 +1687,7 @@ const OutboundList: React.FC = () => {
         open={rateShopOpen}
         onCancel={() => setRateShopOpen(false)}
         footer={null}
-        width={680}
+        width={820}
       >
         {rateShopLoading ? (
           <div className="py-12 text-center">
@@ -1673,6 +1695,101 @@ const OutboundList: React.FC = () => {
           </div>
         ) : !rateShopResult ? (
           <Empty description={tr('No rate quotes returned', '未获取到渠道报价')} />
+        ) : rateShopResult.isAutoShop ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-v4-muted">
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag color="geekblue">{tr('Multi-Account Auto Rate-Shop', '多账号+底价卡智能比价')}</Tag>
+                <span>{tr('Accounts Queried', '并发询价账号')}: {rateShopResult.accountsQueried}</span>
+                {rateShopResult.hasBatteryOrHazmat && (
+                  <Tag color="red">{tr('Battery / Hazmat — Air Filtered', '含电池/敏感品 · 已自动过滤空运')}</Tag>
+                )}
+                {rateShopResult.effectiveMaxTransitDays != null && (
+                  <Tag color="amber">{tr(`SLA ≤ ${rateShopResult.effectiveMaxTransitDays}d`, `时效上限 ≤ ${rateShopResult.effectiveMaxTransitDays} 天`)}</Tag>
+                )}
+              </div>
+              {detailData && rateShopResult.recommended?.source === 'CARRIER_API' && (
+                <Button
+                  size="small"
+                  type="primary"
+                  onClick={() => void handleRateShop(detailData.id, undefined, true)}
+                >
+                  {tr('Auto-Buy Best Quote', '一键自动买最优单')}
+                </Button>
+              )}
+            </div>
+            <Table
+              rowKey={(q: any) => `${q.carrierAccountId ?? 'card'}-${q.rateId}`}
+              size="small"
+              pagination={false}
+              dataSource={rateShopResult.eligibleQuotes ?? []}
+              columns={[
+                {
+                  title: tr('Carrier / Account', '承运商 / 账号'),
+                  render: (_: unknown, q: any) => (
+                    <div>
+                      <div className="flex items-center gap-1">
+                        <Tag color="purple">{q.carrier}</Tag>
+                        {q.isRecommended && <Tag color="green">{tr('Best #1', '最优推荐')}</Tag>}
+                        {q.ownerType === 'CUSTOMER' && <Tag color="gold">BYOA</Tag>}
+                      </div>
+                      <div className="text-[11px] text-v4-muted">{q.carrierAccountCode} ({q.adapter})</div>
+                    </div>
+                  ),
+                },
+                { title: tr('Service', '服务渠道'), dataIndex: 'serviceName' },
+                {
+                  title: tr('ETA', '时效'),
+                  dataIndex: 'estimatedDays',
+                  width: 65,
+                  render: (v: number | null) => (v != null ? `${v}d` : '—'),
+                },
+                {
+                  title: tr('Cost / Sell', '底价 / 建议售价'),
+                  width: 155,
+                  render: (_: unknown, q: any) => (
+                    <div className="v4-mono text-[12px]">
+                      <div className="font-semibold">{Number(q.landedCost).toFixed(2)} {q.currency}</div>
+                      <div className="text-[11px] text-v4-muted">
+                        {q.ownerType === 'CUSTOMER'
+                          ? tr('BYOA ($0 freight)', '自有账号(免运费)')
+                          : `${tr('Sell', '售价')}: ${Number(q.estimatedSellPrice).toFixed(2)} (+${Number(q.estimatedMargin).toFixed(2)})`}
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  title: tr('Action', '操作'),
+                  width: 110,
+                  render: (_: unknown, q: any) =>
+                    q.source === 'CARRIER_API' ? (
+                      <Button
+                        size="small"
+                        type={q.isRecommended ? 'primary' : 'default'}
+                        loading={buyingRateId === q.rateId}
+                        onClick={() => detailData && void handleBuyRate(detailData.id, q)}
+                      >
+                        {tr('Buy Label', '选此购单')}
+                      </Button>
+                    ) : (
+                      <Tag>{tr('Cost Ref', '底价参考')}</Tag>
+                    ),
+                },
+              ]}
+            />
+            {(rateShopResult.excludedQuotes ?? []).length > 0 && (
+              <div className="rounded-lg border border-v4-border bg-v4-elevated px-3 py-2 text-[11.5px] text-v4-muted">
+                {tr(
+                  `Excluded ${rateShopResult.excludedQuotes.length} non-compliant/slow quote(s): `,
+                  `已自动剔除 ${rateShopResult.excludedQuotes.length} 个不合规或超 SLA 渠道：`,
+                )}
+                {rateShopResult.excludedQuotes
+                  .slice(0, 4)
+                  .map((x: any) => `${x.carrier} ${x.serviceName} (${x.excludeReason})`)
+                  .join(' · ')}
+              </div>
+            )}
+          </div>
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2 text-[12px] text-v4-muted">

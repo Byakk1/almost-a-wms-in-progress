@@ -3,6 +3,7 @@ import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CarriersService } from './carriers.service';
 import {
+  AutoRateShopDto,
   BuyLabelDto,
   CreateCarrierAccountDto,
   GenerateLabelDto,
@@ -66,6 +67,16 @@ export class CarriersController {
   @Post('orders/:id/rate-shop')
   async rateShop(@Param('id') id: string, @Body() body: RateShopDto) {
     return ok(await this.svc.rateShop(id, body));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('orders/:id/auto-rate-shop')
+  async autoRateShop(
+    @Param('id') id: string,
+    @Body() body: AutoRateShopDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.autoRateShop(id, body, req.user));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')

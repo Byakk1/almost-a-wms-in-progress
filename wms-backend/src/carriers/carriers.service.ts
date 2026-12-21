@@ -31,6 +31,7 @@ import {
   createCarrierAdapter,
 } from './carrier-adapter';
 import {
+  AutoRateShopDto,
   BuyLabelDto,
   CreateCarrierAccountDto,
   GenerateLabelDto,
@@ -40,6 +41,7 @@ import {
   UpdateCarrierAccountDto,
   VoidLabelDto,
 } from './dto/carriers.dto';
+import { computeChargeableWeight, kgToLb, kgToOz } from '../billing-charges/dim-weight';
 import type { ConfirmationCode } from '../bills/dto/bill.dto';
 
 const ACCOUNT_SAFE_SELECT = {
@@ -515,6 +517,257 @@ export class CarriersService {
       parcelCount: req.parcels.length,
       customsItemCount: req.customsItems?.length ?? 0,
       quotes,
+    };
+  }
+
+  /**
+   * PRD-310: Multi-Account & Local COST Card Auto Rate-Shopping Engine.
+   * Concurrently queries all active eligible CarrierAccounts (customer BYOA + warehouse accounts)
+   * plus active local COST SHIPPING RateCards, filters out battery/hazmat air-prohibited and
+   * SLA-violating services, ranks by true landed cost, and optionally auto-buys the winning label.
+   */
+  async autoRateShop(orderId: string, dto: AutoRateShopDto = {}, actor?: { sub?: string }) {
+    const order = await this.loadOrderForCarrier(orderId);
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('已取消的出库单不可自动比价');
+    }
+
+    const AIR_SERVICE_RE = /\b(AIR|EXPRESS|NEXT[_\s-]?DAY|OVERNIGHT|2[_\s-]?DAY|PRIORITY[_\s-]?MAIL[_\s-]?EXPRESS|EXPEDITED)\b/i;
+    const BATTERY_CONFIGS = new Set(['纯电池', '内置电池', '配套电池', 'PURE_BATTERY', 'BUILT_IN_BATTERY', 'PACKED_WITH_BATTERY']);
+    const HAZMAT_TYPE_RE = /HAZMAT|BATTERY|LIQUID|POWDER|DANGEROUS|锂电|危险品|纯电/i;
+
+    const hasBatteryOrHazmat = (order.items ?? []).some((it) => {
+      const bc = String(it.product?.batteryConfig ?? '').trim();
+      const itemType = String(it.product?.itemType ?? '').trim();
+      return (bc && BATTERY_CONFIGS.has(bc)) || (itemType && HAZMAT_TYPE_RE.test(itemType));
+    });
+
+    const markupPct = Number.isFinite(Number(dto.markupPct)) ? Number(dto.markupPct) : 15;
+    let effectiveMaxTransitDays: number | null = dto.maxTransitDays ?? null;
+    if (effectiveMaxTransitDays == null && (order as any).shipByDeadlineAt) {
+      const hrsLeft = (new Date((order as any).shipByDeadlineAt).getTime() - Date.now()) / 3_600_000;
+      if (hrsLeft > 0 && hrsLeft <= 72) {
+        effectiveMaxTransitDays = Math.max(1, Math.ceil(hrsLeft / 24) + 2);
+      }
+    }
+
+    // 1. Discover all active eligible CarrierAccounts for this warehouse & customer
+    const accounts = await this.prisma.carrierAccount.findMany({
+      where: {
+        isActive: true,
+        OR: [
+          { warehouseId: order.warehouseId, customerId: order.customerId },
+          { warehouseId: null, customerId: order.customerId },
+          { warehouseId: order.warehouseId, customerId: null },
+          { warehouseId: null, customerId: null },
+        ],
+      },
+      orderBy: [{ ownerType: 'asc' }, { isDefault: 'desc' }, { updatedAt: 'desc' }],
+    });
+
+    const accountTargets = accounts.length > 0 ? accounts : [null];
+    const rawQuotes: Array<{
+      source: 'CARRIER_API' | 'LOCAL_COST_CARD';
+      carrierAccountId: string | null;
+      carrierAccountCode: string;
+      ownerType: string;
+      adapter: string;
+      carrier: string;
+      serviceLevel: string;
+      serviceName: string;
+      rateId: string;
+      shipmentId: string | null;
+      landedCost: number;
+      currency: string;
+      estimatedDays: number | null;
+      estimatedSellPrice: number;
+      estimatedMargin: number;
+      isRecommended?: boolean;
+    }> = [];
+    const errors: Array<{ accountCode: string; error: string }> = [];
+
+    // 2. Concurrent live API rate-shopping across all active accounts
+    const settled = await Promise.allSettled(
+      accountTargets.map(async (acc) => {
+        const adapter = this.buildAdapterForAccount(acc);
+        const req = this.buildRateShopRequest(
+          order,
+          acc?.carrierCode && acc.carrierCode !== 'ALL' ? acc.carrierCode : undefined,
+          acc?.externalAccountId,
+        );
+        const quotes = await adapter.rateShop(req);
+        return { acc, adapterName: adapter.name, quotes };
+      }),
+    );
+
+    for (let i = 0; i < settled.length; i += 1) {
+      const item = settled[i];
+      const acc = accountTargets[i];
+      if (item.status === 'rejected') {
+        errors.push({
+          accountCode: acc?.code ?? 'BUILTIN_SANDBOX',
+          error: item.reason instanceof Error ? item.reason.message : String(item.reason),
+        });
+        continue;
+      }
+      for (const q of item.value.quotes) {
+        const cost = Math.round((Number(q.amount) + Number.EPSILON) * 100) / 100;
+        const ownerType = acc?.ownerType ?? 'WAREHOUSE';
+        const sell =
+          ownerType === 'CUSTOMER'
+            ? 0
+            : Math.round((cost * (1 + markupPct / 100) + Number.EPSILON) * 100) / 100;
+        rawQuotes.push({
+          source: 'CARRIER_API',
+          carrierAccountId: acc?.id ?? null,
+          carrierAccountCode: acc?.code ?? 'BUILTIN_SANDBOX',
+          ownerType,
+          adapter: item.value.adapterName,
+          carrier: q.carrier,
+          serviceLevel: q.serviceLevel,
+          serviceName: q.serviceName,
+          rateId: q.rateId,
+          shipmentId: q.shipmentId ?? null,
+          landedCost: cost,
+          currency: q.currency,
+          estimatedDays: q.estimatedDays ?? null,
+          estimatedSellPrice: sell,
+          estimatedMargin: ownerType === 'CUSTOMER' ? 0 : Math.round((sell - cost + Number.EPSILON) * 100) / 100,
+        });
+      }
+    }
+
+    // 3. Optional local COST SHIPPING RateCards comparison
+    if (dto.includeLocalCostCards !== false && typeof this.prisma.rateCard?.findMany === 'function') {
+      const reqSample = this.buildRateShopRequest(order);
+      const totalActualKg = reqSample.parcels.reduce((s, p) => s + p.weightKg, 0);
+      const totalVolCm3 = reqSample.parcels.reduce((s, p) => s + p.lengthCm * p.widthCm * p.heightCm, 0);
+      const costCards = await this.prisma.rateCard.findMany({
+        where: {
+          type: 'SHIPPING',
+          cardRole: 'COST',
+          status: 'ACTIVE',
+          OR: [
+            { customers: { some: { customerId: order.customerId } } },
+            { isDefault: true },
+          ],
+        },
+        include: { items: true },
+      });
+
+      for (const card of costCards) {
+        const unitSystem = (card as any).unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC';
+        const dim = computeChargeableWeight({
+          actualWeightKg: totalActualKg,
+          volumeCm3: totalVolCm3,
+          unitSystem,
+          dimDivisor: card.dimDivisor ? Number(card.dimDivisor) : null,
+        });
+        const shippingItems = (card.items ?? []).filter(
+          (it) => !it.quoteOnRequest && (it.itemCode === 'SHIPPING' || it.itemCode === 'FREIGHT_FEE'),
+        );
+        for (const it of shippingItems) {
+          const basisVal =
+            it.tierBasis === 'WEIGHT_LB'
+              ? kgToLb(dim.chargeableWeightKg)
+              : it.tierBasis === 'WEIGHT_OZ'
+                ? kgToOz(dim.chargeableWeightKg)
+                : dim.chargeableWeightKg;
+          const start = it.rangeStart !== null && it.rangeStart !== undefined ? Number(it.rangeStart) : 0;
+          const end = it.rangeEnd !== null && it.rangeEnd !== undefined ? Number(it.rangeEnd) : Infinity;
+          if (it.tierBasis !== 'NONE' && (basisVal < start || basisVal > end)) continue;
+
+          const unitPrice = Number(it.unitPrice ?? 0);
+          const qtyScale =
+            it.chargeUnit === 'PER_KG'
+              ? dim.chargeableWeightKg
+              : it.chargeUnit === 'PER_LB'
+                ? kgToLb(dim.chargeableWeightKg)
+                : it.chargeUnit === 'PER_OZ'
+                  ? kgToOz(dim.chargeableWeightKg)
+                  : 1;
+          const rawCost = Math.max(Number(it.minFee ?? 0), unitPrice * qtyScale);
+          const cost = Math.round((rawCost + Number.EPSILON) * 100) / 100;
+          const sell = Math.round((cost * (1 + markupPct / 100) + Number.EPSILON) * 100) / 100;
+          rawQuotes.push({
+            source: 'LOCAL_COST_CARD',
+            carrierAccountId: null,
+            carrierAccountCode: card.name,
+            ownerType: 'WAREHOUSE',
+            adapter: 'LOCAL_COST_CARD',
+            carrier: card.name,
+            serviceLevel: it.itemCode ?? 'SHIPPING',
+            serviceName: it.itemName || `${card.name} (${it.chargeUnit})`,
+            rateId: `card:${card.id}:${it.id}`,
+            shipmentId: null,
+            landedCost: cost,
+            currency: card.currency || 'USD',
+            estimatedDays: 4,
+            estimatedSellPrice: sell,
+            estimatedMargin: Math.round((sell - cost + Number.EPSILON) * 100) / 100,
+          });
+        }
+      }
+    }
+
+    // 4. Compliance & SLA filtering
+    const eligibleQuotes: typeof rawQuotes = [];
+    const excludedQuotes: Array<(typeof rawQuotes)[number] & { excludeReason: string }> = [];
+
+    for (const q of rawQuotes) {
+      if (hasBatteryOrHazmat && !dto.allowAir && AIR_SERVICE_RE.test(`${q.serviceLevel} ${q.serviceName}`)) {
+        excludedQuotes.push({ ...q, excludeReason: 'AIR_PROHIBITED_BATTERY_OR_HAZMAT' });
+        continue;
+      }
+      if (effectiveMaxTransitDays != null && q.estimatedDays != null && q.estimatedDays > effectiveMaxTransitDays) {
+        excludedQuotes.push({ ...q, excludeReason: `EXCEEDS_SLA_TRANSIT_DAYS (${q.estimatedDays}d > ${effectiveMaxTransitDays}d)` });
+        continue;
+      }
+      eligibleQuotes.push(q);
+    }
+
+    eligibleQuotes.sort((a, b) => {
+      if (a.landedCost !== b.landedCost) return a.landedCost - b.landedCost;
+      const dA = a.estimatedDays ?? 99;
+      const dB = b.estimatedDays ?? 99;
+      if (dA !== dB) return dA - dB;
+      return a.ownerType === 'CUSTOMER' ? -1 : b.ownerType === 'CUSTOMER' ? 1 : 0;
+    });
+
+    const recommended = eligibleQuotes[0] ?? null;
+    if (recommended) {
+      recommended.isRecommended = true;
+    }
+
+    let purchasedLabel: Awaited<ReturnType<CarriersService['buyLabel']>> | null = null;
+    if (dto.autoBuy && recommended && recommended.source === 'CARRIER_API') {
+      purchasedLabel = await this.buyLabel(
+        order.id,
+        {
+          carrierAccountId: recommended.carrierAccountId ?? undefined,
+          carrier: recommended.carrier,
+          serviceLevel: recommended.serviceLevel,
+          rateId: recommended.rateId,
+          shipmentId: recommended.shipmentId ?? undefined,
+          labelFormat: dto.labelFormat,
+          forceRegenerate: dto.forceRegenerate,
+        },
+        actor,
+      );
+    }
+
+    return {
+      orderId: order.id,
+      orderNo: order.orderNo,
+      hasBatteryOrHazmat,
+      effectiveMaxTransitDays,
+      markupPct,
+      accountsQueried: accountTargets.length,
+      recommended,
+      purchasedLabel,
+      eligibleQuotes,
+      excludedQuotes,
+      errors,
     };
   }
 

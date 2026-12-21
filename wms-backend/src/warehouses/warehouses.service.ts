@@ -40,6 +40,7 @@ export class WarehousesService {
       pickupAddress: w.pickupAddress ?? null,
       timezone: w.timezone,
       unitSystem: (w as any).unitSystem ?? 'METRIC',
+      hourlyLaborRate: Number((w as any).hourlyLaborRate ?? 22),
       isActive: w.isActive,
       createdAt: w.createdAt,
     }));
@@ -52,18 +53,22 @@ export class WarehousesService {
     const pickupAddress = dto.pickupAddress?.trim() || null;
     const timezone = dto.timezone?.trim() || 'UTC';
     const unitSystem = dto.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC';
+    const hourlyLaborRate =
+      dto.hourlyLaborRate !== undefined && Number.isFinite(Number(dto.hourlyLaborRate))
+        ? Number(dto.hourlyLaborRate)
+        : 22;
 
     try {
       return await this.prisma.$transaction(async (tx) => {
         const created = await tx.warehouse.create({
-          data: { code, name, address, pickupAddress, timezone, unitSystem, isActive: true },
+          data: { code, name, address, pickupAddress, timezone, unitSystem, hourlyLaborRate, isActive: true },
         });
         await this.opLog.log(
           {
             entityType: 'WAREHOUSE',
             entityId: created.id,
             action: 'CREATE',
-            afterData: { code: created.code, name: created.name, timezone: created.timezone },
+            afterData: { code: created.code, name: created.name, timezone: created.timezone, hourlyLaborRate },
             description: `新建仓库 ${created.code}（${created.name}）`,
             operatorId: actor?.sub,
           },
@@ -77,6 +82,7 @@ export class WarehousesService {
           pickupAddress: created.pickupAddress ?? null,
           timezone: created.timezone,
           unitSystem: (created as any).unitSystem ?? 'METRIC',
+          hourlyLaborRate: Number((created as any).hourlyLaborRate ?? 22),
           isActive: created.isActive,
           createdAt: created.createdAt,
         };
@@ -99,6 +105,7 @@ export class WarehousesService {
     if (dto.pickupAddress !== undefined) data.pickupAddress = dto.pickupAddress.trim() || null;
     if (dto.timezone !== undefined) data.timezone = dto.timezone.trim() || 'UTC';
     if (dto.unitSystem !== undefined) data.unitSystem = dto.unitSystem;
+    if (dto.hourlyLaborRate !== undefined) data.hourlyLaborRate = Number(dto.hourlyLaborRate);
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.warehouse.update({ where: { id }, data });
@@ -112,12 +119,14 @@ export class WarehousesService {
             address: existing.address,
             timezone: existing.timezone,
             unitSystem: existing.unitSystem,
+            hourlyLaborRate: Number((existing as any).hourlyLaborRate ?? 22),
           },
           afterData: {
             name: updated.name,
             address: updated.address,
             timezone: updated.timezone,
             unitSystem: updated.unitSystem,
+            hourlyLaborRate: Number((updated as any).hourlyLaborRate ?? 22),
           },
           description: `更新仓库 ${updated.code}（${updated.name}）`,
           operatorId: actor?.sub,
@@ -132,6 +141,7 @@ export class WarehousesService {
         pickupAddress: updated.pickupAddress ?? null,
         timezone: updated.timezone,
         unitSystem: updated.unitSystem,
+        hourlyLaborRate: Number((updated as any).hourlyLaborRate ?? 22),
         isActive: updated.isActive,
         createdAt: updated.createdAt,
       };
@@ -174,6 +184,7 @@ export class WarehousesService {
         pickupAddress: updated.pickupAddress ?? null,
         timezone: updated.timezone,
         unitSystem: updated.unitSystem,
+        hourlyLaborRate: Number((updated as any).hourlyLaborRate ?? 22),
         isActive: updated.isActive,
         createdAt: updated.createdAt,
       };

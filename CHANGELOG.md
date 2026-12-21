@@ -35,7 +35,13 @@ All notable changes to **Cherry WMS** are documented in this file. This project 
 - **PRD-309 (Stock-Count Batch Approval, Practical SoD, Scoped Serials & PDA Offline Expansion):**
   - Replaced N+1 `StockCount` approval loop with single `groupBy`, batched zero-variance approvals and unfreezes, and enforced practical SoD on `StockCount` & `RateCard` approvals (blocking non-`SUPER_ADMIN` self-approval, auditing `SUPER_ADMIN` overrides with `sodOverride: true`).
   - Scoped `ProductSerial` uniqueness to `(customerId, productId, serialNo)` for multi-shipper isolation.
-  - Extended PDA 2.0 IndexedDB Outbox with offline `RECEIVE` (dock receiving by `receivingNo` or ID) and `STOCK_COUNT` (`POST /stock-counts/:id/pda-blind-count`, strictly hiding book `snapshotQty`).
+  - Extended PDA 2.0 IndexedDB Outbox with offline `RECEIVE` (dock receiving by `receivingNo` or ID) and `STOCK_COUNT` (`POST /stock-counts/:id/pda-blind-count`, strictly hiding book `snapshotQty` and disambiguating multi-batch bins).
+- **PRD-310 (Multi-Account Auto Rate-Shopping Engine):**
+  - Added `POST /carriers/orders/:id/auto-rate-shop` concurrently querying all active eligible `CarrierAccount`s (BYOA + Warehouse) plus local `COST` shipping `RateCard`s, automatically filtering out battery/hazmat air-prohibited and SLA-violating services, ranking by landed cost with estimated SELL/margin, and supporting 1-click `autoBuy`.
+- **PRD-311 (Zero-Client Browser Hardware Workbench — WebSerial Scale & WebRTC Camera):**
+  - Added browser-native WebSerial USB scale integration (`webSerialScale.ts`, supporting Toledo/Brecknell/Dymo/ASCII protocols with anti-cheat scale-weight locking) and WebRTC camera packing photo (WebP) / 10-second video clip (WebM) capture into S3 `EvidenceFile` (`PACK`), wired into both `PackPanel` and S7 `PackBySku` plus Customer Portal order packing evidence gallery.
+- **PRD-312 (LMS Lite & Customer Real Contribution P&L):**
+  - Added `Warehouse.hourlyLaborRate` (default `22.00`), `GET /finance-ops/customer-pnl` (`Revenue - Carrier Cost - Packaging Cost - Labor Cost - Claims`, highlighting loss-making customers), and `GET /finance-ops/lms-leaderboard` (operator UPH / LPH productivity leaderboard) with Finance UI tabs.
 - **Open-Source Governance Kit:** Added `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CLA.md`, `CHANGELOG.md`, and GitHub Issue/PR templates.
 
 ## [0.2.0] - 2026-12-20

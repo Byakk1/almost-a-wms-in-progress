@@ -116,6 +116,7 @@ model Warehouse {
   pickupAddress   String? // Phase 2: 仓库默认揽收地址
   timezone        String           @default("UTC")
   unitSystem      String           @default("METRIC") // PRD-304: METRIC (kg/cm/CBM) | IMPERIAL (lb/oz/in/cu.ft)
+  hourlyLaborRate Decimal          @default(22.00) @db.Decimal(10, 2) // PRD-312: LMS Lite 仓内标准人工时薪
   isActive        Boolean          @default(true)
   users           User[]
   locations       Location[]

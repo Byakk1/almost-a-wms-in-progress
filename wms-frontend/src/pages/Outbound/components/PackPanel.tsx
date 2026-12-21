@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Button, Divider, Form, Input, InputNumber, Select, Space, Spin, Tag } from 'antd';
 import { BoxPlotOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import request, { isStaleError } from '../../../utils/request';
@@ -8,6 +8,7 @@ import OrderScanLine from './OrderScanLine';
 import type { OrderDetail, OrderItem } from './types';
 import { message } from '../../../utils/feedback';
 import { V4DataTable, V4StatusPill, type V4Column } from '../../../components/v4';
+import PackingHardwareBar, { type PackingHardwareBarHandle } from '../../../components/v4/PackingHardwareBar';
 
 interface Props {
   orderId: string;
@@ -38,6 +39,9 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
   const [packagingList, setPackagingList] = useState<Array<{ id: string; code: string; name: string; stockQty: number; unitPrice: number; currency: string }>>([]);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>('');
   const [materialQty, setMaterialQty] = useState<number>(1);
+  const [weightForm] = Form.useForm<MultiWeightForm>();
+  const hwRef = useRef<PackingHardwareBarHandle>(null);
+  const [scaleLock, setScaleLock] = useState<{ locked: boolean; minKg: number | null }>({ locked: false, minKg: null });
 
   const reloadOrder = () => {
     request
@@ -108,8 +112,19 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
       }
     }
 
+    if (scaleLock.locked && scaleLock.minKg != null && pkgs[0]?.actualWeightKg < scaleLock.minKg - 0.005) {
+      message.error(
+        tr(
+          `Scale weight is locked at ${scaleLock.minKg.toFixed(3)} kg — manual under-weighing is blocked`,
+          `电子秤已锁定实重 ${scaleLock.minKg.toFixed(3)} kg，禁止手工改小重量`,
+        ),
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
+      await hwRef.current?.capturePhotoIfReady();
       const body = {
         ...(pkgs.length === 1
           ? {
@@ -284,7 +299,20 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
       />
 
       {weighing ? (
-        <Form<MultiWeightForm> layout="vertical" initialValues={{ packages: [{}] }} onFinish={submit}>
+        <div className="space-y-3">
+          <PackingHardwareBar
+            ref={hwRef}
+            warehouseId={(order as any).warehouseId}
+            orderId={order.id}
+            orderNo={order.orderNo}
+            onWeightReading={(kg) => {
+              const cur = weightForm.getFieldValue('packages') ?? [{}];
+              const next = cur.length > 0 ? cur.map((p: any, i: number) => (i === 0 ? { ...p, actualWeightKg: kg } : p)) : [{ actualWeightKg: kg }];
+              weightForm.setFieldsValue({ packages: next });
+            }}
+            onScaleLockChange={(locked, minKg) => setScaleLock({ locked, minKg })}
+          />
+          <Form<MultiWeightForm> form={weightForm} layout="vertical" initialValues={{ packages: [{}] }} onFinish={submit}>
           <Form.List name="packages">
             {(fields, { add, remove }) => (
               <div className="flex flex-col gap-3">
@@ -421,6 +449,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
             )}
           </Form.List>
         </Form>
+        </div>
       ) : (
         <Button
           type="primary"

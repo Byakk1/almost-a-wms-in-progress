@@ -28,6 +28,7 @@ export const ALLOWED_EVIDENCE_MIME_TYPES = [
   'image/png',
   'image/webp',
   'video/mp4',
+  'video/webm',
 ] as const;
 
 export type AllowedEvidenceMimeType = (typeof ALLOWED_EVIDENCE_MIME_TYPES)[number];

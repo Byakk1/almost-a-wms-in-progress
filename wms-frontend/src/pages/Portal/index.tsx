@@ -46,6 +46,7 @@ const CustomerPortal: React.FC = () => {
   const [myVasOrders, setMyVasOrders] = useState<any[]>([]);
   const [myDiscrepancies, setMyDiscrepancies] = useState<any[]>([]);
   const [discEvidenceRow, setDiscEvidenceRow] = useState<any | null>(null);
+  const [packEvidenceOrder, setPackEvidenceOrder] = useState<any | null>(null);
   const [products, setProducts] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
   const [selectedInventoryIds, setSelectedInventoryIds] = useState<string[]>([]);
@@ -418,19 +419,24 @@ const CustomerPortal: React.FC = () => {
                 { title: tr('Tracking No.', '跟踪号'), dataIndex: 'trackingNo', render: (v) => v || '—' },
                 { title: tr('Status', '状态'), dataIndex: 'status', render: (v) => <V4StatusPill label={v} tone={v === 'SHIPPED' ? 'green' : 'primary'} /> },
                 {
-                  title: tr('Label', '面单'),
-                  width: 130,
+                  title: tr('Label & Evidence', '面单与留证'),
+                  width: 210,
                   render: (_, r) => (
-                    <Button
-                      size="small"
-                      type="link"
-                      onClick={() => {
-                        setLabelOrder(r);
-                        labelForm.setFieldsValue({ format: 'PDF', carrier: r.carrier, trackingNo: r.trackingNo });
-                      }}
-                    >
-                      {tr('Upload Label', '上传面单')}
-                    </Button>
+                    <Space size={4}>
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() => {
+                          setLabelOrder(r);
+                          labelForm.setFieldsValue({ format: 'PDF', carrier: r.carrier, trackingNo: r.trackingNo });
+                        }}
+                      >
+                        {tr('Upload Label', '上传面单')}
+                      </Button>
+                      <Button size="small" type="link" onClick={() => setPackEvidenceOrder(r)}>
+                        {tr('Pack Photos', '装箱留证')}
+                      </Button>
+                    </Space>
                   ),
                 },
               ]}
@@ -931,6 +937,22 @@ const CustomerPortal: React.FC = () => {
           </div>
         )}
       </V4Card>
+
+      <Modal
+        title={
+          packEvidenceOrder
+            ? `${tr('Packing Evidence', '装箱照片/视频留证')} · ${packEvidenceOrder.orderNo}`
+            : tr('Packing Evidence', '装箱留证')
+        }
+        open={Boolean(packEvidenceOrder)}
+        footer={null}
+        onCancel={() => setPackEvidenceOrder(null)}
+        width={680}
+      >
+        {packEvidenceOrder && (
+          <EvidenceUploader entityType="PACK" entityId={packEvidenceOrder.id} readOnlyPortal />
+        )}
+      </Modal>
 
       <Modal
         title={discEvidenceRow ? `${tr('Evidence', '现场留证')} · ${discEvidenceRow.discrepancyNo}` : tr('Evidence', '现场留证')}
