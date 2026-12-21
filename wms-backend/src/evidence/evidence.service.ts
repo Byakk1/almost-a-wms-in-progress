@@ -144,6 +144,12 @@ export class EvidenceService {
     if (trimmedSupplied && found.customerId && trimmedSupplied !== found.customerId) {
       throw new BadRequestException('留证货主与目标业务单据归属货主不一致，已拦截跨货主绑定');
     }
+    if (entityType === 'UNCLAIMED' && !found.customerId) {
+      if (trimmedSupplied) {
+        throw new BadRequestException('无主包裹尚未被认领，禁止绑定货主归属');
+      }
+      return null;
+    }
     return found.customerId ?? trimmedSupplied;
   }
 

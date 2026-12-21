@@ -82,7 +82,14 @@ CREATE INDEX IF NOT EXISTS "RateCard_type_status_effectiveAt_idx" ON "RateCard"(
 CREATE INDEX IF NOT EXISTS "RateCardItem_rateCardId_tierBasis_rangeStart_idx" ON "RateCardItem"("rateCardId", "tierBasis", "rangeStart");
 CREATE INDEX IF NOT EXISTS "RateCardItem_rateCardId_zone_idx" ON "RateCardItem"("rateCardId", "zone");
 CREATE INDEX IF NOT EXISTS "RateCardItem_rateCardId_itemCode_idx" ON "RateCardItem"("rateCardId", "itemCode");
-CREATE UNIQUE INDEX IF NOT EXISTS "ShippingZone_rateCardId_destination_key" ON "ShippingZone"("rateCardId", "destination");
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'ShippingZone_rateCardId_origin_destination_key'
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS "ShippingZone_rateCardId_destination_key" ON "ShippingZone"("rateCardId", "destination");
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS "ShippingZone_rateCardId_zone_idx" ON "ShippingZone"("rateCardId", "zone");
 CREATE UNIQUE INDEX IF NOT EXISTS "CustomerRateCard_customerId_rateCardId_key" ON "CustomerRateCard"("customerId", "rateCardId");
 CREATE INDEX IF NOT EXISTS "CustomerRateCard_customerId_priority_idx" ON "CustomerRateCard"("customerId", "priority");

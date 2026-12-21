@@ -261,6 +261,68 @@ describe('Sprint 2 Regression — Evidence Storage, OrderLabel Dual-Read & Recei
     });
     expect(committed.customerId).toBe('cust-A');
     expect(committed.objectKey).toBe(presigned.objectKey);
+
+    // 5. UNCLAIMED parcel with claimedCustomerId = null rejects caller-supplied customerId and stores null when omitted
+    const unclaimedPrismaMock = {
+      evidenceFile: {
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({ id: 'ev-uc-1', ...data })),
+      },
+      unclaimedParcel: {
+        findUnique: jest.fn().mockResolvedValue({
+          warehouseId: 'wh-1',
+          claimedCustomerId: null,
+        }),
+      },
+    };
+    const unclaimedSvc = new EvidenceService(
+      unclaimedPrismaMock as any,
+      storage,
+      { log: jest.fn().mockResolvedValue(undefined) } as any,
+    );
+    await expect(
+      unclaimedSvc.presign({
+        warehouseId: 'wh-1',
+        customerId: 'cust-A',
+        entityType: 'UNCLAIMED',
+        entityId: 'uc-1',
+        mediaType: 'image/jpeg',
+        sizeBytes: validPayload.length,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    const ucPresigned = await unclaimedSvc.presign({
+      warehouseId: 'wh-1',
+      entityType: 'UNCLAIMED',
+      entityId: 'uc-1',
+      mediaType: 'image/jpeg',
+      sizeBytes: validPayload.length,
+    });
+    const ucPutToken = decodeURIComponent(ucPresigned.uploadUrl.split('/').pop()!);
+    await unclaimedSvc.handleLocalUpload(ucPutToken, validPayload);
+
+    await expect(
+      unclaimedSvc.commit({
+        warehouseId: 'wh-1',
+        customerId: 'cust-A',
+        entityType: 'UNCLAIMED',
+        entityId: 'uc-1',
+        objectKey: ucPresigned.objectKey,
+        sha256: validSha,
+        mediaType: 'image/jpeg',
+        sizeBytes: validPayload.length,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    const ucCommitted = await unclaimedSvc.commit({
+      warehouseId: 'wh-1',
+      entityType: 'UNCLAIMED',
+      entityId: 'uc-1',
+      objectKey: ucPresigned.objectKey,
+      sha256: validSha,
+      mediaType: 'image/jpeg',
+      sizeBytes: validPayload.length,
+    });
+    expect(ucCommitted.customerId).toBeNull();
   });
 
   // ─── 2. S2-T1 OrderLabel Dual-Read (Printing & Batch Export) ────────
