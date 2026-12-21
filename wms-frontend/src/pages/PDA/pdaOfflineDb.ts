@@ -46,7 +46,13 @@ export interface PdaWaveBundle {
   barcodeDict: Record<string, { sku: string; productName: string; productId: string }>;
 }
 
-export type PdaOutboxKind = 'WAVE_PICK' | 'SINGLE_PICK' | 'PUTAWAY' | 'REPLENISH';
+export type PdaOutboxKind =
+  | 'WAVE_PICK'
+  | 'SINGLE_PICK'
+  | 'PUTAWAY'
+  | 'REPLENISH'
+  | 'RECEIVE'
+  | 'STOCK_COUNT';
 export type PdaOutboxStatus = 'PENDING' | 'CONFLICT';
 
 export interface PdaOutboxItem {

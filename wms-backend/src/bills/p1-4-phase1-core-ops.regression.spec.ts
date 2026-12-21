@@ -1,4 +1,9 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import * as ExcelJS from 'exceljs';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BillExportHandler } from '../exports/handlers/bill.handler';
 import {
   cbmToCuft,
   computeChargeableWeight,
@@ -697,6 +702,198 @@ describe('Phase 1 Core Operations Regressions (PRD-304 / PRD-306 / PRD-307 / PRD
       expect(updateTemplateMock).toHaveBeenCalledWith(
         expect.objectContaining({ where: { id: 'tpl-due' } }),
       );
+    });
+  });
+
+  // ─── Phase 1 Closeout Regressions (PRD-308 / PRD-307 / PRD-309) ─────────
+  describe('Phase 1 Closeout (English Commercial Invoice, Wave Urgent Replenish, PDA Blind Count)', () => {
+    it('exports English XLSX sheets & translated fee descriptions when Customer.invoiceLocale is en-US', async () => {
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wms-en-inv-'));
+      try {
+        const bill = {
+          id: 'bill-en-1',
+          billNo: 'BILL-202612-EN01',
+          period: '2026-12',
+          currency: 'USD',
+          status: 'unpaid',
+          isProvisional: false,
+          amount: 120,
+          paidAmount: 0,
+          dueDate: new Date('2027-01-15T00:00:00Z'),
+          paidAt: null,
+          finalizedAt: new Date('2026-12-21T00:00:00Z'),
+          taxRegistrationNo: null,
+          warnings: [],
+          createdAt: new Date('2026-12-21T00:00:00Z'),
+          customer: {
+            code: 'C-US',
+            name: 'Acme US Brand LLC',
+            email: 'ap@acme.invalid',
+            billingCurrency: 'USD',
+            invoiceLocale: 'en-US',
+          },
+          items: [
+            {
+              kind: 'BASE',
+              feeType: 'OUTBOUND_HANDLING',
+              description: '出库操作费',
+              qty: 40,
+              unitPrice: 3,
+              totalAmount: 120,
+              isProvisional: false,
+            },
+          ],
+        };
+        const prismaMock: any = {
+          customerBill: { findMany: jest.fn(async () => [bill]) },
+          billTemplate: { findFirst: jest.fn(async () => null) },
+          systemBranding: { findUnique: jest.fn(async () => ({ brandName: 'Cherry WMS', invoiceFooter: 'Thank you.', supportEmail: null })) },
+          billChargeDetail: { groupBy: jest.fn(async () => []), findMany: jest.fn(async () => []) },
+        };
+        const handler = new BillExportHandler(prismaMock);
+        const xlsxPath = path.join(tmpDir, 'en-invoice.xlsx');
+        await handler.writeToFile(
+          { filters: { billId: 'bill-en-1' } },
+          'XLSX',
+          { actorId: 'u-fin', actorRole: 'FINANCE', visibility: 'STAFF', customerId: null, warehouseId: null, timezone: 'America/Los_Angeles' },
+          xlsxPath,
+          async () => undefined,
+        );
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.readFile(xlsxPath);
+        expect(wb.worksheets.map((w) => w.name)).toEqual(['Invoice Summary', 'Fee Summary']);
+        const feeSheet = wb.getWorksheet('Fee Summary')!;
+        const row2 = (feeSheet.getRow(2).values as unknown[]).map((v) => String(v ?? ''));
+        expect(row2.some((v) => v === 'Outbound Pick & Pack Handling')).toBe(true);
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('triggers URGENT wave shortfall replenishment with atomic STORAGE freeze when WavesService.release() sees PICK deficit', async () => {
+      const storageUpdateCalls: any[] = [];
+      const createdRepTasks: any[] = [];
+      const repTx: any = {
+        $executeRaw: jest.fn(async () => 1),
+        inventory: {
+          updateMany: jest.fn(async (args: any) => {
+            storageUpdateCalls.push(args);
+            return { count: 1 };
+          }),
+          findUniqueOrThrow: jest.fn(async () => ({ id: 'inv-s1', availableQty: 30, frozenQty: 20, totalQty: 50 })),
+        },
+        replenishmentTask: {
+          findFirst: jest.fn(async () => null),
+          create: jest.fn(async ({ data }: any) => {
+            createdRepTasks.push(data);
+            return { id: 'rp-urgent-1', ...data };
+          }),
+        },
+      };
+      const repPrisma: any = {
+        location: {
+          findFirst: jest.fn(async () => ({ id: 'loc-pick-1', code: 'P-01', warehouseId: 'wh-1', minQty: 5, maxQty: 20 })),
+        },
+        inventory: {
+          aggregate: jest.fn(async () => ({ _sum: { availableQty: 2 } })),
+          findFirst: jest.fn(async () => ({
+            id: 'inv-s1',
+            locationId: 'loc-stor-1',
+            availableQty: 50,
+            location: { code: 'S-01' },
+          })),
+        },
+        replenishmentTask: { findFirst: jest.fn(async () => null) },
+        $transaction: jest.fn(async (fn: any) => fn(repTx)),
+      };
+      const repSvc = new ReplenishmentService(
+        repPrisma,
+        { record: jest.fn(async () => undefined) } as any,
+        { log: jest.fn(async () => undefined) } as any,
+      );
+
+      const waveTx: any = {
+        wave: {
+          findUnique: jest.fn(async () => ({
+            id: 'w-1',
+            waveNo: 'WV-261221-0001',
+            warehouseId: 'wh-1',
+            status: 'PENDING',
+            waveOrders: [
+              {
+                outboundOrder: {
+                  id: 'o-1',
+                  orderNo: 'OB-1',
+                  customerId: 'c-1',
+                  status: 'WAVE_ASSIGNED',
+                  pickingStartedAt: null,
+                  items: [{ productId: 'p-1', requiredQty: 10 }],
+                },
+              },
+            ],
+          })),
+          updateMany: jest.fn(async () => ({ count: 1 })),
+          findUniqueOrThrow: jest.fn(async () => ({ id: 'w-1', waveNo: 'WV-261221-0001', status: 'RELEASED' })),
+        },
+        outboundOrder: { updateMany: jest.fn(async () => ({ count: 1 })) },
+      };
+      const wavePrisma: any = { $transaction: jest.fn(async (fn: any) => fn(waveTx)) };
+      const wavesSvc = new WavesService(wavePrisma, { log: jest.fn(async () => undefined) } as any, repSvc);
+
+      const released = await wavesSvc.release('w-1');
+      expect(released.status).toBe('RELEASED');
+      expect(released.triggeredReplenishments).toHaveLength(1);
+      expect(storageUpdateCalls[0].data).toEqual({
+        availableQty: { decrement: 18 },
+        frozenQty: { increment: 18 },
+      });
+      expect(createdRepTasks[0].triggerReason).toContain('URGENT_WAVE_SHORTFALL:WV-261221-0001');
+    });
+
+    it('records PDA blind stock count by countNo without leaking snapshotQty or varianceQty', async () => {
+      const lineUpdates: any[] = [];
+      const tx: any = {
+        $executeRaw: jest.fn(async () => 1),
+        stockCount: {
+          findUnique: jest.fn(async () => null),
+          findFirst: jest.fn(async () => ({
+            id: 'sc-99',
+            countNo: 'SC-261221-0099',
+            warehouseId: 'wh-1',
+            status: 'COUNTING',
+            lines: [
+              {
+                id: 'line-1',
+                status: 'PENDING',
+                countedQty: null,
+                snapshotQty: 42,
+                location: { code: 'A-01-01' },
+                product: { sku: 'SKU-BLIND-1', barcode: 'BC-1' },
+              },
+            ],
+          })),
+        },
+        stockCountLine: {
+          update: jest.fn(async (args: any) => {
+            lineUpdates.push(args);
+            return {};
+          }),
+        },
+      };
+      const prisma: any = { $transaction: jest.fn(async (fn: any) => fn(tx)) };
+      const svc = new StockCountsService(prisma, { log: jest.fn(async () => undefined) } as any, {} as any);
+
+      const res = await svc.submitPdaBlindCount(
+        'SC-261221-0099',
+        { locationCode: 'a-01-01', sku: 'sku-blind-1', countedQty: 40 },
+        { sub: 'op-1', email: 'op@test.local', role: 'OPERATOR' },
+      );
+
+      expect(res.blind).toBe(true);
+      expect(res.recordedQty).toBe(40);
+      expect((res as any).snapshotQty).toBeUndefined();
+      expect((res as any).varianceQty).toBeUndefined();
+      expect(lineUpdates[0].data).toMatchObject({ countedQty: 40, finalQty: 40, varianceQty: -2, status: 'COUNTED' });
     });
   });
 });

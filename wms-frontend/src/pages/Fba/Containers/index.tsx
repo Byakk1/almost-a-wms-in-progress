@@ -622,8 +622,8 @@ const FbaContainersPage: React.FC = () => {
             <Form.Item name="storageType" label={tr('Storage Line', '仓储业务线')}>
               <Select
                 options={[
-                  { value: 'FBA', label: 'FBA (中转/备货)' },
-                  { value: 'DROPSHIP', label: 'DROPSHIP (一件代发)' },
+                  { value: 'FBA', label: tr('FBA (Transit / Stock)', 'FBA (中转/备货)') },
+                  { value: 'DROPSHIP', label: tr('DROPSHIP (Fulfillment)', 'DROPSHIP (一件代发)') },
                 ]}
               />
             </Form.Item>

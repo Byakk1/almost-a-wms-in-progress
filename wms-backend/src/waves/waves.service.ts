@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   assertTransition,
@@ -15,6 +15,7 @@ import { isValidCronExpression, isWaveTemplateDue } from './cron-schedule';
 import { InitSortWallDto, ScanSortWallDto } from '../outbound-orders/dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
+import { ReplenishmentService } from '../replenishment/replenishment.service';
 
 const ACTIVE_WAVE_STATUSES = ['PENDING', 'RELEASED'];
 const PICKED_OR_BEYOND = ['PICKED', 'PACKING', 'PACKED', 'SHIPPED', 'SIGNED'];
@@ -24,6 +25,7 @@ export class WavesService {
   constructor(
     private prisma: PrismaService,
     private opLog: OperationLogService,
+    @Optional() private replenishment?: ReplenishmentService,
   ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
@@ -161,10 +163,18 @@ export class WavesService {
   // ─── Release (发放拣货：WAVE_ASSIGNED → PICKING) ────────────────────
 
   async release(id: string) {
-    return this.prisma.$transaction(async (tx) => {
+    const { updated, waveNo, warehouseId, demandItems } = await this.prisma.$transaction(async (tx) => {
       const wave = await tx.wave.findUnique({
         where: { id },
-        include: { waveOrders: { include: { outboundOrder: true } } },
+        include: {
+          waveOrders: {
+            include: {
+              outboundOrder: {
+                include: { items: { select: { productId: true, requiredQty: true } } },
+              },
+            },
+          },
+        },
       });
       if (!wave) throw new NotFoundException('波次不存在');
       assertWarehouseAccess(wave.warehouseId);
@@ -179,6 +189,7 @@ export class WavesService {
         assertTransition(latest?.status ?? wave.status, 'RELEASED', WAVE_TRANSITIONS, '波次');
       }
 
+      const itemsToCheck: Array<{ customerId: string; productId: string; requiredQty: number }> = [];
       for (const wo of wave.waveOrders) {
         const o = wo.outboundOrder;
         assertTransition(o.status, 'PICKING', OUTBOUND_TRANSITIONS, '出库单');
@@ -190,6 +201,13 @@ export class WavesService {
           const latest = await tx.outboundOrder.findUnique({ where: { id: o.id }, select: { status: true } });
           assertTransition(latest?.status ?? o.status, 'PICKING', OUTBOUND_TRANSITIONS, '出库单');
         }
+        for (const it of (o as any).items ?? []) {
+          itemsToCheck.push({
+            customerId: o.customerId,
+            productId: it.productId,
+            requiredQty: Number(it.requiredQty ?? 0),
+          });
+        }
         await this.opLog.log(
           {
             entityType: 'OUTBOUND_ORDER', entityId: o.id, action: 'START_PICKING',
@@ -200,7 +218,7 @@ export class WavesService {
         );
       }
 
-      const updated = await tx.wave.findUniqueOrThrow({ where: { id } });
+      const releasedWave = await tx.wave.findUniqueOrThrow({ where: { id } });
       await this.opLog.log(
         {
           entityType: 'WAVE', entityId: id, action: 'RELEASE',
@@ -209,8 +227,32 @@ export class WavesService {
         },
         tx,
       );
-      return updated;
+      return {
+        updated: releasedWave,
+        waveNo: wave.waveNo,
+        warehouseId: wave.warehouseId,
+        demandItems: itemsToCheck,
+      };
     });
+
+    // PRD-307: Wave-Triggered Emergency Replenishment (best-effort post-release check)
+    let triggeredReplenishments: Array<{ id: string; taskNo: string; productId: string; toLocationId: string; requestedQty: number }> = [];
+    if (this.replenishment && demandItems.length > 0) {
+      try {
+        triggeredReplenishments = await this.replenishment.triggerWaveShortfallReplenishments({
+          warehouseId,
+          waveNo,
+          items: demandItems,
+        });
+      } catch {
+        // Never fail wave release if emergency replenishment scan encounters a transient issue
+      }
+    }
+
+    return {
+      ...updated,
+      triggeredReplenishments,
+    };
   }
 
   // ─── Complete (波次完成：守卫所有成员单已拣货) ─────────────────────

@@ -289,10 +289,17 @@ export class ReceivingOrdersService {
     const expiryKey = parsedExpiryDate ? parsedExpiryDate.toISOString().slice(0, 10) : '';
 
     return this.prisma.$transaction(async (tx) => {
-      const order = await tx.receivingOrder.findUnique({
-        where: { id },
+      const ref = id.trim();
+      let order = await tx.receivingOrder.findUnique({
+        where: { id: ref },
         include: { items: { include: { product: true } } },
       });
+      if (!order && typeof tx.receivingOrder.findFirst === 'function') {
+        order = await tx.receivingOrder.findFirst({
+          where: { receivingNo: ref },
+          include: { items: { include: { product: true } } },
+        });
+      }
       if (!order) throw new NotFoundException('收货单不存在');
       assertWarehouseAccess(order.warehouseId);
 

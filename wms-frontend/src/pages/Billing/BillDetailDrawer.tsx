@@ -517,7 +517,7 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
                     valuePropName="checked"
                     style={{ marginBottom: 8 }}
                   >
-                    <Checkbox>{t.label}</Checkbox>
+                    <Checkbox>{tr(t.en, t.zh)}</Checkbox>
                   </Form.Item>
                 ))}
               </div>

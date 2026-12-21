@@ -25,4 +25,4 @@ export interface OrderDetail {
   exceptions?: Array<{ id: string; status: string; stage?: string | null }>;
 }
 
-export const UI_STALE_NOTE = '订单状态已变化，列表已刷新';
+export const UI_STALE_NOTE = 'Order status has changed; the list has been refreshed.';

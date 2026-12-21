@@ -185,6 +185,7 @@ model Customer {
   enforcePrepaidHold Boolean        @default(true) // P0-1: 分配库存前是否启用资金余额/授信冻结闸门
   minMonthlyCharge   Decimal?       @db.Decimal(14, 2) // Phase 0 (PRD-303): 月最低消费保底金额
   freeStorageDays    Int? // Phase 0 (PRD-303): 入库免仓租天数（优先于价卡默认免租档）
+  invoiceLocale      String         @default("en-US") // Phase 1 (PRD-308): en-US | zh-CN 账单导出语言
   status             CustomerStatus @default(ACTIVE)
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt

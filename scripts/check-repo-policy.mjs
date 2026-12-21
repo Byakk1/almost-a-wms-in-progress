@@ -466,6 +466,36 @@ check('scoped-sku-and-bin-uniqueness', () => {
   }
 });
 
+// ── Rule 25 (PRD-308): Frontend pages must wrap CJK UI copy in tr() / bilingual props ─
+check('frontend-pages-bilingual-i18n', () => {
+  const pageFiles = walkFiles('wms-frontend/src/pages', ['.tsx']);
+  const cjk = /[\u4e00-\u9fff]/;
+  const bareJsxAttr = /\b(?:title|label|placeholder|okText|cancelText|tooltip)=["'][^"']*[\u4e00-\u9fff][^"']*["']/;
+  const bareJsxText = />[^<>{}]*[\u4e00-\u9fff][^<>{}]*</;
+
+  for (const rel of pageFiles) {
+    const raw = read(rel);
+    if (!cjk.test(raw)) continue;
+    assert(
+      /\buseI18n\b|\btr\s*\(|\btitleZh\b|\bzh\s*:/.test(raw),
+      `${rel}: contains Chinese UI text without useI18n/tr() bilingual support`,
+    );
+    const code = stripComments(raw);
+    const lines = code.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!cjk.test(line)) continue;
+      if (/EN \/ 中文/.test(line)) continue;
+      if (bareJsxAttr.test(line)) {
+        throw new Error(`${rel}:${i + 1}: hardcoded Chinese JSX attribute (wrap in tr(en, zh))`);
+      }
+      if (bareJsxText.test(line) && !/\btr\s*\(/.test(line)) {
+        throw new Error(`${rel}:${i + 1}: hardcoded Chinese JSX text node (wrap in tr(en, zh))`);
+      }
+    }
+  }
+});
+
 if (failures.length > 0) {
   console.error(`POLICY CHECK FAILED (${failures.length} failure(s) across ${checksRun} checks):`);
   for (const f of failures) console.error(`  ✗ ${f}`);

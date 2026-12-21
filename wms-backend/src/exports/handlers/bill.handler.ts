@@ -19,7 +19,7 @@ import { formatExportTimestamp, StreamingXlsxWriter } from '../spreadsheet.util'
 const DETAIL_BATCH_SIZE = 1000;
 const MAX_PDF_BILLS = 20;
 
-const SUMMARY_COLUMNS: readonly ExportColumnSpec[] = [
+const SUMMARY_COLUMNS_ZH: readonly ExportColumnSpec[] = [
   { field: 'billNo', header: '账单编号', isTextIdentifier: true, width: 22 },
   { field: 'customerCode', header: '客户编码', width: 16 },
   { field: 'customerName', header: '客户名称', width: 24 },
@@ -44,7 +44,32 @@ const SUMMARY_COLUMNS: readonly ExportColumnSpec[] = [
   { field: 'createdAt', header: '生成时间', width: 20 },
 ];
 
-const ITEM_COLUMNS: readonly ExportColumnSpec[] = [
+const SUMMARY_COLUMNS_EN: readonly ExportColumnSpec[] = [
+  { field: 'billNo', header: 'Invoice No', isTextIdentifier: true, width: 22 },
+  { field: 'customerCode', header: 'Customer Code', width: 16 },
+  { field: 'customerName', header: 'Customer Name', width: 24 },
+  { field: 'period', header: 'Billing Period', width: 14 },
+  { field: 'currency', header: 'Currency', width: 10 },
+  { field: 'status', header: 'Status', width: 16 },
+  { field: 'isProvisional', header: 'Finality', width: 16 },
+  { field: 'amount', header: 'Total Amount', width: 14 },
+  { field: 'paidAmount', header: 'Paid Amount', width: 14 },
+  { field: 'unpaidAmount', header: 'Balance Due', width: 14 },
+  { field: 'dueDate', header: 'Due Date', width: 20 },
+  { field: 'paidAt', header: 'Paid At', width: 20 },
+  { field: 'finalizedAt', header: 'Finalized At', width: 20 },
+  { field: 'taxRegistrationNo', header: 'Tax Reg No', isTextIdentifier: true, width: 20 },
+  { field: 'warnings', header: 'Notes / Warnings', width: 40 },
+  { field: 'detailNote', header: 'Line Detail Snapshot', width: 28 },
+  { field: 'bankName', header: 'Bank Name', width: 22 },
+  { field: 'bankAccountName', header: 'Account Name', width: 24 },
+  { field: 'bankAccountNo', header: 'Account No', isTextIdentifier: true, width: 24 },
+  { field: 'swiftCode', header: 'SWIFT Code', isTextIdentifier: true, width: 16 },
+  { field: 'paymentTerms', header: 'Payment Terms', width: 18 },
+  { field: 'createdAt', header: 'Issued At', width: 20 },
+];
+
+const ITEM_COLUMNS_ZH: readonly ExportColumnSpec[] = [
   { field: 'billNo', header: '账单编号', isTextIdentifier: true, width: 22 },
   { field: 'period', header: '账期', width: 12 },
   { field: 'customerCode', header: '客户编码', width: 16 },
@@ -58,7 +83,21 @@ const ITEM_COLUMNS: readonly ExportColumnSpec[] = [
   { field: 'isProvisional', header: '待确认', width: 10 },
 ];
 
-const DETAIL_COLUMNS: readonly ExportColumnSpec[] = [
+const ITEM_COLUMNS_EN: readonly ExportColumnSpec[] = [
+  { field: 'billNo', header: 'Invoice No', isTextIdentifier: true, width: 22 },
+  { field: 'period', header: 'Period', width: 12 },
+  { field: 'customerCode', header: 'Customer Code', width: 16 },
+  { field: 'currency', header: 'Currency', width: 10 },
+  { field: 'kind', header: 'Category', width: 14 },
+  { field: 'feeType', header: 'Fee Code', width: 22 },
+  { field: 'description', header: 'Description', width: 40 },
+  { field: 'qty', header: 'Qty', width: 12 },
+  { field: 'unitPrice', header: 'Unit Rate', width: 14 },
+  { field: 'totalAmount', header: 'Subtotal', width: 14 },
+  { field: 'isProvisional', header: 'Provisional', width: 12 },
+];
+
+const DETAIL_COLUMNS_ZH: readonly ExportColumnSpec[] = [
   { field: 'billNo', header: '账单编号', isTextIdentifier: true, width: 22 },
   { field: 'period', header: '账期', width: 12 },
   { field: 'sourceType', header: '来源类型', width: 22 },
@@ -77,18 +116,94 @@ const DETAIL_COLUMNS: readonly ExportColumnSpec[] = [
   { field: 'warehouseCode', header: '仓库代码', width: 14 },
 ];
 
-const STATUS_LABEL: Record<string, string> = {
+const DETAIL_COLUMNS_EN: readonly ExportColumnSpec[] = [
+  { field: 'billNo', header: 'Invoice No', isTextIdentifier: true, width: 22 },
+  { field: 'period', header: 'Period', width: 12 },
+  { field: 'sourceType', header: 'Source Type', width: 22 },
+  { field: 'sourceNo', header: 'Reference No', isTextIdentifier: true, width: 24 },
+  { field: 'feeType', header: 'Fee Code', width: 22 },
+  { field: 'kind', header: 'Category', width: 12 },
+  { field: 'description', header: 'Description', width: 36 },
+  { field: 'eventDate', header: 'Event Date', width: 20 },
+  { field: 'quantity', header: 'Qty', width: 14 },
+  { field: 'unit', header: 'Unit', width: 10 },
+  { field: 'unitPrice', header: 'Unit Rate', width: 14 },
+  { field: 'amount', header: 'Amount', width: 14 },
+  { field: 'currency', header: 'Currency', width: 10 },
+  { field: 'trackingNo', header: 'Tracking No', isTextIdentifier: true, width: 24 },
+  { field: 'carrier', header: 'Carrier', width: 16 },
+  { field: 'warehouseCode', header: 'Warehouse', width: 14 },
+];
+
+type InvoiceLocale = 'en-US' | 'zh-CN';
+
+const STATUS_LABEL_ZH: Record<string, string> = {
   unpaid: '未付款 / Unpaid',
   partially_paid: '部分已付 / Partially Paid',
   paid: '已结清 / Paid',
 };
 
-const KIND_LABEL: Record<string, string> = {
+const STATUS_LABEL_EN: Record<string, string> = {
+  unpaid: 'Unpaid',
+  partially_paid: 'Partially Paid',
+  paid: 'Paid',
+};
+
+const KIND_LABEL_ZH: Record<string, string> = {
   BASE: '基础费 / BASE',
   SURCHARGE: '附加费 / SURCHARGE',
   TAX: '税费 / TAX',
   UNPRICED: '待核价 / UNPRICED',
 };
+
+const KIND_LABEL_EN: Record<string, string> = {
+  BASE: 'BASE',
+  SURCHARGE: 'SURCHARGE',
+  TAX: 'TAX',
+  UNPRICED: 'UNPRICED',
+};
+
+const FEE_DESC_EN: Record<string, string> = {
+  OUTBOUND_HANDLING: 'Outbound Pick & Pack Handling',
+  OUTBOUND_EXTRA_ITEM: 'Additional Item Picking Fee',
+  INBOUND_HANDLING: 'Inbound Receiving & Putaway Handling',
+  UNLOAD_20GP: '20GP Container Floor Devanning',
+  UNLOAD_40HQ: '40HQ Container Floor Devanning',
+  UNLOAD_45HQ: '45HQ Container Floor Devanning',
+  UNLOAD_CONTAINER_PALLET: 'Palletized Container Unloading',
+  INBOUND_PALLET: 'Inbound Pallet Receiving Fee',
+  INBOUND_CARTON: 'Inbound Carton Receiving Fee',
+  CONTAINER_SKU_MIX: 'Mixed-SKU Container Sorting Surcharge',
+  STORAGE_FEE: 'Daily Warehouse Storage Fee',
+  FREIGHT_FEE: 'Last-Mile Carrier Shipping Freight',
+  FUEL_SURCHARGE: 'Carrier Fuel Surcharge',
+  ODA_SURCHARGE: 'Out-of-Delivery-Area (ODA) Surcharge',
+  PLATFORM_LABEL_PRINT_FEE: 'Semi-Managed Platform Label Handling',
+  PACKAGING_FEE: 'Packaging Material Consumption',
+  VAS_FEE: 'Value-Added Service (VAS)',
+  FBA_HANDLING: 'FBA Prep & Fulfillment Handling',
+  TRANSIT_HANDLING: 'Cross-Dock Transit Handling',
+  PICKUP_FEE: 'Pickup & Drayage Fee',
+  RETURN_HANDLING: 'RMA Return Inspection & Restocking',
+  MIN_MONTHLY_SHORTFALL: 'Minimum Monthly Charge Shortfall',
+  CARRIER_CLAWBACK: 'Carrier Audit Adjustment / Clawback',
+  MANUAL_CHARGE: 'Manual Billing Adjustment',
+};
+
+function localizedFeeDescription(feeType: string, rawDesc: string | null, locale: InvoiceLocale): string {
+  if (locale === 'zh-CN') return rawDesc || feeType;
+  if (rawDesc && !/[\u4e00-\u9fff]/.test(rawDesc)) return rawDesc;
+  return FEE_DESC_EN[feeType] ?? feeType.replace(/_/g, ' ');
+}
+
+function resolveLocaleForBill(
+  customerLocale: string | null | undefined,
+  overrideLocale?: unknown,
+): InvoiceLocale {
+  if (overrideLocale === 'en-US' || overrideLocale === 'zh-CN') return overrideLocale;
+  if (customerLocale === 'en-US') return 'en-US';
+  return 'zh-CN';
+}
 
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -193,7 +308,9 @@ export class BillExportHandler implements ExportHandler {
         where,
         orderBy: [{ period: 'desc' }, { billNo: 'desc' }],
         include: {
-          customer: { select: { code: true, name: true, email: true, billingCurrency: true } },
+          customer: {
+            select: { code: true, name: true, email: true, billingCurrency: true, invoiceLocale: true },
+          },
           items: { orderBy: [{ kind: 'asc' }, { feeType: 'asc' }] },
         },
       }),
@@ -224,6 +341,8 @@ export class BillExportHandler implements ExportHandler {
       ? `bill-${single.billNo}-${single.period}.${ext}`
       : `bills-export.${ext}`;
 
+    const overrideLocale = (payload.filters as Record<string, unknown> | undefined)?.locale;
+
     if (format === 'PDF') {
       if (bills.length > MAX_PDF_BILLS) {
         throw new BadRequestException(
@@ -237,6 +356,7 @@ export class BillExportHandler implements ExportHandler {
         branding,
         ctx.timezone,
         targetFilePath,
+        overrideLocale,
       );
       await onProgress(bills.length);
       return {
@@ -255,6 +375,7 @@ export class BillExportHandler implements ExportHandler {
       ctx.timezone,
       targetFilePath,
       onProgress,
+      overrideLocale,
     );
     return {
       fileName,
@@ -280,7 +401,7 @@ export class BillExportHandler implements ExportHandler {
       taxRegistrationNo: string | null;
       warnings: unknown;
       createdAt: Date;
-      customer: { code: string; name: string };
+      customer: { code: string; name: string; invoiceLocale?: string | null };
       items: Array<{
         kind: string | null;
         feeType: string;
@@ -305,13 +426,26 @@ export class BillExportHandler implements ExportHandler {
     timeZone: string,
     targetFilePath: string,
     onProgress: (processedRows: number) => Promise<void>,
+    overrideLocale?: unknown,
   ): Promise<{ rowCount: number; sizeBytes: number }> {
     const writer = new StreamingXlsxWriter(targetFilePath);
     let processed = 0;
+    const workbookLocale: InvoiceLocale =
+      overrideLocale === 'en-US' || overrideLocale === 'zh-CN'
+        ? overrideLocale
+        : bills.length > 0 && bills.every((b) => b.customer.invoiceLocale === 'en-US')
+          ? 'en-US'
+          : 'zh-CN';
+    const isEn = workbookLocale === 'en-US';
+    const statusMap = isEn ? STATUS_LABEL_EN : STATUS_LABEL_ZH;
+    const kindMap = isEn ? KIND_LABEL_EN : KIND_LABEL_ZH;
 
     try {
       // Sheet 1: Invoice Summary
-      const summarySheet = writer.addSheet('账单总览', SUMMARY_COLUMNS);
+      const summarySheet = writer.addSheet(
+        isEn ? 'Invoice Summary' : '账单总览',
+        isEn ? SUMMARY_COLUMNS_EN : SUMMARY_COLUMNS_ZH,
+      );
       for (const b of bills) {
         const amt = round2(Number(b.amount));
         const paid = round2(Number(b.paidAmount ?? 0));
@@ -325,8 +459,14 @@ export class BillExportHandler implements ExportHandler {
           customerName: b.customer.name,
           period: b.period,
           currency: b.currency || 'CAD',
-          status: STATUS_LABEL[b.status] ?? b.status,
-          isProvisional: b.isProvisional ? 'PROVISIONAL / 暂估待确认' : 'FINAL / 已终结',
+          status: statusMap[b.status] ?? b.status,
+          isProvisional: b.isProvisional
+            ? isEn
+              ? 'PROVISIONAL'
+              : 'PROVISIONAL / 暂估待确认'
+            : isEn
+              ? 'FINAL'
+              : 'FINAL / 已终结',
           amount: amt,
           paidAmount: paid,
           unpaidAmount: unpaid,
@@ -334,11 +474,15 @@ export class BillExportHandler implements ExportHandler {
           paidAt: formatExportTimestamp(b.paidAt, timeZone),
           finalizedAt: formatExportTimestamp(b.finalizedAt, timeZone),
           taxRegistrationNo: b.taxRegistrationNo ?? '',
-          warnings: warnings.join('；'),
+          warnings: warnings.join(isEn ? '; ' : '；'),
           detailNote:
             dc > 0
-              ? `已留存 ${dc} 条逐笔明细`
-              : '历史账单：无逐笔源明细快照 (Legacy bill)',
+              ? isEn
+                ? `${dc} event line(s) snapshotted`
+                : `已留存 ${dc} 条逐笔明细`
+              : isEn
+                ? 'Legacy bill: per-event breakdown unavailable'
+                : '历史账单：无逐笔源明细快照 (Legacy bill)',
           bankName: template?.bankAccount?.bankName ?? '',
           bankAccountName: template?.bankAccount?.accountName ?? '',
           bankAccountNo: template?.bankAccount?.accountNo ?? '',
@@ -352,7 +496,10 @@ export class BillExportHandler implements ExportHandler {
       await onProgress(processed);
 
       // Sheet 2: Line Summary (BillItem)
-      const itemSheet = writer.addSheet('费用汇总', ITEM_COLUMNS);
+      const itemSheet = writer.addSheet(
+        isEn ? 'Fee Summary' : '费用汇总',
+        isEn ? ITEM_COLUMNS_EN : ITEM_COLUMNS_ZH,
+      );
       for (const b of bills) {
         const currency = b.currency || 'CAD';
         for (const item of b.items) {
@@ -361,13 +508,13 @@ export class BillExportHandler implements ExportHandler {
             period: b.period,
             customerCode: b.customer.code,
             currency,
-            kind: KIND_LABEL[item.kind ?? 'BASE'] ?? (item.kind ?? 'BASE'),
+            kind: kindMap[item.kind ?? 'BASE'] ?? (item.kind ?? 'BASE'),
             feeType: item.feeType,
-            description: item.description ?? '',
+            description: localizedFeeDescription(item.feeType, item.description, workbookLocale),
             qty: Number(item.qty),
             unitPrice: Number(item.unitPrice),
             totalAmount: round2(Number(item.totalAmount)),
-            isProvisional: item.isProvisional ? '是' : '否',
+            isProvisional: item.isProvisional ? (isEn ? 'Yes' : '是') : isEn ? 'No' : '否',
           });
         }
       }
@@ -377,7 +524,10 @@ export class BillExportHandler implements ExportHandler {
       // Spec §2.2 Legacy Bill Rule: NEVER fabricate Sheet 3 from OutboundOrder.fee.
       if (totalDetailCount > 0) {
         const billMetaMap = new Map(bills.map((b) => [b.id, { billNo: b.billNo, period: b.period }]));
-        const detailSheet = writer.addSheet('逐笔源明细', DETAIL_COLUMNS);
+        const detailSheet = writer.addSheet(
+          isEn ? 'Event Line Details' : '逐笔源明细',
+          isEn ? DETAIL_COLUMNS_EN : DETAIL_COLUMNS_ZH,
+        );
         let cursorId: string | undefined;
         let detailRows = 0;
 
@@ -401,8 +551,8 @@ export class BillExportHandler implements ExportHandler {
               sourceType: d.sourceType,
               sourceNo: d.sourceNo ?? d.sourceId,
               feeType: d.feeType,
-              kind: KIND_LABEL[d.kind] ?? d.kind,
-              description: d.description ?? '',
+              kind: kindMap[d.kind] ?? d.kind,
+              description: localizedFeeDescription(d.feeType, d.description, workbookLocale),
               eventDate: formatExportTimestamp(d.eventDate, timeZone),
               quantity: d.quantity !== null && d.quantity !== undefined ? Number(d.quantity) : '',
               unit: d.unit ?? '',
@@ -449,7 +599,7 @@ export class BillExportHandler implements ExportHandler {
       taxRegistrationNo: string | null;
       warnings: unknown;
       createdAt: Date;
-      customer: { code: string; name: string; email: string | null };
+      customer: { code: string; name: string; email: string | null; invoiceLocale?: string | null };
       items: Array<{
         kind: string | null;
         feeType: string;
@@ -481,6 +631,7 @@ export class BillExportHandler implements ExportHandler {
     } | null,
     timeZone: string,
     targetFilePath: string,
+    overrideLocale?: unknown,
   ): Promise<number> {
     const doc = new PDFDocument({ size: 'A4', margin: 40, bufferPages: true });
     const stream = fs.createWriteStream(targetFilePath);
@@ -497,17 +648,14 @@ export class BillExportHandler implements ExportHandler {
       applyCjkFont(doc);
 
       const brandName = branding?.brandName || 'Cherry WMS';
-      const headerTitle = template?.headerTitle || 'Monthly Logistics Statement / 月度物流对账单';
       const paymentTerms = template?.paymentTerms || 'Net 15 Days';
-      const footerNote =
-        template?.footerNote || branding?.invoiceFooter || 'Thank you for partnering with Cherry Logistics.';
 
-      const drawWatermark = () => {
+      const drawWatermark = (isEn: boolean) => {
         doc.save();
         doc.fillColor('#DC2626').fillOpacity(0.14);
         doc.fontSize(44);
         doc.rotate(-35, { origin: [297, 421] });
-        doc.text('PROVISIONAL / 暂估账单', 60, 390, { width: 480, align: 'center' });
+        doc.text(isEn ? 'PROVISIONAL INVOICE' : 'PROVISIONAL / 暂估账单', 60, 390, { width: 480, align: 'center' });
         doc.restore();
         doc.fillColor('#111827').fillOpacity(1);
       };
@@ -515,6 +663,16 @@ export class BillExportHandler implements ExportHandler {
       for (let idx = 0; idx < bills.length; idx++) {
         const bill = bills[idx];
         if (idx > 0) doc.addPage();
+
+        const billLocale = resolveLocaleForBill(bill.customer.invoiceLocale, overrideLocale);
+        const isEn = billLocale === 'en-US';
+        const statusMap = isEn ? STATUS_LABEL_EN : STATUS_LABEL_ZH;
+        const headerTitle = isEn
+          ? 'Commercial Fulfillment Statement'
+          : template?.headerTitle || 'Monthly Logistics Statement / 月度物流对账单';
+        const footerNote = isEn
+          ? branding?.invoiceFooter || 'Thank you for partnering with Cherry Logistics.'
+          : template?.footerNote || branding?.invoiceFooter || 'Thank you for partnering with Cherry Logistics.';
 
         const currency = (bill.currency || 'CAD').toUpperCase();
         const total = round2(Number(bill.amount));
@@ -524,7 +682,7 @@ export class BillExportHandler implements ExportHandler {
         const detailCount = detailCountMap.get(bill.id) ?? 0;
 
         if (bill.isProvisional) {
-          drawWatermark();
+          drawWatermark(isEn);
         }
 
         // Top Header
@@ -532,10 +690,10 @@ export class BillExportHandler implements ExportHandler {
         doc.fillColor('#374151').fontSize(11).text(headerTitle, 40, 64);
 
         doc.fillColor('#111827').fontSize(10);
-        doc.text(`账单编号 / Bill No: ${bill.billNo}`, 320, 40, { width: 235, align: 'right' });
-        doc.text(`账期 / Period: ${bill.period}`, 320, 56, { width: 235, align: 'right' });
-        doc.text(`币种 / Currency: ${currency}`, 320, 72, { width: 235, align: 'right' });
-        doc.text(`状态 / Status: ${STATUS_LABEL[bill.status] ?? bill.status}`, 320, 88, {
+        doc.text(`${isEn ? 'Invoice No' : '账单编号 / Bill No'}: ${bill.billNo}`, 320, 40, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Period' : '账期 / Period'}: ${bill.period}`, 320, 56, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Currency' : '币种 / Currency'}: ${currency}`, 320, 72, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Status' : '状态 / Status'}: ${statusMap[bill.status] ?? bill.status}`, 320, 88, {
           width: 235,
           align: 'right',
         });
@@ -545,21 +703,27 @@ export class BillExportHandler implements ExportHandler {
         // Customer & Billing Meta
         let y = 120;
         doc.fillColor('#111827').fontSize(10);
-        doc.text(`客户名称 / Customer: ${bill.customer.name} (${bill.customer.code})`, 40, y);
-        doc.text(`付款条款 / Terms: ${paymentTerms}`, 320, y, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Bill To' : '客户名称 / Customer'}: ${bill.customer.name} (${bill.customer.code})`, 40, y);
+        doc.text(`${isEn ? 'Terms' : '付款条款 / Terms'}: ${paymentTerms}`, 320, y, { width: 235, align: 'right' });
         y += 16;
-        doc.text(`生成时间 / Issued: ${formatExportTimestamp(bill.createdAt, timeZone)}`, 40, y);
-        doc.text(`到期日 / Due Date: ${formatExportTimestamp(bill.dueDate, timeZone) || '-'}`, 320, y, {
+        doc.text(`${isEn ? 'Issued' : '生成时间 / Issued'}: ${formatExportTimestamp(bill.createdAt, timeZone)}`, 40, y);
+        doc.text(`${isEn ? 'Due Date' : '到期日 / Due Date'}: ${formatExportTimestamp(bill.dueDate, timeZone) || '-'}`, 320, y, {
           width: 235,
           align: 'right',
         });
         y += 16;
         if (bill.taxRegistrationNo) {
-          doc.text(`税号 / Tax Reg No: ${bill.taxRegistrationNo}`, 40, y);
+          doc.text(`${isEn ? 'Tax Reg No' : '税号 / Tax Reg No'}: ${bill.taxRegistrationNo}`, 40, y);
           y += 16;
         }
         if (bill.isProvisional) {
-          doc.fillColor('#B91C1C').text('※ 暂估账单（PROVISIONAL）：含待确认项目，以正式 finalize 后金额为准。', 40, y);
+          doc.fillColor('#B91C1C').text(
+            isEn
+              ? '* PROVISIONAL STATEMENT: Contains unconfirmed items. Final amounts are subject to invoice finalization.'
+              : '※ 暂估账单（PROVISIONAL）：含待确认项目，以正式 finalize 后金额为准。',
+            40,
+            y,
+          );
           doc.fillColor('#111827');
           y += 18;
         }
@@ -568,26 +732,33 @@ export class BillExportHandler implements ExportHandler {
         y += 8;
         doc.rect(40, y, 515, 22).fill('#F1F5F9');
         doc.fillColor('#0F172A').fontSize(9);
-        doc.text('类别', 46, y + 6, { width: 55 });
-        doc.text('费项代码', 104, y + 6, { width: 100 });
-        doc.text('说明 / Description', 208, y + 6, { width: 165 });
-        doc.text('数量', 378, y + 6, { width: 45, align: 'right' });
-        doc.text('均价', 428, y + 6, { width: 55, align: 'right' });
-        doc.text(`金额(${currency})`, 488, y + 6, { width: 62, align: 'right' });
+        doc.text(isEn ? 'Category' : '类别', 46, y + 6, { width: 55 });
+        doc.text(isEn ? 'Fee Code' : '费项代码', 104, y + 6, { width: 100 });
+        doc.text(isEn ? 'Description' : '说明 / Description', 208, y + 6, { width: 165 });
+        doc.text(isEn ? 'Qty' : '数量', 378, y + 6, { width: 45, align: 'right' });
+        doc.text(isEn ? 'Rate' : '均价', 428, y + 6, { width: 55, align: 'right' });
+        doc.text(isEn ? `Amount (${currency})` : `金额(${currency})`, 488, y + 6, { width: 62, align: 'right' });
         y += 26;
 
         doc.fillColor('#111827').fontSize(8.5);
         if (bill.items.length === 0) {
-          doc.text(`本期无计费项目 / No billable items (${formatMoney(0, currency)})`, 46, y, { width: 500 });
+          doc.text(
+            isEn
+              ? `No billable charges for this period (${formatMoney(0, currency)})`
+              : `本期无计费项目 / No billable items (${formatMoney(0, currency)})`,
+            46,
+            y,
+            { width: 500 },
+          );
           y += 20;
         } else {
           for (const item of bill.items) {
             if (y > 700) {
               doc.addPage();
-              if (bill.isProvisional) drawWatermark();
+              if (bill.isProvisional) drawWatermark(isEn);
               y = 48;
             }
-            const desc = item.description || item.feeType;
+            const desc = localizedFeeDescription(item.feeType, item.description, billLocale);
             const descHeight = Math.max(16, doc.heightOfString(desc, { width: 165 }) + 4);
             doc.text(item.kind ?? 'BASE', 46, y, { width: 55 });
             doc.text(item.feeType, 104, y, { width: 100 });
@@ -604,16 +775,16 @@ export class BillExportHandler implements ExportHandler {
         y += 10;
         if (y > 680) {
           doc.addPage();
-          if (bill.isProvisional) drawWatermark();
+          if (bill.isProvisional) drawWatermark(isEn);
           y = 48;
         }
         doc.fillColor('#0F172A').fontSize(10);
-        doc.text(`账单总额 / Total: ${formatMoney(total, currency)}`, 320, y, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Total' : '账单总额 / Total'}: ${formatMoney(total, currency)}`, 320, y, { width: 235, align: 'right' });
         y += 16;
-        doc.text(`已付金额 / Paid: ${formatMoney(paid, currency)}`, 320, y, { width: 235, align: 'right' });
+        doc.text(`${isEn ? 'Paid' : '已付金额 / Paid'}: ${formatMoney(paid, currency)}`, 320, y, { width: 235, align: 'right' });
         y += 16;
         doc.fillColor(unpaid > 0 ? '#B91C1C' : '#047857').text(
-          `待付余额 / Balance Due: ${formatMoney(unpaid, currency)}`,
+          `${isEn ? 'Balance Due' : '待付余额 / Balance Due'}: ${formatMoney(unpaid, currency)}`,
           320,
           y,
           { width: 235, align: 'right' },
@@ -625,10 +796,10 @@ export class BillExportHandler implements ExportHandler {
         if (warnings.length > 0) {
           if (y > 680) {
             doc.addPage();
-            if (bill.isProvisional) drawWatermark();
+            if (bill.isProvisional) drawWatermark(isEn);
             y = 48;
           }
-          doc.fillColor('#92400E').fontSize(9).text('账单提示与说明 / Warnings:', 40, y);
+          doc.fillColor('#92400E').fontSize(9).text(isEn ? 'Statement Notes & Warnings:' : '账单提示与说明 / Warnings:', 40, y);
           y += 14;
           doc.fontSize(8.5);
           for (const w of warnings) {
@@ -644,14 +815,18 @@ export class BillExportHandler implements ExportHandler {
         doc.fillColor('#475569').fontSize(8.5);
         if (detailCount > 0) {
           doc.text(
-            `源明细说明：本账单已留存 ${detailCount} 条逐笔计费明细（如需完整单号明细请导出 XLSX 对账单）。`,
+            isEn
+              ? `Line Detail Snapshot: ${detailCount} billable event record(s) attached (export XLSX for full per-order breakdown).`
+              : `源明细说明：本账单已留存 ${detailCount} 条逐笔计费明细（如需完整单号明细请导出 XLSX 对账单）。`,
             40,
             y,
             { width: 515 },
           );
         } else {
           doc.text(
-            '源明细说明：历史账单未保存逐笔源明细快照（Legacy bill: per-event breakdown unavailable）。',
+            isEn
+              ? 'Line Detail Snapshot: Legacy bill — per-event breakdown unavailable.'
+              : '源明细说明：历史账单未保存逐笔源明细快照（Legacy bill: per-event breakdown unavailable）。',
             40,
             y,
             { width: 515 },
@@ -663,19 +838,19 @@ export class BillExportHandler implements ExportHandler {
         if (template?.bankAccount) {
           if (y > 700) {
             doc.addPage();
-            if (bill.isProvisional) drawWatermark();
+            if (bill.isProvisional) drawWatermark(isEn);
             y = 48;
           }
           const ba = template.bankAccount;
-          doc.fillColor('#0F172A').fontSize(9).text('收款账户信息 / Remittance Instructions:', 40, y);
+          doc.fillColor('#0F172A').fontSize(9).text(isEn ? 'Remittance Instructions:' : '收款账户信息 / Remittance Instructions:', 40, y);
           y += 14;
           doc.fillColor('#334155').fontSize(8.5);
-          doc.text(`银行 / Bank: ${ba.bankName} (${ba.currencyCode})`, 44, y);
+          doc.text(`${isEn ? 'Bank' : '银行 / Bank'}: ${ba.bankName} (${ba.currencyCode})`, 44, y);
           y += 13;
-          doc.text(`户名 / Account Name: ${ba.accountName}`, 44, y);
+          doc.text(`${isEn ? 'Account Name' : '户名 / Account Name'}: ${ba.accountName}`, 44, y);
           y += 13;
           doc.text(
-            `账号 / Account No: ${ba.accountNo}${ba.swiftCode ? `   SWIFT: ${ba.swiftCode}` : ''}${ba.routingNo ? `   Routing: ${ba.routingNo}` : ''}`,
+            `${isEn ? 'Account No' : '账号 / Account No'}: ${ba.accountNo}${ba.swiftCode ? `   SWIFT: ${ba.swiftCode}` : ''}${ba.routingNo ? `   Routing: ${ba.routingNo}` : ''}`,
             44,
             y,
           );

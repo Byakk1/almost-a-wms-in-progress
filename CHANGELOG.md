@@ -27,11 +27,15 @@ All notable changes to **Cherry WMS** are documented in this file. This project 
   - Treated `OrderLabel.source === 'PLATFORM_PROVIDED'` as freight/fuel/ODA-exempt in `OutboundOrdersService.estimateOrderFreeze()` and `BillsService` with optional `PLATFORM_LABEL_PRINT_FEE` (`EXTRA` rate card), plus strict pre-ship `trackingNo` match guard.
   - Added 4 OpenERP endpoints (`GET /open/erp/orders/:refOrId`, `POST /open/erp/orders/:refOrId/platform-label`, `POST /open/erp/receiving-orders`, `POST /open/erp/returns`) and `platformChannel` / `shipByDeadlineAt` SLA countdown & urgent filter.
 - **PRD-307 (Empty Pick-Bin Replenishment, Putaway Strategies & Wave Automation):**
-  - Added `Location.dedicatedCustomerId` / `dedicatedProductId` to close the empty pick-bin replenishment dead zone, atomic `STORAGE` `frozenQty` hard-reservation on replenishment tasks (`reservedInventoryId` / `reservedQty`), and 15-minute `replenishment.scan` scheduled job.
-  - Added `PutawayRule.strategy` (`EMPTY_BY_ZONE` | `CONSOLIDATE_SAME_SKU_LOT` | `DIRECT_TO_PICK`) and `WaveTemplate` CRUD + 10-minute `wave.auto_dispatch` scheduled job.
-- **PRD-309 (Stock-Count Batch Approval, Practical SoD & Scoped Serials):**
+  - Added `Location.dedicatedCustomerId` / `dedicatedProductId` to close the empty pick-bin replenishment dead zone, atomic `STORAGE` `frozenQty` hard-reservation on replenishment tasks (`reservedInventoryId` / `reservedQty`), wave-release shortfall urgent replenishment (`URGENT_WAVE_SHORTFALL`), and 15-minute `replenishment.scan` scheduled job.
+  - Added `PutawayRule.strategy` (`EMPTY_BY_ZONE` | `CONSOLIDATE_SAME_SKU_LOT` | `DIRECT_TO_PICK`), `WaveTemplate` CRUD + UI Drawer + 10-minute timezone-aware cron `wave.auto_dispatch`, and S7 Pack-by-SKU `Auto-Print Label` (Scan-SKU-to-Print).
+- **PRD-308 (EN-First / ZH Bilingual UI & Commercial Invoices):**
+  - Added `Customer.invoiceLocale` (`en-US` | `zh-CN`, default `en-US`) driving native English/Chinese PDF & XLSX commercial invoice exports with translated fee descriptions.
+  - Cleaned leftover bare Chinese UI strings across frontend pages into `tr(en, zh)` and added CI guard Rule 25 (`frontend-pages-bilingual-i18n`) in `scripts/check-repo-policy.mjs`.
+- **PRD-309 (Stock-Count Batch Approval, Practical SoD, Scoped Serials & PDA Offline Expansion):**
   - Replaced N+1 `StockCount` approval loop with single `groupBy`, batched zero-variance approvals and unfreezes, and enforced practical SoD on `StockCount` & `RateCard` approvals (blocking non-`SUPER_ADMIN` self-approval, auditing `SUPER_ADMIN` overrides with `sodOverride: true`).
   - Scoped `ProductSerial` uniqueness to `(customerId, productId, serialNo)` for multi-shipper isolation.
+  - Extended PDA 2.0 IndexedDB Outbox with offline `RECEIVE` (dock receiving by `receivingNo` or ID) and `STOCK_COUNT` (`POST /stock-counts/:id/pda-blind-count`, strictly hiding book `snapshotQty`).
 - **Open-Source Governance Kit:** Added `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CLA.md`, `CHANGELOG.md`, and GitHub Issue/PR templates.
 
 ## [0.2.0] - 2026-12-20

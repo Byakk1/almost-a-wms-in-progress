@@ -35,6 +35,7 @@ type CustomerApiRow = {
   enforcePrepaidHold: boolean;
   minMonthlyCharge: number | null;
   freeStorageDays: number | null;
+  invoiceLocale: 'en-US' | 'zh-CN';
   createdAt: string;
 };
 
@@ -110,6 +111,7 @@ export class CustomersService {
     enforcePrepaidHold?: boolean;
     minMonthlyCharge?: number | null;
     freeStorageDays?: number | null;
+    invoiceLocale?: 'en-US' | 'zh-CN';
     salesOwnerId?: string;
     departmentId?: string;
   }) {
@@ -136,6 +138,7 @@ export class CustomersService {
             body.freeStorageDays !== undefined && body.freeStorageDays !== null && Number(body.freeStorageDays) >= 0
               ? Math.trunc(Number(body.freeStorageDays))
               : null,
+          invoiceLocale: body.invoiceLocale === 'zh-CN' ? 'zh-CN' : 'en-US',
           salesOwnerId: body.salesOwnerId || null,
           departmentId: body.departmentId || null,
           balance: 0,
@@ -192,6 +195,7 @@ export class CustomersService {
       enforcePrepaidHold: boolean;
       minMonthlyCharge: number | null;
       freeStorageDays: number | null;
+      invoiceLocale: 'en-US' | 'zh-CN';
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,
@@ -235,6 +239,9 @@ export class CustomersService {
                     ? Math.trunc(Number(body.freeStorageDays))
                     : null,
               }
+            : {}),
+          ...(body.invoiceLocale !== undefined
+            ? { invoiceLocale: body.invoiceLocale === 'zh-CN' ? 'zh-CN' : 'en-US' }
             : {}),
           ...(body.salesOwnerId !== undefined ? { salesOwnerId: body.salesOwnerId || null } : {}),
           ...(body.departmentId !== undefined ? { departmentId: body.departmentId || null } : {}),
@@ -345,6 +352,7 @@ export class CustomersService {
       enforcePrepaidHold?: boolean;
       minMonthlyCharge?: unknown;
       freeStorageDays?: number | null;
+      invoiceLocale?: string | null;
       createdAt: Date;
     },
     level?: 'NORMAL' | 'VIP' | 'VVIP',
@@ -378,6 +386,7 @@ export class CustomersService {
           ? Number(row.minMonthlyCharge)
           : null,
       freeStorageDays: row.freeStorageDays ?? null,
+      invoiceLocale: row.invoiceLocale === 'zh-CN' ? 'zh-CN' : 'en-US',
       createdAt: this.formatDate(row.createdAt),
     };
   }

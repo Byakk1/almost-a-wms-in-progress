@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Input, InputNumber, Table, Tag } from 'antd';
+import { Button, Input, InputNumber, Switch, Table, Tag } from 'antd';
+import { PrinterOutlined } from '@ant-design/icons';
 import { FloorShell, playScanTone } from './FloorShell';
 import { V4Card, V4StatusPill } from '../../components/v4';
 import { useI18n } from '../../i18n';
@@ -21,15 +22,101 @@ interface SkuQueueItem {
   unitWeightKg: number;
 }
 
+const AUTO_PRINT_KEY = 'cherry_s7_autoprint_v1';
+
 const PackBySkuStation: React.FC = () => {
   const { tr } = useI18n();
   const [scanCode, setScanCode] = useState('');
   const [weightOverride, setWeightOverride] = useState<number | null>(null);
+  const [autoPrint, setAutoPrint] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_PRINT_KEY) !== 'off';
+    } catch {
+      return true;
+    }
+  });
   const [queue, setQueue] = useState<SkuQueueItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [packing, setPacking] = useState(false);
-  const [lastPacked, setLastPacked] = useState<{ orderNo: string; sku: string; qty: number } | null>(null);
+  const [printingLabel, setPrintingLabel] = useState(false);
+  const [lastPacked, setLastPacked] = useState<{
+    orderId: string;
+    orderNo: string;
+    sku: string;
+    qty: number;
+    printStatus?: string;
+    zplPayload?: string;
+  } | null>(null);
   const inputRef = useRef<any>(null);
+
+  const toggleAutoPrint = (checked: boolean) => {
+    setAutoPrint(checked);
+    try {
+      localStorage.setItem(AUTO_PRINT_KEY, checked ? 'on' : 'off');
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const triggerLabelPrint = useCallback(
+    async (orderId: string, orderNo: string, isReprint = false) => {
+      setPrintingLabel(true);
+      try {
+        const printRes: any = await request.post('/printing/execute', {
+          docType: 'SHIPPING_LABEL',
+          entityId: orderId,
+          format: 'PDF',
+          ...(isReprint ? { reason: 'S7 Pack-by-SKU quick reprint' } : {}),
+        });
+        const p = printRes?.data;
+        const fmt = String(p?.format ?? '').toUpperCase();
+        const payload = String(p?.payload ?? '');
+
+        if (fmt === 'PDF' && payload) {
+          const bytes = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
+          const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+          const win = window.open(url, '_blank', 'noopener,noreferrer');
+          if (!win) {
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${orderNo}-label.pdf`;
+            a.click();
+          }
+          setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          return { printStatus: tr('PDF label opened for print', 'PDF 面单已触发打印') };
+        }
+        if (fmt === 'HTML' && payload) {
+          const iframe = document.createElement('iframe');
+          iframe.style.position = 'fixed';
+          iframe.style.right = '0';
+          iframe.style.bottom = '0';
+          iframe.style.width = '0';
+          iframe.style.height = '0';
+          iframe.style.border = '0';
+          document.body.appendChild(iframe);
+          iframe.contentDocument?.open();
+          iframe.contentDocument?.write(payload);
+          iframe.contentDocument?.close();
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+          setTimeout(() => iframe.remove(), 5000);
+          return { printStatus: tr('Label sent to browser print dialog', '面单已送至打印窗口') };
+        }
+        if (fmt === 'ZPL' && payload) {
+          return {
+            printStatus: tr('ZPL thermal payload ready', 'ZPL 热敏指令已就绪'),
+            zplPayload: payload,
+          };
+        }
+        return { printStatus: tr('Print log recorded', '已记录打印任务') };
+      } catch {
+        return { printStatus: tr('Packed (label print skipped/unavailable)', '已打包（面单打印失败或未上传）') };
+      } finally {
+        setPrintingLabel(false);
+      }
+    },
+    [tr],
+  );
 
   const loadQueue = useCallback(async (sku?: string) => {
     setLoading(true);
@@ -60,11 +147,21 @@ const PackBySkuStation: React.FC = () => {
       });
       const data = res?.data;
       playScanTone('ok');
-      setLastPacked({ orderNo: data.orderNo, sku: data.sku, qty: data.packedQty });
+      let printInfo: { printStatus?: string; zplPayload?: string } = {};
+      if (autoPrint && data?.orderId) {
+        printInfo = await triggerLabelPrint(data.orderId, data.orderNo, false);
+      }
+      setLastPacked({
+        orderId: data.orderId,
+        orderNo: data.orderNo,
+        sku: data.sku,
+        qty: data.packedQty,
+        ...printInfo,
+      });
       message.success(
         tr(
-          `Packed ${data.orderNo} (${data.sku} × ${data.packedQty})`,
-          `已完成单品打包 ${data.orderNo}（${data.sku} × ${data.packedQty}）`,
+          `Packed ${data.orderNo} (${data.sku} × ${data.packedQty})${printInfo.printStatus ? ` · ${printInfo.printStatus}` : ''}`,
+          `已完成单品打包 ${data.orderNo}（${data.sku} × ${data.packedQty}）${printInfo.printStatus ? ` · ${printInfo.printStatus}` : ''}`,
         ),
       );
       setScanCode('');
@@ -80,10 +177,10 @@ const PackBySkuStation: React.FC = () => {
   return (
     <FloorShell
       stationCode="S7"
-      titleEn="Pack by SKU Station"
-      titleZh="按 SKU 打包工位"
-      subtitleEn="Scan a SKU or barcode to immediately pack & complete the next single-SKU order in queue"
-      subtitleZh="专用于爆品单品桌：连续扫描 SKU 或商品条码，自动匹配并一键完成下一单打包"
+      titleEn="Pack by SKU Station (Scan-to-Print)"
+      titleZh="按 SKU 爆款极速打包台"
+      subtitleEn="Scan a SKU or barcode to immediately pack the next single-SKU order and auto-trigger shipping label print"
+      subtitleZh="专用于爆品一单一件桌：扫 1 次 SKU/商品条码自动核销 1 单并联动吐出面单（Scan-SKU-to-Print）"
       badge={<V4StatusPill label={tr(`${queue.length} in queue`, `待打单品 ${queue.length}`)} tone="chart2" />}
     >
       <V4Card>
@@ -108,6 +205,13 @@ const PackBySkuStation: React.FC = () => {
             placeholder={tr('Weight override (kg)', '可选实重(kg)')}
             style={{ width: 170 }}
           />
+          <div className="flex items-center gap-2 rounded-lg border border-v4-border px-3 h-[40px]">
+            <PrinterOutlined className="text-v4-muted" />
+            <span className="text-[12.5px] font-medium text-v4-ink">
+              {tr('Auto-Print Label', '打包后自动打单')}
+            </span>
+            <Switch size="small" checked={autoPrint} onChange={toggleAutoPrint} />
+          </div>
           <button
             type="button"
             onClick={handleScan}
@@ -120,13 +224,40 @@ const PackBySkuStation: React.FC = () => {
 
         {lastPacked && (
           <div
-            className="mt-3 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+            className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
             style={{ backgroundColor: 'var(--status-green-bg)', color: 'var(--status-green)' }}
           >
-            {tr(
-              `Last packed: ${lastPacked.orderNo} — ${lastPacked.sku} × ${lastPacked.qty}`,
-              `最近完单：${lastPacked.orderNo} — ${lastPacked.sku} × ${lastPacked.qty}`,
-            )}
+            <div>
+              {tr(
+                `Last packed: ${lastPacked.orderNo} — ${lastPacked.sku} × ${lastPacked.qty}`,
+                `最近完单：${lastPacked.orderNo} — ${lastPacked.sku} × ${lastPacked.qty}`,
+              )}
+              {lastPacked.printStatus ? ` · ${lastPacked.printStatus}` : ''}
+            </div>
+            <div className="flex items-center gap-2">
+              {lastPacked.zplPayload && (
+                <Button
+                  size="small"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(lastPacked.zplPayload ?? '');
+                    message.success(tr('ZPL copied to clipboard', 'ZPL 指令已复制到剪贴板'));
+                  }}
+                >
+                  {tr('Copy ZPL', '复制 ZPL')}
+                </Button>
+              )}
+              <Button
+                size="small"
+                icon={<PrinterOutlined />}
+                loading={printingLabel}
+                onClick={async () => {
+                  const res = await triggerLabelPrint(lastPacked.orderId, lastPacked.orderNo, true);
+                  setLastPacked((prev) => (prev ? { ...prev, ...res } : prev));
+                }}
+              >
+                {tr('Reprint Label', '补打面单')}
+              </Button>
+            </div>
           </div>
         )}
       </V4Card>

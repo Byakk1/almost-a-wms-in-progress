@@ -139,7 +139,7 @@ const FbaChannelsPage: React.FC = () => {
               <Select options={['TRUCK', 'EXPRESS', 'SEA', 'AIR'].map((v) => ({ value: v, label: v }))} />
             </Form.Item>
           </div>
-          <Form.Item name="name" label={tr('Name', '渠道名称')} rules={[{ required: true }]}><Input placeholder="加拿大 Amazon 卡派专线" /></Form.Item>
+          <Form.Item name="name" label={tr('Name', '渠道名称')} rules={[{ required: true }]}><Input placeholder={tr('Canada Amazon LTL Express', '加拿大 Amazon 卡派专线')} /></Form.Item>
           <div className="grid grid-cols-3 gap-2">
             <Form.Item name="countryScope" label={tr('Countries', '覆盖国家')}><Input /></Form.Item>
             <Form.Item name="carrierName" label={tr('Carrier', '承运商')}><Input /></Form.Item>

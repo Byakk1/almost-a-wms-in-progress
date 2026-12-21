@@ -543,7 +543,7 @@ const LogisticsCarriers: React.FC = () => {
             <Form.Item name="adapterType" label={tr('Adapter', '聚合平台')} rules={[{ required: true }]}>
               <Select
                 options={[
-                  { value: 'SANDBOX', label: 'SANDBOX (离线模拟)' },
+                  { value: 'SANDBOX', label: tr('SANDBOX (Offline Simulator)', 'SANDBOX (离线模拟)') },
                   { value: 'SHIPPO', label: 'SHIPPO (REST v1)' },
                   { value: 'EASYPOST', label: 'EASYPOST (REST v2)' },
                 ]}

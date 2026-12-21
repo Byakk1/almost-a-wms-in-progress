@@ -98,7 +98,7 @@ const DepartmentsPage: React.FC = () => {
             <Input placeholder="SALES_NA" />
           </Form.Item>
           <Form.Item name="name" label={tr('Department Name', '部门名称')} rules={[{ required: true }]}>
-            <Input placeholder="North America Sales / 北美销售部" />
+            <Input placeholder={tr('North America Sales', '北美销售部')} />
           </Form.Item>
           <Form.Item name="parentId" label={tr('Parent Department', '上级部门')}>
             <Select allowClear options={departments.map((d) => ({ value: d.id, label: `${d.code} · ${d.name}` }))} />

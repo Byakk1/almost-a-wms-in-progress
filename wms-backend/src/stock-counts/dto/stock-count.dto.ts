@@ -99,3 +99,22 @@ export class ApproveStockCountDto {
   @IsString()
   remark?: string;
 }
+
+export class PdaBlindCountDto {
+  @IsString({ message: '库位编码不能为空（locationCode）' })
+  @IsNotEmpty({ message: '库位编码不能为空（locationCode）' })
+  locationCode!: string;
+
+  @IsString({ message: '商品 SKU 不能为空（sku）' })
+  @IsNotEmpty({ message: '商品 SKU 不能为空（sku）' })
+  sku!: string;
+
+  @Type(() => Number)
+  @IsInt({ message: '实盘数量必须为非负整数（countedQty）' })
+  @Min(0, { message: '实盘数量不能为负（countedQty）' })
+  countedQty!: number;
+
+  @IsOptional()
+  @IsString()
+  note?: string;
+}

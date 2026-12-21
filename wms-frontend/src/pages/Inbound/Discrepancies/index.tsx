@@ -61,11 +61,11 @@ const STATUS_META: Record<string, { en: string; zh: string; tone: V4Tone }> = {
 };
 
 const DECISION_OPTIONS = [
-  { value: 'ACCEPT_TO_STOCK', label: '转良品入库 (Accept to Stock)' },
-  { value: 'SCRAP', label: '销毁处理 (Scrap)' },
-  { value: 'RETURN_TO_SUPPLIER', label: '退回供应商 (Return to Supplier)' },
-  { value: 'CLAIM_CARRIER', label: '头程索赔 (Claim Carrier)' },
-  { value: 'HOLD', label: '继续暂存挂起 (Hold)' },
+  { value: 'ACCEPT_TO_STOCK', en: 'Accept to Stock', zh: '转良品入库' },
+  { value: 'SCRAP', en: 'Scrap / Dispose', zh: '销毁处理' },
+  { value: 'RETURN_TO_SUPPLIER', en: 'Return to Supplier', zh: '退回供应商' },
+  { value: 'CLAIM_CARRIER', en: 'Claim Carrier', zh: '头程索赔' },
+  { value: 'HOLD', en: 'Keep on Hold', zh: '继续暂存挂起' },
 ];
 
 const fmtAgeHours = (createdAt: string) => {
@@ -494,7 +494,7 @@ const ReceivingDiscrepanciesPage: React.FC = () => {
             label={tr('Final Disposition', '最终处置方案')}
             rules={[{ required: true, message: tr('Select disposition', '请选择处置方案') }]}
           >
-            <Select options={DECISION_OPTIONS} />
+            <Select options={DECISION_OPTIONS.map((o) => ({ value: o.value, label: tr(o.en, o.zh) }))} />
           </Form.Item>
           <Form.Item
             name="billableFee"

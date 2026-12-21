@@ -440,7 +440,7 @@ const VasWorkOrdersPage: React.FC = () => {
                     { direction: 'CONSUME_SOURCE', fromInventoryStatus: 'QUALIFIED', plannedQty: 10 },
                     { direction: 'PRODUCE_TARGET', fromInventoryStatus: 'QUALIFIED', plannedQty: 10 },
                   ],
-                  feeItems: [{ itemCode: 'LABEL_FNSKU', feeName: 'FNSKU 换标贴标费', qty: 10, unitPrice: 0.45, billable: true }],
+                  feeItems: [{ itemCode: 'LABEL_FNSKU', feeName: tr('FNSKU Relabeling Fee', 'FNSKU 换标贴标费'), qty: 10, unitPrice: 0.45, billable: true }],
                 });
                 setCreateOpen(true);
               }}
@@ -629,7 +629,7 @@ const VasWorkOrdersPage: React.FC = () => {
                     </div>
                   </div>
                 ))}
-                <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={() => add({ itemCode: 'LABOR_FEE', feeName: '人工翻新费', qty: 1, unitPrice: 1.0, billable: true })}>
+                <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={() => add({ itemCode: 'LABOR_FEE', feeName: tr('Refurbishment Labor Fee', '人工翻新费'), qty: 1, unitPrice: 1.0, billable: true })}>
                   {tr('Add Fee Item', '添加收费项')}
                 </Button>
               </div>

@@ -378,7 +378,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                         onChange={(v) => setSelectedMaterialId(v || '')}
                         options={packagingList.map((m) => ({
                           value: m.id,
-                          label: `${m.code} · ${m.name} (${m.unitPrice} ${m.currency} · 库存 ${m.stockQty})`,
+                          label: `${m.code} · ${m.name} (${m.unitPrice} ${m.currency} · ${tr('Stock', '库存')} ${m.stockQty})`,
                         }))}
                       />
                       <InputNumber

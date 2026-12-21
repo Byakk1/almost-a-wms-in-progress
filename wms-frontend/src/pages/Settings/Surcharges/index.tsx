@@ -733,10 +733,10 @@ const SurchargeManage: React.FC = () => {
             <Form.Item name="perUnit" label={tr('Charge Unit', '计费单位')}>
               <Select
                 options={[
-                  { value: 'ORDER', label: 'ORDER (按单)' },
-                  { value: 'PARCEL', label: 'PARCEL (按包裹/箱)' },
-                  { value: 'ITEM', label: 'ITEM (按件)' },
-                  { value: 'KG', label: 'KG (按计费重)' },
+                  { value: 'ORDER', label: tr('ORDER (Per Order)', 'ORDER (按单)') },
+                  { value: 'PARCEL', label: tr('PARCEL (Per Parcel/Carton)', 'PARCEL (按包裹/箱)') },
+                  { value: 'ITEM', label: tr('ITEM (Per Piece)', 'ITEM (按件)') },
+                  { value: 'KG', label: tr('KG (Per Billable Weight)', 'KG (按计费重)') },
                 ]}
               />
             </Form.Item>
@@ -770,13 +770,13 @@ const SurchargeManage: React.FC = () => {
                 mode="multiple"
                 allowClear
                 options={[
-                  { value: 0, label: 'Sun (周日)' },
-                  { value: 1, label: 'Mon (周一)' },
-                  { value: 2, label: 'Tue (周二)' },
-                  { value: 3, label: 'Wed (周三)' },
-                  { value: 4, label: 'Thu (周四)' },
-                  { value: 5, label: 'Fri (周五)' },
-                  { value: 6, label: 'Sat (周六)' },
+                  { value: 0, label: tr('Sun', '周日 (Sun)') },
+                  { value: 1, label: tr('Mon', '周一 (Mon)') },
+                  { value: 2, label: tr('Tue', '周二 (Tue)') },
+                  { value: 3, label: tr('Wed', '周三 (Wed)') },
+                  { value: 4, label: tr('Thu', '周四 (Thu)') },
+                  { value: 5, label: tr('Fri', '周五 (Fri)') },
+                  { value: 6, label: tr('Sat', '周六 (Sat)') },
                 ]}
               />
             </Form.Item>

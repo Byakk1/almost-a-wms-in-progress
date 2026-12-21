@@ -1097,7 +1097,7 @@ const CustomerPortal: React.FC = () => {
             <Form.Item name="platform" label={tr('Platform', '平台')} rules={[{ required: true }]}>
               <Select
                 options={[
-                  { value: 'ALL', label: 'ALL（全平台）' },
+                  { value: 'ALL', label: tr('ALL (All Platforms)', 'ALL（全平台）') },
                   { value: 'SHOPIFY', label: 'SHOPIFY' },
                   { value: 'AMAZON', label: 'AMAZON' },
                   { value: 'TEMU', label: 'TEMU' },

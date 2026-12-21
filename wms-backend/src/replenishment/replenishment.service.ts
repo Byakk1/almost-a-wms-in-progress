@@ -209,6 +209,190 @@ export class ReplenishmentService {
     return { scannedPickLocations: pickLocations.length, createdCount: created.length, tasks: created };
   }
 
+  /**
+   * PRD-307: Wave-Triggered Emergency Replenishment.
+   * When a wave is released, check each required (customerId, productId) against PICK-bin stock.
+   * If PICK-bin available stock falls short of the wave's requirement (or minQty), atomically
+   * hard-reserve FEFO/FIFO STORAGE stock and create an URGENT replenishment task.
+   */
+  async triggerWaveShortfallReplenishments(params: {
+    warehouseId: string;
+    waveNo: string;
+    items: Array<{ customerId: string; productId: string; requiredQty: number }>;
+    actor?: { sub?: string };
+  }) {
+    const demandBySku = new Map<string, { customerId: string; productId: string; requiredQty: number }>();
+    for (const it of params.items) {
+      if (!it.customerId || !it.productId || it.requiredQty <= 0) continue;
+      const k = `${it.productId}@@${it.customerId}`;
+      const cur = demandBySku.get(k) ?? {
+        customerId: it.customerId,
+        productId: it.productId,
+        requiredQty: 0,
+      };
+      cur.requiredQty += it.requiredQty;
+      demandBySku.set(k, cur);
+    }
+
+    const created: Array<{ id: string; taskNo: string; productId: string; toLocationId: string; requestedQty: number }> = [];
+    for (const demand of demandBySku.values()) {
+      // Resolve PICK bin: dedicated fixed pick-face first, otherwise any active PICK bin holding this SKU
+      let pickLoc = await this.prisma.location.findFirst({
+        where: {
+          warehouseId: params.warehouseId,
+          locationType: 'PICK',
+          status: { not: 'DISABLED' },
+          dedicatedCustomerId: demand.customerId,
+          dedicatedProductId: demand.productId,
+        },
+        orderBy: [{ pickSeq: 'asc' }, { code: 'asc' }],
+      });
+      if (!pickLoc) {
+        const pickInv = await this.prisma.inventory.findFirst({
+          where: {
+            warehouseId: params.warehouseId,
+            customerId: demand.customerId,
+            productId: demand.productId,
+            inventoryStatus: 'QUALIFIED',
+            location: { locationType: 'PICK', status: { not: 'DISABLED' } },
+          },
+          include: { location: true },
+        });
+        pickLoc = pickInv?.location ?? null;
+      }
+      if (!pickLoc) continue;
+
+      const pickAgg = await this.prisma.inventory.aggregate({
+        where: {
+          warehouseId: params.warehouseId,
+          locationId: pickLoc.id,
+          customerId: demand.customerId,
+          productId: demand.productId,
+          inventoryStatus: 'QUALIFIED',
+        },
+        _sum: { availableQty: true },
+      });
+      const currentPickAvail = Number(pickAgg._sum.availableQty ?? 0);
+      const targetQty = Math.max(demand.requiredQty, pickLoc.maxQty || 0);
+      const shortfall = demand.requiredQty - currentPickAvail;
+      if (shortfall <= 0 && currentPickAvail >= (pickLoc.minQty || 0)) continue;
+      const needed = Math.max(shortfall, targetQty - currentPickAvail);
+      if (needed <= 0) continue;
+
+      const existingOpen = await this.prisma.replenishmentTask.findFirst({
+        where: {
+          warehouseId: params.warehouseId,
+          toLocationId: pickLoc.id,
+          productId: demand.productId,
+          status: { in: ['PENDING', 'IN_PROGRESS'] },
+        },
+      });
+      if (existingOpen) continue;
+
+      const storageInv = await this.prisma.inventory.findFirst({
+        where: {
+          warehouseId: params.warehouseId,
+          customerId: demand.customerId,
+          productId: demand.productId,
+          inventoryStatus: 'QUALIFIED',
+          availableQty: { gt: 0 },
+          location: { locationType: 'STORAGE', status: { not: 'DISABLED' } },
+        },
+        orderBy: [{ expiryDate: { sort: 'asc', nulls: 'last' } }, { inboundDate: 'asc' }, { createdAt: 'asc' }],
+        include: { location: true },
+      });
+      if (!storageInv) continue;
+
+      const requestedQty = Math.min(needed, storageInv.availableQty);
+      const task = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('replenish_task_no'))`;
+        const reserved = await tx.inventory.updateMany({
+          where: { id: storageInv.id, availableQty: { gte: requestedQty } },
+          data: {
+            availableQty: { decrement: requestedQty },
+            frozenQty: { increment: requestedQty },
+          },
+        });
+        if (reserved.count === 0) return null;
+
+        const postReserved = await tx.inventory.findUniqueOrThrow({ where: { id: storageInv.id } });
+        const prefix = dailyPrefix('RP');
+        const last = await tx.replenishmentTask.findFirst({
+          where: { taskNo: { startsWith: prefix } },
+          orderBy: { taskNo: 'desc' },
+          select: { taskNo: true },
+        });
+        const taskNo = nextDocNo(prefix, last?.taskNo ?? null);
+        const row = await tx.replenishmentTask.create({
+          data: {
+            taskNo,
+            warehouseId: params.warehouseId,
+            productId: demand.productId,
+            customerId: demand.customerId,
+            fromLocationId: storageInv.locationId,
+            toLocationId: pickLoc!.id,
+            requestedQty,
+            reservedInventoryId: storageInv.id,
+            reservedQty: requestedQty,
+            status: 'PENDING',
+            triggerReason: `URGENT_WAVE_SHORTFALL:${params.waveNo} (pickAvail=${currentPickAvail} < waveNeed=${demand.requiredQty})`,
+          },
+        });
+        await this.invTx.record(
+          {
+            warehouseId: params.warehouseId,
+            customerId: demand.customerId,
+            productId: demand.productId,
+            locationId: storageInv.locationId,
+            batchNo: storageInv.batchNo ?? undefined,
+            type: 'FREEZE',
+            qtyBefore: postReserved.availableQty + requestedQty,
+            qtyChange: -requestedQty,
+            qtyAfter: postReserved.availableQty,
+            refType: 'REPLENISHMENT_TASK',
+            refId: row.id,
+            refNo: taskNo,
+            reason: `波次 ${params.waveNo} 紧急补货 ${taskNo} 预占源存储位库存`,
+            operatorId: params.actor?.sub,
+          },
+          tx,
+        );
+        await this.opLog.log(
+          {
+            entityType: 'REPLENISHMENT',
+            entityId: row.id,
+            action: 'CREATE',
+            afterData: {
+              taskNo,
+              waveNo: params.waveNo,
+              priority: 'URGENT',
+              from: storageInv.location.code,
+              to: pickLoc!.code,
+              requestedQty,
+              reservedInventoryId: storageInv.id,
+              reservedQty: requestedQty,
+            },
+            description: `波次 ${params.waveNo} 触发紧急补货 ${taskNo}（${storageInv.location.code} → ${pickLoc!.code}，预占 ${requestedQty} 件）`,
+            operatorId: params.actor?.sub,
+          },
+          tx,
+        );
+        return row;
+      });
+      if (task) {
+        created.push({
+          id: task.id,
+          taskNo: task.taskNo,
+          productId: task.productId,
+          toLocationId: task.toLocationId,
+          requestedQty: task.requestedQty,
+        });
+      }
+    }
+
+    return created;
+  }
+
   /** Atomically execute a replenishment transfer from STORAGE bin to PICK bin. */
   async execute(idOrNo: string, body: ExecuteReplenishmentDto, actor?: { sub?: string }) {
     const ref = idOrNo.trim();

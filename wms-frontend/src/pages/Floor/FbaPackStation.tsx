@@ -109,7 +109,7 @@ const FbaPackStation: React.FC = () => {
             placeholder={tr('Select PICKED / PACKED FBA order...', '选择待装箱 FBA 订单…')}
             value={selectedOrderId || undefined}
             onChange={(v) => setSelectedOrderId(v)}
-            options={orders.map((o) => ({ value: o.id, label: `${o.orderNo} · ${o.fcCode} (${o.status} · ${o.totalCartons} 箱)` }))}
+            options={orders.map((o) => ({ value: o.id, label: `${o.orderNo} · ${o.fcCode} (${o.status} · ${o.totalCartons} ${tr('ctns', '箱')})` }))}
           />
           <Form form={packForm} layout="vertical" initialValues={{ pieces: 10, lengthCm: 50, widthCm: 40, heightCm: 35, actualWeightKg: 15, markOrderPacked: true }}>
             <div className="grid grid-cols-2 gap-3">

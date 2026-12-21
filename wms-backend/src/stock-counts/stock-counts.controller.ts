@@ -6,6 +6,7 @@ import { StockCountsService } from './stock-counts.service';
 import {
   ApproveStockCountDto,
   CreateStockCountDto,
+  PdaBlindCountDto,
   RequestRecountDto,
   SubmitCountBatchDto,
 } from './dto/stock-count.dto';
@@ -66,6 +67,17 @@ export class StockCountsController {
     @Req() req: { user: Actor },
   ) {
     return ok(await this.svc.submitCounts(id, body, req.user));
+  }
+
+  // PRD-309: Offline-safe PDA blind count by (countNo|id, locationCode, sku) — never exposes snapshotQty
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post(':id/pda-blind-count')
+  async submitPdaBlindCount(
+    @Param('id') id: string,
+    @Body() body: PdaBlindCountDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.submitPdaBlindCount(id, body, req.user));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')

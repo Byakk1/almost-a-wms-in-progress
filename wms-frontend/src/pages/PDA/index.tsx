@@ -45,7 +45,7 @@ import {
   retryConflictAction,
 } from './pdaSyncWorker';
 
-type PdaMode = 'WAVE_PICK' | 'SINGLE_PICK' | 'PUTAWAY' | 'REPLENISH';
+type PdaMode = 'WAVE_PICK' | 'SINGLE_PICK' | 'PUTAWAY' | 'REPLENISH' | 'RECEIVE' | 'STOCK_COUNT';
 
 const PdaWorkbench: React.FC = () => {
   const { tr } = useI18n();
@@ -79,10 +79,12 @@ const PdaWorkbench: React.FC = () => {
   const binInputRef = useRef<InputRef>(null);
   const skuInputRef = useRef<InputRef>(null);
 
-  // Single-order / Putaway / Replenish state
+  // Single-order / Putaway / Replenish / Receive / Blind Count state
   const [targetId, setTargetId] = useState('');
   const [locationCode, setLocationCode] = useState('');
   const [sku, setSku] = useState('');
+  const [lotNo, setLotNo] = useState('');
+  const [receiveCondition, setReceiveCondition] = useState<'GOOD' | 'DAMAGED'>('GOOD');
   const [qty, setQty] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -434,6 +436,38 @@ const PdaWorkbench: React.FC = () => {
       url = `/putaway-tasks/${encodeURIComponent(tid)}/putaway`;
       payload = { locationId: locationCode.trim(), qty };
       summary = `Putaway ${tid} → ${locationCode.trim()} × ${qty}`;
+    } else if (mode === 'RECEIVE') {
+      if (!sku.trim()) {
+        playErrorBuzz(soundEnabled);
+        message.warning(tr('Please scan product SKU for dock receiving', '收货必须扫描商品 SKU 条码'));
+        return;
+      }
+      kind = 'RECEIVE';
+      method = 'POST';
+      url = `/receiving-orders/${encodeURIComponent(tid)}/receive`;
+      payload = {
+        sku: sku.trim(),
+        qty,
+        condition: receiveCondition,
+        ...(lotNo.trim() ? { lotNo: lotNo.trim() } : {}),
+        allowOverReceipt: true,
+      };
+      summary = `Receive ${tid} · ${sku.trim()} × ${qty} (${receiveCondition})`;
+    } else if (mode === 'STOCK_COUNT') {
+      if (!locationCode.trim() || !sku.trim()) {
+        playErrorBuzz(soundEnabled);
+        message.warning(tr('Both bin barcode and SKU are required for blind count', '盲盘必须扫描库位条码与商品 SKU'));
+        return;
+      }
+      kind = 'STOCK_COUNT';
+      method = 'POST';
+      url = `/stock-counts/${encodeURIComponent(tid)}/pda-blind-count`;
+      payload = {
+        locationCode: locationCode.trim(),
+        sku: sku.trim(),
+        countedQty: qty,
+      };
+      summary = `BlindCount ${tid} · ${locationCode.trim()} · ${sku.trim()} = ${qty}`;
     } else {
       kind = 'REPLENISH';
       method = 'POST';
@@ -543,10 +577,12 @@ const PdaWorkbench: React.FC = () => {
               setFeedback(null);
             }}
             options={[
-              { value: 'WAVE_PICK', label: tr('Wave Guided Pick', '波次动线拣货') },
+              { value: 'WAVE_PICK', label: tr('Wave Pick', '波次拣货') },
               { value: 'SINGLE_PICK', label: tr('Single Pick', '单据拣货') },
+              { value: 'RECEIVE', label: tr('Dock Receive', '离线收货') },
               { value: 'PUTAWAY', label: tr('Putaway', '扫码上架') },
               { value: 'REPLENISH', label: tr('Replenish', '执行补货') },
+              { value: 'STOCK_COUNT', label: tr('Blind Count', '离线盲盘') },
             ]}
           />
         </div>
@@ -640,7 +676,7 @@ const PdaWorkbench: React.FC = () => {
                     <Tag color="purple">{activeBundle.routing}</Tag>
                     {activeBundle.pickCart && (
                       <Tag color="cyan">
-                        {activeBundle.pickCart.code} ({activeBundle.pickCart.slotCount}格)
+                        {activeBundle.pickCart.code} ({activeBundle.pickCart.slotCount} {tr('slots', '格')})
                       </Tag>
                     )}
                   </div>
@@ -862,7 +898,11 @@ const PdaWorkbench: React.FC = () => {
                     ? tr('Outbound Order No (or ID)', '出库单号（或 ID）')
                     : mode === 'PUTAWAY'
                       ? tr('Putaway Task No (or ID)', '上架任务号（或 ID）')
-                      : tr('Replenishment Task No (or ID)', '补货任务号（或 ID）')}
+                      : mode === 'RECEIVE'
+                        ? tr('Receiving Order No (or ID)', '收货单号（或 ID）')
+                        : mode === 'STOCK_COUNT'
+                          ? tr('Stock Count No (or ID)', '盘点单号（或 ID）')
+                          : tr('Replenishment Task No (or ID)', '补货任务号（或 ID）')}
                 </label>
                 <Input
                   size="large"
@@ -872,7 +912,11 @@ const PdaWorkbench: React.FC = () => {
                       ? tr('Scan order no, e.g. OB-261218-0001', '扫描出库单号，如 OB-261218-0001')
                       : mode === 'PUTAWAY'
                         ? tr('Scan putaway task no, e.g. PT-261218-0001', '扫描上架任务号，如 PT-261218-0001')
-                        : tr('Scan replenishment task no, e.g. RP-261218-0001', '扫描补货任务号，如 RP-261218-0001')
+                        : mode === 'RECEIVE'
+                          ? tr('Scan receiving order no, e.g. RC-261221-0001', '扫描收货单号，如 RC-261221-0001')
+                          : mode === 'STOCK_COUNT'
+                            ? tr('Scan stock count no, e.g. SC-261221-0001', '扫描盘点单号，如 SC-261221-0001')
+                            : tr('Scan replenishment task no, e.g. RP-261218-0001', '扫描补货任务号，如 RP-261218-0001')
                   }
                   value={targetId}
                   onChange={(e) => setTargetId(e.target.value)}
@@ -881,12 +925,25 @@ const PdaWorkbench: React.FC = () => {
                 />
               </div>
 
-              {mode !== 'REPLENISH' && (
+              {mode === 'STOCK_COUNT' && (
+                <Alert
+                  type="info"
+                  showIcon
+                  message={tr(
+                    'Blind Count Mode: System book quantity is hidden. Scan bin + SKU and enter physical count (offline queued if Wi-Fi drops).',
+                    '盲盘模式：系统账面数已隐藏，请扫描库位 + SKU 并录入实盘数量（货架断网自动本地排队）。',
+                  )}
+                />
+              )}
+
+              {mode !== 'REPLENISH' && mode !== 'RECEIVE' && (
                 <div>
                   <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
                     {mode === 'SINGLE_PICK'
                       ? tr('Bin Barcode Confirmation (Required)', '复核库位条码（强制校验）')
-                      : tr('Target Bin Barcode', '目标库位条码')}
+                      : mode === 'STOCK_COUNT'
+                        ? tr('Counted Bin Barcode (Required)', '盘点库位条码（必填）')
+                        : tr('Target Bin Barcode', '目标库位条码')}
                   </label>
                   <Input
                     size="large"
@@ -900,7 +957,7 @@ const PdaWorkbench: React.FC = () => {
                 </div>
               )}
 
-              {mode === 'SINGLE_PICK' && (
+              {(mode === 'SINGLE_PICK' || mode === 'RECEIVE' || mode === 'STOCK_COUNT') && (
                 <div>
                   <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
                     {tr('Product SKU Barcode', '商品 SKU 条码')}
@@ -918,16 +975,48 @@ const PdaWorkbench: React.FC = () => {
                 </div>
               )}
 
+              {mode === 'RECEIVE' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                      {tr('Lot / Batch No (Optional)', '批次号（选填）')}
+                    </label>
+                    <Input
+                      size="large"
+                      placeholder="LOT-2026-12"
+                      value={lotNo}
+                      onChange={(e) => setLotNo(e.target.value)}
+                      className="v4-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                      {tr('Item Condition', '收货品相')}
+                    </label>
+                    <Select
+                      size="large"
+                      value={receiveCondition}
+                      onChange={(v) => setReceiveCondition(v)}
+                      style={{ width: '100%' }}
+                      options={[
+                        { value: 'GOOD', label: tr('Good (Sellable)', '良品 (GOOD)') },
+                        { value: 'DAMAGED', label: tr('Damaged (Quarantine)', '破损隔离 (DAMAGED)') },
+                      ]}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
-                  {tr('Quantity', '作业数量')}
+                  {mode === 'STOCK_COUNT' ? tr('Physical Counted Qty (0 allowed)', '实盘数量（支持 0）') : tr('Quantity', '作业数量')}
                 </label>
                 <InputNumber
                   size="large"
-                  min={1}
+                  min={mode === 'STOCK_COUNT' ? 0 : 1}
                   precision={0}
                   value={qty}
-                  onChange={(v) => setQty(Number(v || 1))}
+                  onChange={(v) => setQty(Number(v ?? (mode === 'STOCK_COUNT' ? 0 : 1)))}
                   style={{ width: '100%' }}
                 />
               </div>

@@ -128,7 +128,7 @@ export const WarehouseConfigDrawer: React.FC<Props> = ({ open, onClose, warehous
       <Modal open={zoneOpen} title={tr('New Warehouse Zone', '新增仓库分区')} onCancel={() => setZoneOpen(false)} onOk={saveZone}>
         <Form form={zoneForm} layout="vertical" initialValues={{ zoneType: 'STORAGE', temperatureType: 'AMBIENT' }}>
           <Form.Item name="code" label={tr('Zone Code', '分区编码')} rules={[{ required: true }]}><Input placeholder="Z-PICK-A" /></Form.Item>
-          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder="一件代发快拣区 A" /></Form.Item>
+          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder={tr('Fast Pick Zone A', '一件代发快拣区 A')} /></Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="zoneType" label={tr('Zone Type', '分区用途')}>
               <Select options={['RECEIVING', 'STORAGE', 'PICK', 'TRANSIT', 'RETURNS', 'FBA', 'QUARANTINE'].map((v) => ({ value: v, label: v }))} />
@@ -143,7 +143,7 @@ export const WarehouseConfigDrawer: React.FC<Props> = ({ open, onClose, warehous
       <Modal open={typeOpen} title={tr('New Location Type', '新增库位类型')} onCancel={() => setTypeOpen(false)} onOk={saveType}>
         <Form form={typeForm} layout="vertical" initialValues={{ allowMixedSku: true }}>
           <Form.Item name="code" label={tr('Code', '类型编码')} rules={[{ required: true }]}><Input placeholder="PALLET-STD" /></Form.Item>
-          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder="标准托盘高位架" /></Form.Item>
+          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder={tr('Standard High-Bay Pallet Rack', '标准托盘高位架')} /></Form.Item>
           <div className="grid grid-cols-3 gap-2">
             <Form.Item name="lengthCm" label="L (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
             <Form.Item name="widthCm" label="W (cm)"><InputNumber min={0} className="w-full" /></Form.Item>

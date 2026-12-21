@@ -171,7 +171,7 @@ const RateCardManage: React.FC = () => {
 
   const handleRejectCard = async () => {
     if (!rejectCard) return;
-    await request.post(`/rate-cards/${rejectCard.id}/reject`, { reason: rejectReason.trim() || '审核未通过' });
+    await request.post(`/rate-cards/${rejectCard.id}/reject`, { reason: rejectReason.trim() || tr('Review rejected', '审核未通过') });
     message.success(tr('Rate card rejected', '价卡已驳回'));
     setRejectCard(null);
     setRejectReason('');

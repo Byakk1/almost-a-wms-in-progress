@@ -19,6 +19,7 @@ import { releaseLocationIfEmpty } from '../common/location-status.util';
 import {
   ApproveStockCountDto,
   CreateStockCountDto,
+  PdaBlindCountDto,
   RequestRecountDto,
   SubmitCountBatchDto,
 } from './dto/stock-count.dto';
@@ -484,6 +485,107 @@ export class StockCountsService {
       );
 
       return { id: count.id, countNo: count.countNo, updatedLines: updatedCount };
+    });
+  }
+
+  /**
+   * PRD-309: Offline-safe PDA blind stock-count scan endpoint.
+   * Resolves StockCount by ID or countNo, finds the matching line by (locationCode, sku),
+   * records countedQty without ever leaking snapshotQty / variance back to the floor PDA.
+   */
+  async submitPdaBlindCount(idOrNo: string, dto: PdaBlindCountDto, actor?: CountActor) {
+    const resolved = this.actorOf(actor);
+    const ref = idOrNo.trim();
+    const locCode = dto.locationCode.trim().toUpperCase();
+    const skuCode = dto.sku.trim().toUpperCase();
+    const qty = Number(dto.countedQty);
+    if (!Number.isInteger(qty) || qty < 0) {
+      throw new BadRequestException('实盘数量必须为非负整数');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      let count = await tx.stockCount.findUnique({
+        where: { id: ref },
+        include: {
+          lines: {
+            include: {
+              location: { select: { code: true } },
+              product: { select: { sku: true, barcode: true } },
+            },
+          },
+        },
+      });
+      if (!count && typeof tx.stockCount.findFirst === 'function') {
+        count = await tx.stockCount.findFirst({
+          where: { countNo: ref },
+          include: {
+            lines: {
+              include: {
+                location: { select: { code: true } },
+                product: { select: { sku: true, barcode: true } },
+              },
+            },
+          },
+        });
+      }
+      if (!count) throw new NotFoundException(`盘点单不存在：${ref}`);
+      assertWarehouseAccess(count.warehouseId);
+      if (count.status !== 'COUNTING') {
+        assertTransition(count.status, 'REVIEW', STOCK_COUNT_TRANSITIONS, '盘点单');
+      }
+
+      const lockKey = `stock_count:${count.id}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+
+      const line = count.lines.find(
+        (l) =>
+          (l.location?.code ?? '').trim().toUpperCase() === locCode &&
+          ((l.product?.sku ?? '').trim().toUpperCase() === skuCode ||
+            (l.product?.barcode ?? '').trim().toUpperCase() === skuCode),
+      );
+      if (!line) {
+        throw new BadRequestException(`盘点单 ${count.countNo} 中未找到库位 ${dto.locationCode} 下的商品 ${dto.sku}`);
+      }
+
+      const now = new Date();
+      const isRecount = line.status === 'RECOUNT_REQUIRED' || line.countedQty !== null;
+      await tx.stockCountLine.update({
+        where: { id: line.id },
+        data: {
+          ...(line.countedQty === null
+            ? { countedQty: qty, countedBy: resolved.email ?? null, countedAt: now }
+            : {}),
+          ...(isRecount
+            ? { recountQty: qty, recountedBy: resolved.email ?? null, recountedAt: now }
+            : {}),
+          finalQty: qty,
+          varianceQty: qty - line.snapshotQty,
+          status: isRecount && line.countedQty !== null ? 'RECOUNTED' : 'COUNTED',
+          ...(dto.note !== undefined ? { note: dto.note?.trim() || null } : {}),
+        },
+      });
+
+      await this.opLog.log(
+        {
+          entityType: 'STOCK_COUNT',
+          entityId: count.id,
+          action: 'COUNT',
+          afterData: { lineId: line.id, locationCode: locCode, sku: line.product.sku, countedQty: qty, pdaBlind: true },
+          description: `PDA 盲盘 ${count.countNo}：${locCode} / ${line.product.sku} 实盘 ${qty}`,
+        },
+        tx,
+      );
+
+      // Strictly omit snapshotQty / varianceQty for blind-count integrity
+      return {
+        stockCountId: count.id,
+        countNo: count.countNo,
+        lineId: line.id,
+        locationCode: line.location.code,
+        sku: line.product.sku,
+        recordedQty: qty,
+        blind: true,
+      };
     });
   }
 

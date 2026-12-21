@@ -278,7 +278,7 @@ const SuppliesPage: React.FC = () => {
               <Select options={['CARTON', 'BAG', 'TAPE', 'FILLER', 'PALLET'].map((v) => ({ value: v, label: v }))} />
             </Form.Item>
           </div>
-          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder="中号标准纸箱 30x20x20cm" /></Form.Item>
+          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder={tr('Medium Standard Carton 30x20x20cm', '中号标准纸箱 30x20x20cm')} /></Form.Item>
           <div className="grid grid-cols-3 gap-2">
             <Form.Item name="lengthCm" label="L (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
             <Form.Item name="widthCm" label="W (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
@@ -315,7 +315,7 @@ const SuppliesPage: React.FC = () => {
       >
         <Form form={consumeForm} layout="vertical" initialValues={{ qty: 1, billable: true }}>
           <Form.Item name="materialId" label={tr('Packaging Material', '选择包材')} rules={[{ required: true }]}>
-            <Select options={materials.map((m) => ({ value: m.id, label: `${m.code} · ${m.name} (库存 ${m.stockQty})` }))} />
+            <Select options={materials.map((m) => ({ value: m.id, label: `${m.code} · ${m.name} (${tr('Stock', '库存')} ${m.stockQty})` }))} />
           </Form.Item>
           <Form.Item name="customerId" label={tr('Customer', '计费客户')} rules={[{ required: true }]}>
             <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
@@ -335,7 +335,7 @@ const SuppliesPage: React.FC = () => {
       >
         <Form form={cartForm} layout="vertical" initialValues={{ slotCount: 12 }}>
           <Form.Item name="code" label={tr('Cart Code', '车号')} rules={[{ required: true }]}><Input placeholder="CART-01" /></Form.Item>
-          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder="12格口多品波次拣货车" /></Form.Item>
+          <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder={tr('12-Slot Multi-Order Wave Pick Cart', '12格口多品波次拣货车')} /></Form.Item>
           <Form.Item name="slotCount" label={tr('Slots', '格口数')}><InputNumber min={1} className="w-full" /></Form.Item>
         </Form>
       </Modal>

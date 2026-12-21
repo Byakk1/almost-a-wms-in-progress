@@ -582,6 +582,18 @@ const CustomerList: React.FC = () => {
               <InputNumber min={0} max={365} precision={0} style={{ width: '100%' }} placeholder="0" />
             </Form.Item>
           </div>
+          <Form.Item
+            name="invoiceLocale"
+            label={tr('Invoice Export Language', '账单导出语言')}
+            tooltip={tr('Language used for commercial PDF & XLSX monthly bills', '该货主导出 PDF / XLSX 月度商业发票时使用的默认语言')}
+          >
+            <Select
+              options={[
+                { value: 'en-US', label: tr('English (en-US)', '英文商业发票 (en-US)') },
+                { value: 'zh-CN', label: tr('Chinese (zh-CN)', '中文对账单 (zh-CN)') },
+              ]}
+            />
+          </Form.Item>
         </Form>
       </Modal>
     </div>

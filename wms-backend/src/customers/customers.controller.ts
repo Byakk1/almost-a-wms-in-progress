@@ -43,6 +43,9 @@ export class CustomersController {
       billingCurrency?: string;
       customDimDivisor?: number | null;
       enforcePrepaidHold?: boolean;
+      minMonthlyCharge?: number | null;
+      freeStorageDays?: number | null;
+      invoiceLocale?: 'en-US' | 'zh-CN';
       salesOwnerId?: string;
       departmentId?: string;
     },
@@ -71,6 +74,9 @@ export class CustomersController {
       billingCurrency: string;
       customDimDivisor: number | null;
       enforcePrepaidHold: boolean;
+      minMonthlyCharge: number | null;
+      freeStorageDays: number | null;
+      invoiceLocale: 'en-US' | 'zh-CN';
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,

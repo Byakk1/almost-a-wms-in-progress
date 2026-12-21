@@ -14,8 +14,9 @@ import {
   Table,
   Tag,
 } from 'antd';
-import { ThunderboltOutlined } from '@ant-design/icons';
+import { ThunderboltOutlined, ScheduleOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
+import WaveTemplateDrawer from './WaveTemplateDrawer';
 import request from '../../../utils/request';
 import { useCan, useRole } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
@@ -136,6 +137,19 @@ const WaveList: React.FC = () => {
   const [autoPreview, setAutoPreview] = useState<any>(null);
   const [autoCarriers, setAutoCarriers] = useState<string[]>([]);
   const [autoForm] = Form.useForm();
+  const [tplDrawerOpen, setTplDrawerOpen] = useState(false);
+
+  const openTplDrawer = async () => {
+    setTplDrawerOpen(true);
+    if (warehouses.length === 0) {
+      try {
+        const res: any = await request.get('/warehouses');
+        setWarehouses(Array.isArray(res?.data) ? res.data : []);
+      } catch {
+        // handled by interceptor
+      }
+    }
+  };
 
   const fetchWaves = useCallback(
     async (
@@ -502,6 +516,10 @@ const WaveList: React.FC = () => {
                 <ThunderboltOutlined />
                 <span>{tr('Auto-Wave Rules', '按规则自动组波')}</span>
               </button>
+              <button type="button" onClick={openTplDrawer} className="v4-btn-ghost">
+                <ScheduleOutlined />
+                <span>{tr('Wave Templates', '定时波次模板')}</span>
+              </button>
               <button type="button" onClick={openCreateModal} className="v4-btn-primary">
                 <IconPlus size={15} />
                 <span>{tr('New Wave', '新建波次')}</span>
@@ -789,6 +807,13 @@ const WaveList: React.FC = () => {
         )}
         {renderPickList()}
       </Drawer>
+
+      <WaveTemplateDrawer
+        open={tplDrawerOpen}
+        onClose={() => setTplDrawerOpen(false)}
+        warehouses={warehouses}
+        onWaveCreated={() => void fetchWaves()}
+      />
     </div>
   );
 };

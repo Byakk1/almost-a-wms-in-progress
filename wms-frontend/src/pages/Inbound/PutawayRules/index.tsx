@@ -130,7 +130,7 @@ const PutawayRulesPage: React.FC = () => {
       key: 'productCategory',
       title: tr('Product Category', '商品品类 / 类型'),
       width: 150,
-      render: (r) => <span className="v4-mono">{r.productCategory || '* (全部)'}</span>,
+      render: (r) => <span className="v4-mono">{r.productCategory || tr('* (All)', '* (全部)')}</span>,
     },
     {
       key: 'priority',

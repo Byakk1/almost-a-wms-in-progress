@@ -800,12 +800,12 @@ const IntegrationsPage: React.FC = () => {
             <Form.Item name="platform" label={tr('Platform', '接入平台')} rules={[{ required: true }]}>
               <Select
                 options={[
-                  { value: 'SHOPIFY', label: 'SHOPIFY 独立站' },
-                  { value: 'LINGXING', label: '领星 ERP (LINGXING)' },
-                  { value: 'DIANXIAOMI', label: '店小秘 (DIANXIAOMI)' },
-                  { value: 'TEMU_SEMI', label: 'Temu 半托管' },
+                  { value: 'SHOPIFY', label: tr('Shopify Storefront', 'SHOPIFY 独立站') },
+                  { value: 'LINGXING', label: tr('Lingxing ERP (LINGXING)', '领星 ERP (LINGXING)') },
+                  { value: 'DIANXIAOMI', label: tr('Dianxiaomi ERP (DIANXIAOMI)', '店小秘 (DIANXIAOMI)') },
+                  { value: 'TEMU_SEMI', label: tr('Temu Semi-Managed', 'Temu 半托管') },
                   { value: 'TIKTOK_SHOP', label: 'TikTok Shop' },
-                  { value: 'CUSTOM_ERP', label: '自定义 ERP' },
+                  { value: 'CUSTOM_ERP', label: tr('Custom OpenERP', '自定义 ERP') },
                 ]}
               />
             </Form.Item>
@@ -851,7 +851,7 @@ const IntegrationsPage: React.FC = () => {
             <Form.Item name="platform" label={tr('Platform', '平台')} rules={[{ required: true }]}>
               <Select
                 options={[
-                  { value: 'ALL', label: 'ALL（全平台通用）' },
+                  { value: 'ALL', label: tr('ALL (All Platforms)', 'ALL（全平台通用）') },
                   { value: 'SHOPIFY', label: 'SHOPIFY' },
                   { value: 'AMAZON', label: 'AMAZON' },
                   { value: 'TEMU', label: 'TEMU' },

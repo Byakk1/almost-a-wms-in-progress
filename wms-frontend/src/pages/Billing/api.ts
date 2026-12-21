@@ -83,11 +83,31 @@ export interface CustomerOption { id: string; code: string; name: string }
 // Finalize confirmation checkboxes appear ONLY when the matching warning text is
 // present — the API refuses a confirmation nothing asked for, and showing a box
 // the user cannot act on would invite blind ticking.
-export const CONFIRMATION_TRIGGERS: { code: ConfirmationCode; needle: string; label: string }[] = [
-  { code: 'EXPORT_ZERO_RATED', needle: '出口零税率', label: '已复核出口零税率（EXPORT_ZERO_RATED）' },
-  { code: 'TAX_REVIEW_ACCEPTED', needle: '无法识别', label: '已确认目的地省份无法识别、该单按未计税处理（TAX_REVIEW_ACCEPTED）' },
-  { code: 'STORAGE_GAPS_ACCEPTED', needle: '仓储费缺少库存快照', label: '已确认缺少库存快照的日期不计仓储费（STORAGE_GAPS_ACCEPTED）' },
-  { code: 'UNPRICED_WAIVED', needle: '__UNPRICED_ITEMS__', label: '已复核待核价项目，财务显式豁免按 0 元结账（UNPRICED_WAIVED，仅财务/超管）' },
+export const CONFIRMATION_TRIGGERS: { code: ConfirmationCode; needle: string; en: string; zh: string }[] = [
+  {
+    code: 'EXPORT_ZERO_RATED',
+    needle: '出口零税率',
+    en: 'Reviewed zero-rated export orders (EXPORT_ZERO_RATED)',
+    zh: '已复核出口零税率（EXPORT_ZERO_RATED）',
+  },
+  {
+    code: 'TAX_REVIEW_ACCEPTED',
+    needle: '无法识别',
+    en: 'Confirmed unrecognized destination province left untaxed (TAX_REVIEW_ACCEPTED)',
+    zh: '已确认目的地省份无法识别、该单按未计税处理（TAX_REVIEW_ACCEPTED）',
+  },
+  {
+    code: 'STORAGE_GAPS_ACCEPTED',
+    needle: '仓储费缺少库存快照',
+    en: 'Confirmed missing snapshot days will not accrue storage fees (STORAGE_GAPS_ACCEPTED)',
+    zh: '已确认缺少库存快照的日期不计仓储费（STORAGE_GAPS_ACCEPTED）',
+  },
+  {
+    code: 'UNPRICED_WAIVED',
+    needle: '__UNPRICED_ITEMS__',
+    en: 'Reviewed unpriced items and explicitly waived at 0.00 (UNPRICED_WAIVED, Finance/Admin only)',
+    zh: '已复核待核价项目，财务显式豁免按 0 元结账（UNPRICED_WAIVED，仅财务/超管）',
+  },
 ];
 
 export const toNum = (v: number | string | null | undefined): number => {
@@ -111,10 +131,15 @@ export const fmtDay = (v: string | null | undefined): string => (v ? String(v).s
 export const fmtTime = (v: string | null | undefined): string =>
   (v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—');
 
+export const STATUS_LABEL_MAP: Record<BillStatus, { en: string; zh: string }> = {
+  unpaid: { en: 'Unpaid', zh: '待付款' },
+  partially_paid: { en: 'Partially Paid', zh: '部分已付' },
+  paid: { en: 'Paid', zh: '已结清' },
+};
 export const STATUS_LABEL: Record<BillStatus, string> = {
-  unpaid: '待付款',
-  partially_paid: '部分已付',
-  paid: '已结清',
+  unpaid: STATUS_LABEL_MAP.unpaid.en,
+  partially_paid: STATUS_LABEL_MAP.partially_paid.en,
+  paid: STATUS_LABEL_MAP.paid.en,
 };
 export const STATUS_COLOR: Record<BillStatus, string> = {
   unpaid: 'warning',
@@ -122,11 +147,17 @@ export const STATUS_COLOR: Record<BillStatus, string> = {
   paid: 'success',
 };
 
+export const KIND_LABEL_MAP: Record<Exclude<BillItemKind, null>, { en: string; zh: string }> = {
+  BASE: { en: 'Base Charge', zh: '基础费用' },
+  SURCHARGE: { en: 'Surcharge', zh: '附加费' },
+  TAX: { en: 'Tax', zh: '税费' },
+  UNPRICED: { en: 'Unpriced (Pending Review)', zh: '待人工核价' },
+};
 export const KIND_LABEL: Record<Exclude<BillItemKind, null>, string> = {
-  BASE: '基础费用',
-  SURCHARGE: '附加费',
-  TAX: '税费',
-  UNPRICED: '待人工核价',
+  BASE: KIND_LABEL_MAP.BASE.en,
+  SURCHARGE: KIND_LABEL_MAP.SURCHARGE.en,
+  TAX: KIND_LABEL_MAP.TAX.en,
+  UNPRICED: KIND_LABEL_MAP.UNPRICED.en,
 };
 export const KIND_ORDER: Exclude<BillItemKind, null>[] = ['BASE', 'SURCHARGE', 'TAX', 'UNPRICED'];
 
@@ -193,7 +224,7 @@ export async function runStorageSnapshot(): Promise<OneEnvelope<StorageSnapshotR
 
 // The axios interceptor already toasts HTTP errors; this extracts the server's
 // own message (e.g. 409 账单已存在) for the places that want to show it inline.
-export const errMsg = (e: any, fallback = '操作失败'): string =>
+export const errMsg = (e: any, fallback = 'Operation failed'): string =>
   e?.response?.data?.message || e?.message || fallback;
 
 export const httpStatus = (e: any): number | undefined => e?.response?.status;
