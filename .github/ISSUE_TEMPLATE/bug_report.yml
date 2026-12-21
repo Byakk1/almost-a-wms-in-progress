@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug in Cherry WMS (inventory, fulfillment, billing, PDA, or deployment)
+labels: ["bug", "triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and which module is affected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create ...
+        2. Call POST /api/v1/...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit SHA / Deployment mode
+      placeholder: "e.g. 9c0a220 / Docker Compose"
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Data hygiene confirmation
+      options:
+        - label: I confirmed this report contains NO real customer PII, credentials, or production rate card data.
+          required: true

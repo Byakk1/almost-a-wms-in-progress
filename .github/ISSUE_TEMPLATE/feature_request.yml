@@ -1,0 +1,31 @@
+name: Feature / Connector Request
+description: Propose a new WMS workflow, 3PL billing rule, carrier adapter, or marketplace/ERP connector
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area
+      options:
+        - Inbound / Putaway / Receiving
+        - Inventory / Replenishment / Stock Count
+        - Outbound / Wave / PDA / Packing
+        - 3PL Billing / Rate Cards / Reconciliation
+        - Carrier Adapter (Shippo / UPS / FedEx / Regional)
+        - Marketplace / ERP / EDI Connector
+        - Customer Portal / i18n / Deployment
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Operational problem & 3PL use case
+      description: Describe the real warehouse or billing workflow this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution & acceptance criteria
+    validations:
+      required: true
