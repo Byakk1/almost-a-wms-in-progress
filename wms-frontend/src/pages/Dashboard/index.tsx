@@ -11,7 +11,6 @@ import {
   V4Card,
   V4DataTable,
   V4DonutChart,
-  V4Segmented,
   V4StatusPill,
   IconAlert,
   IconInbound,
@@ -22,6 +21,7 @@ import {
   type V4Tone,
 } from '../../components/v4';
 import {
+  AnimatedNumber,
   ArrowUpRightIcon,
   DeltaPill,
   MiniBarSpark,
@@ -29,7 +29,10 @@ import {
   MiniSparkline,
   MiniWaffleGrid,
   OrderPreviewPanel,
+  SlidingSegmented,
   ThroughputComboChart,
+  type BreakdownSlice,
+  type CapacityBucket,
   type ComboDayPoint,
   type LazyOrderDetail,
   type PreviewOrderSummary,
@@ -48,6 +51,8 @@ interface LiveTrend {
   labels: string[];
   inbound: number[];
   outbound: number[];
+  breakdownDimension?: 'customer' | 'carrier';
+  topBreakdown?: BreakdownSlice[][];
 }
 
 interface LiveZoneCapacity {
@@ -120,15 +125,23 @@ const Dashboard: React.FC = () => {
 
   const [trendDays, setTrendDays] = useState<'7' | '30'>('7');
   const [feedFilter, setFeedFilter] = useState<'all' | 'outbound' | 'receiving' | 'exception'>('all');
+  const [pinnedDateLabel, setPinnedDateLabel] = useState<string | null>(null);
   const [show30DayKpis, setShow30DayKpis] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [snapshotGapDays, setSnapshotGapDays] = useState<string[]>([]);
+
+  // Interactive micro-chart hover states (live-scrub KPI headlines & bidirectional capacity highlight)
+  const [hoverOutIdx, setHoverOutIdx] = useState<number | null>(null);
+  const [hoverInIdx, setHoverInIdx] = useState<number | null>(null);
+  const [activeCapBucket, setActiveCapBucket] = useState<CapacityBucket | null>(null);
+  const [hoveredZone, setHoveredZone] = useState<string | null>(null);
 
   // Lazy-loaded right-hand order preview state + in-memory cache (zero N+1 on initial load)
   const [selectedOrder, setSelectedOrder] = useState<ShipmentFeedRow | null>(null);
   const [previewDetail, setPreviewDetail] = useState<LazyOrderDetail | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const detailCacheRef = useRef<Map<string, LazyOrderDetail>>(new Map());
+  const ordersSectionRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!billingEnabled) {
@@ -152,7 +165,7 @@ const Dashboard: React.FC = () => {
   const [feedLoading, setFeedLoading] = useState(true);
 
   const stats = useDashboardResource<LiveStats>('/dashboard/stats');
-  // Always keep a 7-day trend for KPI micro-charts and yesterday baselines
+  // Dedicated 7-day trend for KPI live-scrub sparklines & yesterday baselines
   const trend7 = useDashboardResource<LiveTrend>('/dashboard/trend?days=7');
   const trend30 = useDashboardResource<LiveTrend>(trendDays === '30' ? '/dashboard/trend?days=30' : null);
   const capacity = useDashboardResource<LiveCapacity>('/dashboard/warehouse-utilization');
@@ -169,12 +182,16 @@ const Dashboard: React.FC = () => {
     [addTab, navigate],
   );
 
+  const scrollToOrders = useCallback(() => {
+    ordersSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, []);
+
   const loadFeeds = useCallback(async () => {
     setFeedLoading(true);
     try {
       const [obRes, rxRes, exRes, invRes] = await Promise.allSettled([
-        request.get('/outbound-orders', { params: { page: 1, pageSize: 12 } }),
-        request.get('/receiving-orders', { params: { page: 1, pageSize: 8 } }),
+        request.get('/outbound-orders', { params: { page: 1, pageSize: 16 } }),
+        request.get('/receiving-orders', { params: { page: 1, pageSize: 10 } }),
         request.get('/outbound-exceptions'),
         request.get('/inventory', { params: { page: 1, pageSize: 8, lowStockOnly: 'true' } }),
       ]);
@@ -186,6 +203,7 @@ const Dashboard: React.FC = () => {
         for (const o of list) {
           const items = Array.isArray(o.items) ? o.items : [];
           const qty = items.reduce((sum: number, it: any) => sum + Number(it.requiredQty ?? 0), 0);
+          const iso = o.createdAt ? String(o.createdAt) : '';
           rows.push({
             id: `ob:${o.id}`,
             rawId: String(o.id),
@@ -196,7 +214,8 @@ const Dashboard: React.FC = () => {
             skuCount: items.length,
             qty: qty || Number(o.totalQuantity ?? 0),
             status: String(o.status ?? 'PENDING'),
-            createdAt: o.createdAt ? String(o.createdAt).slice(0, 16).replace('T', ' ') : '—',
+            createdAt: iso ? iso.slice(0, 16).replace('T', ' ') : '—',
+            dateLabel: iso.length >= 10 ? iso.slice(5, 10) : '',
           });
         }
       }
@@ -207,6 +226,7 @@ const Dashboard: React.FC = () => {
           const st = String(r.status ?? 'PENDING');
           if (st === 'PUTAWAY_COMPLETED' || st === 'EXCEPTION_CLOSED') continue;
           const items = Array.isArray(r.items) ? r.items : [];
+          const iso = r.createdAt ? String(r.createdAt) : '';
           rows.push({
             id: `rx:${r.id}`,
             rawId: String(r.id),
@@ -217,7 +237,8 @@ const Dashboard: React.FC = () => {
             skuCount: items.length,
             qty: Number(r.expectedQuantity ?? r.actualQuantity ?? 0),
             status: st,
-            createdAt: r.createdAt ? String(r.createdAt).slice(0, 16).replace('T', ' ') : '—',
+            createdAt: iso ? iso.slice(0, 16).replace('T', ' ') : '—',
+            dateLabel: iso.length >= 10 ? iso.slice(5, 10) : '',
           });
         }
       }
@@ -266,13 +287,8 @@ const Dashboard: React.FC = () => {
     void loadFeeds();
   }, [loadFeeds]);
 
-  const handleSelectOrderRow = useCallback(
+  const loadOrderPreview = useCallback(
     async (row: ShipmentFeedRow) => {
-      if (selectedOrder?.id === row.id) {
-        setSelectedOrder(null);
-        setPreviewDetail(null);
-        return;
-      }
       setSelectedOrder(row);
 
       const cached = detailCacheRef.current.get(row.id);
@@ -332,7 +348,19 @@ const Dashboard: React.FC = () => {
         setPreviewLoading(false);
       }
     },
-    [selectedOrder?.id, tr],
+    [tr],
+  );
+
+  const handleSelectOrderRow = useCallback(
+    async (row: ShipmentFeedRow) => {
+      if (selectedOrder?.id === row.id) {
+        setSelectedOrder(null);
+        setPreviewDetail(null);
+        return;
+      }
+      await loadOrderPreview(row);
+    },
+    [selectedOrder?.id, loadOrderPreview],
   );
 
   const handleRefreshAll = () => {
@@ -353,14 +381,36 @@ const Dashboard: React.FC = () => {
       label,
       inbound: Number(t.inbound?.[idx] ?? 0),
       outbound: Number(t.outbound?.[idx] ?? 0),
+      breakdown: t.topBreakdown?.[idx] ?? [],
     }));
   }, [activeTrend.data]);
 
-  // 7-day micro-chart series & yesterday baselines (zero extra backend endpoints)
+  // 7-day micro-chart series + live-scrubbed headline values
+  const labels7 = useMemo(() => trend7.data?.labels ?? [], [trend7.data]);
   const out7Series = useMemo(() => trend7.data?.outbound ?? [], [trend7.data]);
   const in7Series = useMemo(() => trend7.data?.inbound ?? [], [trend7.data]);
-  const prevOutbound = out7Series.length >= 2 ? Number(out7Series[out7Series.length - 2] ?? 0) : 0;
-  const prevInbound = in7Series.length >= 2 ? Number(in7Series[in7Series.length - 2] ?? 0) : 0;
+
+  const outScrubbing = hoverOutIdx !== null && out7Series[hoverOutIdx] !== undefined;
+  const outDisplayVal = outScrubbing
+    ? Number(out7Series[hoverOutIdx] ?? 0)
+    : stats.data?.todayOutbound;
+  const outComparePrev = outScrubbing
+    ? (hoverOutIdx > 0 ? Number(out7Series[hoverOutIdx - 1] ?? 0) : 0)
+    : (out7Series.length >= 2 ? Number(out7Series[out7Series.length - 2] ?? 0) : 0);
+  const outSubLabel = outScrubbing
+    ? `${labels7[hoverOutIdx] ?? ''} · ${tr('vs', '较')} ${outComparePrev.toLocaleString()}`
+    : `/ ${outComparePrev.toLocaleString()} ${tr('prev day', '昨日')}`;
+
+  const inScrubbing = hoverInIdx !== null && in7Series[hoverInIdx] !== undefined;
+  const inDisplayVal = inScrubbing
+    ? Number(in7Series[hoverInIdx] ?? 0)
+    : stats.data?.todayInbound;
+  const inComparePrev = inScrubbing
+    ? (hoverInIdx > 0 ? Number(in7Series[hoverInIdx - 1] ?? 0) : 0)
+    : (in7Series.length >= 2 ? Number(in7Series[in7Series.length - 2] ?? 0) : 0);
+  const inSubLabel = inScrubbing
+    ? `${labels7[hoverInIdx] ?? ''} · ${tr('vs', '较')} ${inComparePrev.toLocaleString()}`
+    : `/ ${inComparePrev.toLocaleString()} ${tr('prev day', '昨日')}`;
 
   // Todo counts for top 4 "Priority Actions Today" cards
   const todoMap = useMemo(() => {
@@ -379,11 +429,16 @@ const Dashboard: React.FC = () => {
         count: stats.data?.exceptionCount ?? 0,
         summary:
           (stats.data?.exceptionCount ?? 0) > 0
-            ? tr('Inbound or outbound orders blocked by exceptions.', '存在异常阻断单据，建议优先介入解阻。')
+            ? tr('Filter exception orders below, or click ↗ for center.', '点击卡片原地筛选下方异常单，点 ↗ 进入异常中心。')
             : tr('No blocked orders across active warehouses.', '当前仓内无异常阻断单据，运行平稳。'),
         tone: ((stats.data?.exceptionCount ?? 0) > 0 ? 'red' : 'green') as V4Tone,
         icon: <IconAlert size={16} />,
-        onClick: () => openPage('/exception/center', 'Exception Center'),
+        onCardClick: () => {
+          setPinnedDateLabel(null);
+          setFeedFilter('exception');
+          scrollToOrders();
+        },
+        onJumpClick: () => openPage('/exception/center', 'Exception Center'),
       },
       {
         key: 'low-stock',
@@ -391,11 +446,16 @@ const Dashboard: React.FC = () => {
         count: todoMap.inventory ?? 0,
         summary:
           (todoMap.inventory ?? 0) > 0
-            ? tr('SKUs below configured safety stock threshold.', '部分商品可用库存低于安全线，需补货或采购。')
+            ? tr('View SKUs below threshold on right, or ↗ for stock.', '点击定位下方低库存预警列表，点 ↗ 进入实时库存。')
             : tr('All tracked SKUs above safety threshold.', '全部已设安全线商品库存充足。'),
         tone: ((todoMap.inventory ?? 0) > 0 ? 'amber' : 'green') as V4Tone,
         icon: <IconWarehouse size={16} />,
-        onClick: () => openPage('/warehouse/inventory', 'Inventory Stock'),
+        onCardClick: () => {
+          setSelectedOrder(null);
+          setPreviewDetail(null);
+          scrollToOrders();
+        },
+        onJumpClick: () => openPage('/warehouse/inventory', 'Inventory Stock'),
       },
       {
         key: 'receiving',
@@ -403,11 +463,16 @@ const Dashboard: React.FC = () => {
         count: todoMap.receiving ?? 0,
         summary:
           (todoMap.receiving ?? 0) > 0
-            ? tr('Scheduled ASNs waiting at dock or check-in.', '到仓预约与待核验入库单等待收货登记。')
+            ? tr('Filter active inbound ASNs below, or ↗ for dock.', '点击卡片原地筛选下方待收货单，点 ↗ 进入收货页。')
             : tr('Dock receiving queue is completely clear.', '当前月台无积压待收货单据。'),
         tone: ((todoMap.receiving ?? 0) > 0 ? 'primary' : 'green') as V4Tone,
         icon: <IconInbound size={16} />,
-        onClick: () => openPage('/inbound/receiving', 'Inbound Receiving'),
+        onCardClick: () => {
+          setPinnedDateLabel(null);
+          setFeedFilter('receiving');
+          scrollToOrders();
+        },
+        onJumpClick: () => openPage('/inbound/receiving', 'Inbound Receiving'),
       },
       {
         key: 'putaway',
@@ -419,17 +484,77 @@ const Dashboard: React.FC = () => {
             : tr('All received cartons have been shelved.', '全部已收货物均已上架归位。'),
         tone: ((todoMap.putaway ?? 0) > 0 ? 'amber' : 'green') as V4Tone,
         icon: <IconOutbound size={16} />,
-        onClick: () => openPage('/inbound/putaway', 'Putaway Tasks'),
+        onCardClick: () => openPage('/inbound/putaway', 'Putaway Tasks'),
+        onJumpClick: () => openPage('/inbound/putaway', 'Putaway Tasks'),
       },
     ],
-    [stats.data?.exceptionCount, todoMap, tr, openPage],
+    [stats.data?.exceptionCount, todoMap, tr, openPage, scrollToOrders],
   );
 
   const filteredFeed = useMemo(() => {
-    if (feedFilter === 'all') return feedRows;
-    if (feedFilter === 'exception') return feedRows.filter((r) => r.status === 'EXCEPTION');
-    return feedRows.filter((r) => r.sourceType === feedFilter);
-  }, [feedRows, feedFilter]);
+    let base = feedRows;
+    if (feedFilter === 'exception') {
+      base = base.filter((r) => r.status === 'EXCEPTION');
+    } else if (feedFilter !== 'all') {
+      base = base.filter((r) => r.sourceType === feedFilter);
+    }
+    if (pinnedDateLabel) {
+      base = base.filter((r) => r.dateLabel === pinnedDateLabel);
+    }
+    return base;
+  }, [feedRows, feedFilter, pinnedDateLabel]);
+
+  const displayedFeed = useMemo(() => filteredFeed.slice(0, 8), [filteredFeed]);
+
+  // Linear-style keyboard navigation (↑ / ↓ / Enter / Esc) when previewing orders
+  useEffect(() => {
+    if (!selectedOrder) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSelectedOrder(null);
+        setPreviewDetail(null);
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        openPage(
+          selectedOrder.sourceType === 'receiving' ? '/inbound/receiving' : '/outbound/picking',
+          selectedOrder.sourceType === 'receiving' ? 'Receiving Orders' : 'Outbound Orders',
+        );
+        return;
+      }
+
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && displayedFeed.length > 0) {
+        e.preventDefault();
+        const curIdx = displayedFeed.findIndex((r) => r.id === selectedOrder.id);
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : (curIdx + delta + displayedFeed.length) % displayedFeed.length;
+        const nextRow = displayedFeed[nextIdx];
+        if (nextRow && nextRow.id !== selectedOrder.id) {
+          void loadOrderPreview(nextRow);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedOrder, displayedFeed, loadOrderPreview, openPage]);
 
   const capData = capacity.data;
   const capTotal = Math.max(1, capData?.total ?? 0);
@@ -447,18 +572,28 @@ const Dashboard: React.FC = () => {
         dataIndex: 'orderNo',
         sortable: true,
         mono: true,
-        render: (r) => (
-          <div className="flex items-center gap-2">
-            <span
-              className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
+        render: (r) => {
+          const isSelected = selectedOrder?.id === r.id;
+          return (
+            <div
+              className="flex items-center gap-2 pl-2 -ml-2 transition-all duration-120"
               style={{
-                backgroundColor:
-                  r.sourceType === 'receiving' ? 'var(--status-green)' : 'var(--text-heading)',
+                borderLeft: isSelected
+                  ? '3px solid var(--text-heading)'
+                  : '3px solid transparent',
               }}
-            />
-            <span className="font-semibold text-v4-heading">{r.orderNo}</span>
-          </div>
-        ),
+            >
+              <span
+                className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
+                style={{
+                  backgroundColor:
+                    r.sourceType === 'receiving' ? 'var(--status-green)' : 'var(--text-heading)',
+                }}
+              />
+              <span className="font-semibold text-v4-heading">{r.orderNo}</span>
+            </div>
+          );
+        },
       },
       ...(billingEnabled
         ? [
@@ -494,8 +629,39 @@ const Dashboard: React.FC = () => {
         render: (r) => <V4StatusPill label={r.status} tone={statusToTone(r.status)} />,
       },
     ],
-    [billingEnabled, tr],
+    [billingEnabled, selectedOrder?.id, tr],
   );
+
+  // Contextual quick floor shortcut for the currently previewed order
+  const quickFloorShortcut = useMemo(() => {
+    if (!selectedOrder) return null;
+    const st = previewDetail?.status || selectedOrder.status;
+    if (st === 'EXCEPTION') {
+      return {
+        label: tr('Resolve Exception', '处理异常'),
+        onClick: () => openPage('/outbound/exception', 'Exception Handling'),
+      };
+    }
+    if (selectedOrder.sourceType === 'receiving') {
+      return {
+        label: tr('Open PDA Receive', 'PDA 扫码收货'),
+        onClick: () => openPage('/pda', 'PDA Scanner'),
+      };
+    }
+    if (st === 'PICKED' || st === 'PACKING') {
+      return {
+        label: tr('S2 Pack Station', 'S2 打包工位'),
+        onClick: () => openPage('/floor/pack-by-sku', 'Pack Station'),
+      };
+    }
+    if (st === 'ALLOCATED' || st === 'WAVE_ASSIGNED' || st === 'PICKING') {
+      return {
+        label: tr('Pick Workbench', '拣货工作台'),
+        onClick: () => openPage('/outbound/pick-workbench', 'Pick Workbench'),
+      };
+    }
+    return null;
+  }, [selectedOrder, previewDetail?.status, tr, openPage]);
 
   const isBusy = stats.loading || activeTrend.loading || capacity.loading || feedLoading;
   const totalOutPeriod = useMemo(
@@ -545,9 +711,12 @@ const Dashboard: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <V4Segmented
+          <SlidingSegmented
             value={trendDays}
-            onChange={setTrendDays}
+            onChange={(next) => {
+              setTrendDays(next);
+              setPinnedDateLabel(null);
+            }}
             options={[
               { value: '7', label: tr('7 Days', '近 7 日') },
               { value: '30', label: tr('30 Days', '近 30 日') },
@@ -610,23 +779,30 @@ const Dashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Row 1: Priority Actions Today (4 Actionable Cards with Top-Right ↗) */}
+      {/* Row 1: Priority Actions Today (Card Body = In-Place Filter, ↗ Button = Direct Jump) */}
       <div>
         <div className="mb-2 flex items-center justify-between">
           <span className="text-[12px] font-semibold uppercase tracking-wider text-v4-muted">
             {tr('Priority Actions Today', '今日优先处理')}
           </span>
           <span className="text-[11.5px] text-v4-muted">
-            {tr('Click any card to jump directly to queue', '点击卡片直达作业队列')}
+            {tr('Click card to filter in place · Click ↗ to open full page', '点卡片原地聚焦筛选 · 点右上角 ↗ 直达完整页面')}
           </span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
           {priorityActions.map((card) => (
-            <button
+            <div
               key={card.key}
-              type="button"
-              onClick={card.onClick}
-              className="group flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-sm cursor-pointer"
+              role="button"
+              tabIndex={0}
+              onClick={card.onCardClick}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  card.onCardClick();
+                }
+              }}
+              className="group flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-card)',
                 borderColor: 'var(--border-subtle)',
@@ -663,107 +839,140 @@ const Dashboard: React.FC = () => {
                 </div>
                 <span className="flex items-center gap-1.5 shrink-0">
                   <V4StatusPill label={String(card.count)} tone={card.tone} showDot={false} />
-                  <ArrowUpRightIcon
-                    size={14}
-                    className="text-v4-muted transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-                  />
+                  <button
+                    type="button"
+                    title={tr('Open full workspace', '进入完整工作台')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      card.onJumpClick();
+                    }}
+                    className="flex h-6 w-6 items-center justify-center rounded-md border-0 bg-transparent text-v4-muted hover:bg-v4-elevated hover:text-v4-heading cursor-pointer transition-colors duration-120"
+                  >
+                    <ArrowUpRightIcon
+                      size={14}
+                      className="transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+                    />
+                  </button>
                 </span>
               </div>
               <p className="mt-2 mb-0 text-[11.5px] leading-relaxed text-v4-muted line-clamp-2">
                 {card.summary}
               </p>
-            </button>
+            </div>
           ))}
         </div>
       </div>
 
-      {/* Row 2: 4 Monochrome KPI Cards with Baseline Denominators + SVG Micro-Charts */}
+      {/* Row 2: 4 Live-Scrubbing Monochrome KPI Cards with Interactive SVG Micro-Charts */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        {/* Card 1: Today's Outbound + 7d Sparkline */}
+        {/* Card 1: Today's Outbound + Interactive 7d Sparkline */}
         <div
           onClick={() => openPage('/outbound/picking', 'Outbound Shipping')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:shadow-sm"
+          onMouseLeave={() => setHoverOutIdx(null)}
+          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-v4-muted">
-              {tr("Today's Outbound", '今日出库件数')}
+              {outScrubbing
+                ? tr(`Outbound · ${labels7[hoverOutIdx!] ?? ''}`, `出库量 · ${labels7[hoverOutIdx!] ?? ''}`)
+                : tr("Today's Outbound", '今日出库件数')}
             </span>
-            <DeltaPill current={stats.data?.todayOutbound ?? 0} previous={prevOutbound} />
+            <DeltaPill current={outDisplayVal ?? 0} previous={outComparePrev} />
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-[24px] font-bold tracking-tight text-v4-heading">
-              {stats.data ? stats.data.todayOutbound.toLocaleString() : '—'}
-            </span>
-            <span className="text-[12px] text-v4-muted">
-              / {prevOutbound.toLocaleString()} {tr('prev day', '昨日')}
-            </span>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <AnimatedNumber
+              value={outDisplayVal}
+              instant={outScrubbing}
+              className="text-[24px] font-bold tracking-tight text-v4-heading"
+            />
+            <span className="text-[12px] text-v4-muted tabular-nums">{outSubLabel}</span>
           </div>
-          <div className="mt-3">
-            <MiniSparkline values={out7Series} strokeColor="var(--text-heading)" height={38} />
+          <div className="mt-3" onClick={(e) => e.stopPropagation()}>
+            <MiniSparkline
+              values={out7Series}
+              hoveredIdx={hoverOutIdx}
+              onHoverIdx={setHoverOutIdx}
+              strokeColor="var(--text-heading)"
+              height={40}
+            />
           </div>
         </div>
 
-        {/* Card 2: Today's Inbound + 7d Mini Bar Chart */}
+        {/* Card 2: Today's Inbound + Interactive 7d Mini Bar Chart */}
         <div
           onClick={() => openPage('/inbound/receiving', 'Inbound Receiving')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:shadow-sm"
+          onMouseLeave={() => setHoverInIdx(null)}
+          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-v4-muted">
-              {tr("Today's Inbound", '今日入库件数')}
+              {inScrubbing
+                ? tr(`Inbound · ${labels7[hoverInIdx!] ?? ''}`, `入库量 · ${labels7[hoverInIdx!] ?? ''}`)
+                : tr("Today's Inbound", '今日入库件数')}
             </span>
-            <DeltaPill current={stats.data?.todayInbound ?? 0} previous={prevInbound} />
+            <DeltaPill current={inDisplayVal ?? 0} previous={inComparePrev} />
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-[24px] font-bold tracking-tight text-v4-heading">
-              {stats.data ? stats.data.todayInbound.toLocaleString() : '—'}
-            </span>
-            <span className="text-[12px] text-v4-muted">
-              / {prevInbound.toLocaleString()} {tr('prev day', '昨日')}
-            </span>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <AnimatedNumber
+              value={inDisplayVal}
+              instant={inScrubbing}
+              className="text-[24px] font-bold tracking-tight text-v4-heading"
+            />
+            <span className="text-[12px] text-v4-muted tabular-nums">{inSubLabel}</span>
           </div>
-          <div className="mt-3">
-            <MiniBarSpark values={in7Series} height={38} />
+          <div className="mt-3" onClick={(e) => e.stopPropagation()}>
+            <MiniBarSpark
+              values={in7Series}
+              hoveredIdx={hoverInIdx}
+              onHoverIdx={setHoverInIdx}
+              height={40}
+            />
           </div>
         </div>
 
-        {/* Card 3: Bin Utilization + 4x10 Waffle Dot Matrix */}
+        {/* Card 3: Bin Utilization + Interactive 4x10 Waffle Dot Matrix */}
         <div
           onClick={() => openPage('/warehouse/location', 'Bin Location Map')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:shadow-sm"
+          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-v4-muted">
-              {tr('Bin Utilization', '库位占用率')}
+              {hoveredZone
+                ? tr(`Zone ${hoveredZone}`, `库区 ${hoveredZone}`)
+                : tr('Bin Utilization', '库位占用率')}
             </span>
             <span className="text-[11.5px] font-semibold tabular-nums text-v4-heading">
               {capData ? `${capData.utilizationRate}%` : '—'}
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-[24px] font-bold tracking-tight text-v4-heading">
-              {capData ? capUsed.toLocaleString() : '—'}
-            </span>
-            <span className="text-[12px] text-v4-muted">
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <AnimatedNumber
+              value={capData ? capUsed : null}
+              className="text-[24px] font-bold tracking-tight text-v4-heading"
+            />
+            <span className="text-[12px] text-v4-muted tabular-nums">
               / {capData ? capData.total.toLocaleString() : '—'} {tr('bins', '库位')}
             </span>
           </div>
-          <div className="mt-3">
+          <div className="mt-3" onClick={(e) => e.stopPropagation()}>
             <MiniWaffleGrid
               occupied={capData?.occupied ?? 0}
               reserved={capData?.reserved ?? 0}
+              empty={capData?.empty ?? 0}
               total={capData?.total ?? 40}
+              activeBucket={activeCapBucket}
+              onHoverBucket={setActiveCapBucket}
             />
           </div>
         </div>
 
-        {/* Card 4: Active SKUs & Handover Queue + Segmented Bar */}
+        {/* Card 4: Active SKUs & Handover Queue + Interactive Segmented Bar */}
         <div
           onClick={() => openPage('/warehouse/inventory', 'Inventory Stock')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:shadow-sm"
+          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
           style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center justify-between gap-2">
@@ -774,23 +983,36 @@ const Dashboard: React.FC = () => {
               {tr(`${stats.data?.pendingSignout ?? 0} handover`, `${stats.data?.pendingSignout ?? 0} 待交接`)}
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5 tabular-nums">
-            <span className="text-[24px] font-bold tracking-tight text-v4-heading">
-              {stats.data ? stats.data.totalSkus.toLocaleString() : '—'}
-            </span>
-            <span className="text-[12px] text-v4-muted">
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <AnimatedNumber
+              value={stats.data?.totalSkus}
+              className="text-[24px] font-bold tracking-tight text-v4-heading"
+            />
+            <span className="text-[12px] text-v4-muted tabular-nums">
               / {todoMap.inventory ?? 0} {tr('low stock', '低库存')}
             </span>
           </div>
-          <div className="mt-4 space-y-1.5">
+          <div className="mt-4 space-y-1.5" onClick={(e) => e.stopPropagation()}>
             <MiniSegmentedBar
               segments={[
                 {
+                  key: 'healthy',
+                  label: tr('Healthy SKUs', '库存健康'),
                   value: Math.max(0, (stats.data?.totalSkus ?? 0) - (todoMap.inventory ?? 0)),
                   color: 'var(--text-heading)',
                 },
-                { value: todoMap.inventory ?? 0, color: 'var(--status-amber)' },
-                { value: stats.data?.exceptionCount ?? 0, color: 'var(--status-red)' },
+                {
+                  key: 'low',
+                  label: tr('Low Stock', '低库存预警'),
+                  value: todoMap.inventory ?? 0,
+                  color: 'var(--status-amber)',
+                },
+                {
+                  key: 'exc',
+                  label: tr('Exceptions', '异常单'),
+                  value: stats.data?.exceptionCount ?? 0,
+                  color: 'var(--status-red)',
+                },
               ]}
             />
             <div className="flex items-center justify-between text-[10.5px] text-v4-muted tabular-nums">
@@ -801,7 +1023,7 @@ const Dashboard: React.FC = () => {
         </div>
       </div>
 
-      {/* Row 3: 2:1 Throughput Bar+Line Combo Chart + Warehouse Capacity & Per-Zone Bars */}
+      {/* Row 3: 2:1 Magnetic Throughput Combo Chart + Warehouse Capacity & Interactive Per-Zone Bars */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <V4Card
           className="xl:col-span-8"
@@ -815,6 +1037,12 @@ const Dashboard: React.FC = () => {
             points={comboPoints}
             outboundLabel={tr('Outbound', '出库')}
             inboundLabel={tr('Inbound', '入库')}
+            breakdownDimension={activeTrend.data?.breakdownDimension ?? (billingEnabled ? 'customer' : 'carrier')}
+            pinnedDateLabel={pinnedDateLabel}
+            onTogglePinDate={(label) => {
+              setPinnedDateLabel(label);
+              if (label) scrollToOrders();
+            }}
           />
         </V4Card>
 
@@ -861,26 +1089,49 @@ const Dashboard: React.FC = () => {
             />
 
             {topZones.length > 0 && (
-              <div className="space-y-2 border-t border-v4-border pt-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-v4-muted">
-                  {tr('Top Zones', '核心库区占用')}
+              <div className="space-y-1.5 border-t border-v4-border pt-3">
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-v4-muted">
+                  <span>{tr('Top Zones', '核心库区占用')}</span>
+                  <span className="font-normal normal-case">{tr('Click to inspect', '点击进入库位')}</span>
                 </div>
                 {topZones.map((z) => {
                   const pct = Math.min(100, Math.max(0, Math.round(z.utilizationRate)));
+                  const isHov = hoveredZone === z.zone;
                   return (
-                    <div key={z.zone} className="space-y-1">
+                    <button
+                      key={z.zone}
+                      type="button"
+                      onMouseEnter={() => {
+                        setHoveredZone(z.zone);
+                        setActiveCapBucket('occupied');
+                      }}
+                      onMouseLeave={() => {
+                        setHoveredZone(null);
+                        setActiveCapBucket(null);
+                      }}
+                      onClick={() =>
+                        openPage(
+                          `/warehouse/location?zone=${encodeURIComponent(z.zone)}`,
+                          'Bin Location Map',
+                        )
+                      }
+                      className="w-full rounded-lg border-0 bg-transparent px-1.5 py-1 text-left cursor-pointer transition-colors duration-120 hover:bg-v4-elevated"
+                    >
                       <div className="flex items-center justify-between text-[11.5px] tabular-nums">
-                        <span className="font-medium text-v4-heading truncate">{z.zone}</span>
+                        <span className="font-medium text-v4-heading truncate flex items-center gap-1">
+                          <span>{z.zone}</span>
+                          {isHov && <ArrowUpRightIcon size={11} className="text-v4-muted" />}
+                        </span>
                         <span className="text-v4-muted">
                           {z.occupied + z.reserved}/{z.total} ({pct}%)
                         </span>
                       </div>
                       <div
-                        className="h-[5px] w-full overflow-hidden rounded-full"
+                        className="mt-1 h-[5px] w-full overflow-hidden rounded-full"
                         style={{ backgroundColor: 'var(--bg-elevated)' }}
                       >
                         <div
-                          className="h-full rounded-full transition-all duration-150"
+                          className="h-full rounded-full"
                           style={{
                             width: `${pct}%`,
                             backgroundColor:
@@ -889,10 +1140,11 @@ const Dashboard: React.FC = () => {
                                 : pct >= 75
                                   ? 'var(--status-amber)'
                                   : 'var(--text-heading)',
+                            transition: 'width 180ms cubic-bezier(0.22, 1, 0.36, 1)',
                           }}
                         />
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -961,16 +1213,35 @@ const Dashboard: React.FC = () => {
       )}
 
       {/* Row 4: 2:1 Interactive Orders Queue ↔ Contextual Right Preview / Alerts */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+      <div ref={ordersSectionRef} className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         <V4Card
           className="xl:col-span-8"
-          title={tr('Recent Operations Orders', '近期作业单据')}
+          title={
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{tr('Recent Operations Orders', '近期作业单据')}</span>
+              {pinnedDateLabel && (
+                <button
+                  type="button"
+                  onClick={() => setPinnedDateLabel(null)}
+                  className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+                  style={{
+                    borderColor: 'var(--text-heading)',
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-heading)',
+                  }}
+                >
+                  <span>{tr(`Filtered: ${pinnedDateLabel}`, `已筛选：${pinnedDateLabel}`)}</span>
+                  <span>×</span>
+                </button>
+              )}
+            </div>
+          }
           subtitle={tr(
-            'Click any row to inspect line items inline on the right without leaving the overview',
-            '点击任意单据行，右侧原地展开 SKU 明细与快捷入口（按需加载）',
+            'Click a row to inspect inline on the right · Use ↑ ↓ Enter Esc for keyboard triage',
+            '点击单据右侧原地预览 · 支持键盘 ↑ ↓ 切单、Enter 打开、Esc 返回',
           )}
           extra={
-            <V4Segmented
+            <SlidingSegmented
               value={feedFilter}
               onChange={setFeedFilter}
               options={[
@@ -996,12 +1267,19 @@ const Dashboard: React.FC = () => {
         >
           <V4DataTable
             columns={columns}
-            dataSource={filteredFeed.slice(0, 8)}
+            dataSource={displayedFeed}
             rowKey="id"
             loading={feedLoading}
             selectedRowKey={selectedOrder?.id ?? null}
             onRowClick={(row) => void handleSelectOrderRow(row)}
-            emptyText={tr('No active orders in this filter', '当前筛选条件下暂无作业单据')}
+            emptyText={
+              pinnedDateLabel
+                ? tr(
+                    `No recent orders created on ${pinnedDateLabel}. Click the date pill above to clear filter.`,
+                    `${pinnedDateLabel} 暂无近期作业单据，点击上方日期胶囊可清除筛选。`,
+                  )
+                : tr('No active orders in this filter', '当前筛选条件下暂无作业单据')
+            }
             rowActions={(row) => [
               {
                 key: 'preview',
@@ -1033,7 +1311,7 @@ const Dashboard: React.FC = () => {
           }
           subtitle={
             selectedOrder
-              ? tr('Loaded on demand from live order record', '按需拉取并缓存当前单据明细')
+              ? tr('Loaded on demand with local cache', '按需拉取并缓存当前单据明细')
               : tr('Priority exceptions and SKUs below safety threshold', '待处理异常单据与低于安全库存阈值的商品')
           }
         >
@@ -1054,6 +1332,8 @@ const Dashboard: React.FC = () => {
                   selectedOrder.sourceType === 'receiving' ? 'Receiving Orders' : 'Outbound Orders',
                 )
               }
+              onQuickFloorAction={quickFloorShortcut?.onClick}
+              quickFloorLabel={quickFloorShortcut?.label}
             />
           ) : alertItems.length === 0 ? (
             <div className="py-10 text-center text-[13px] text-v4-muted">
@@ -1066,7 +1346,7 @@ const Dashboard: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => openPage(item.targetPath, item.detail)}
-                  className="group flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition-all duration-150 hover:-translate-y-0.5 cursor-pointer"
+                  className="group flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition-all duration-150 hover:-translate-y-[1px] cursor-pointer"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     borderColor: 'var(--border-subtle)',

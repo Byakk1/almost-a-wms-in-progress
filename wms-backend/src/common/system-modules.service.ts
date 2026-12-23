@@ -84,7 +84,19 @@ export class SystemModulesService {
       return { ...DEFAULT_STATE };
     }
 
-    const row = await repo.findUnique({ where: { id: 'default' } });
+    let row: any = null;
+    try {
+      row = await repo.findUnique({ where: { id: 'default' } });
+    } catch (err: any) {
+      // Graceful fallback when running against a database that has not yet applied
+      // s5_1_system_module_config_additive.sql (Prisma P2021: table does not exist).
+      if (err?.code === 'P2021') {
+        const fallback: SystemModulesState = { ...DEFAULT_STATE };
+        this.cache = { value: fallback, expiresAt: Date.now() + CACHE_TTL_MS };
+        return fallback;
+      }
+      throw err;
+    }
     if (!row) {
       const state: SystemModulesState = { ...DEFAULT_STATE };
       this.cache = { value: state, expiresAt: Date.now() + CACHE_TTL_MS };

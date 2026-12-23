@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
+import { SystemModulesService } from '../common/system-modules.service';
 
 /**
  * Single-pass O(N + D) daily bucket aggregation.
@@ -39,7 +40,10 @@ export function bucketDailySeries<T>(
 
 @Injectable()
 export class DashboardService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly systemModules?: SystemModulesService,
+  ) {}
 
   // Start of the current calendar day (server local time); basis for "today" metrics.
   private startOfToday(): Date {
@@ -105,15 +109,25 @@ export class DashboardService {
     });
     const rangeStart = buckets[0].start;
 
-    const [receiving, outbound] = await Promise.all([
+    const [receiving, outbound, billingEnabled] = await Promise.all([
       this.prisma.receivingOrder.findMany({
         where: { ...whFilter, createdAt: { gte: rangeStart } },
         select: { createdAt: true, actualQuantity: true },
       }),
       this.prisma.outboundItem.findMany({
         where: { outboundOrder: { ...whFilter, createdAt: { gte: rangeStart } } },
-        select: { packedQty: true, outboundOrder: { select: { createdAt: true } } },
+        select: {
+          packedQty: true,
+          outboundOrder: {
+            select: {
+              createdAt: true,
+              carrier: true,
+              customer: { select: { name: true, code: true } },
+            },
+          },
+        },
       }),
+      this.systemModules ? this.systemModules.isModuleEnabled('billing') : Promise.resolve(true),
     ]);
 
     const labels = buckets.map((b) => b.label);
@@ -134,7 +148,44 @@ export class DashboardService {
       (o) => o.packedQty,
     );
 
-    return { labels, inbound, outbound: outboundSeries };
+    // Mode-aware Top 4 daily breakdown: 3PL slices by Customer; 1PL slices by Carrier / Channel.
+    const breakdownDimension: 'customer' | 'carrier' = billingEnabled ? 'customer' : 'carrier';
+    const dayMaps: Array<Map<string, number>> = Array.from({ length: len }, () => new Map());
+    const DAY_MS = 86_400_000;
+    const rangeStartMs = startsMs[0];
+    const rangeEndMs = endsMs[len - 1];
+
+    for (let i = 0; i < outbound.length; i++) {
+      const o = outbound[i];
+      const qty = Number(o.packedQty ?? 0);
+      if (qty <= 0) continue;
+      const ts = o.outboundOrder.createdAt.getTime();
+      if (ts < rangeStartMs || ts >= rangeEndMs) continue;
+      let idx = Math.floor((ts - rangeStartMs) / DAY_MS);
+      if (idx >= len) idx = len - 1;
+      while (idx > 0 && ts < startsMs[idx]) idx--;
+      while (idx + 1 < len && ts >= endsMs[idx]) idx++;
+      if (ts < startsMs[idx] || ts >= endsMs[idx]) continue;
+
+      const key = billingEnabled
+        ? (o.outboundOrder.customer?.name?.trim() || o.outboundOrder.customer?.code?.trim() || 'Unknown')
+        : (o.outboundOrder.carrier?.trim() || 'Unassigned');
+      dayMaps[idx].set(key, (dayMaps[idx].get(key) ?? 0) + qty);
+    }
+
+    const topBreakdown = dayMaps.map((m, idx) => {
+      const dayTotal = Math.max(1, outboundSeries[idx] ?? 0);
+      return [...m.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 4)
+        .map(([label, qty]) => ({
+          label,
+          qty,
+          pct: Math.min(100, Math.round((qty / dayTotal) * 100)),
+        }));
+    });
+
+    return { labels, inbound, outbound: outboundSeries, breakdownDimension, topBreakdown };
   }
 
   async todos() {

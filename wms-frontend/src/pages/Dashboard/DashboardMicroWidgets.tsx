@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { V4StatusPill, type V4Tone } from '../../components/v4';
 import { useI18n } from '../../i18n';
 
@@ -24,7 +24,171 @@ export const ArrowUpRightIcon: React.FC<{ size?: number; className?: string }> =
   </svg>
 );
 
-/** Compact semantic trend delta badge (e.g. "+14%" green, "-6%" red, "0%" neutral). */
+/**
+ * 180ms requestAnimationFrame ease-out numeric tween with tabular-nums stability.
+ * Set `instant` during pointer scrubbing so KPI hover feedback stays zero-latency.
+ */
+export const AnimatedNumber: React.FC<{
+  value: number | null | undefined;
+  instant?: boolean;
+  suffix?: string;
+  className?: string;
+}> = ({ value, instant = false, suffix = '', className = '' }) => {
+  const [display, setDisplay] = useState<number>(value ?? 0);
+  const fromRef = useRef<number>(value ?? 0);
+
+  useEffect(() => {
+    if (value == null) return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (instant || reduced || fromRef.current === value) {
+      fromRef.current = value;
+      setDisplay(value);
+      return;
+    }
+
+    const startVal = fromRef.current;
+    const diff = value - startVal;
+    const duration = 180;
+    const startTs = performance.now();
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - startTs) / duration);
+      // cubic ease-out (0.22, 1, 0.36, 1 approximation)
+      const eased = 1 - Math.pow(1 - t, 3);
+      const next = Math.round(startVal + diff * eased);
+      setDisplay(next);
+      if (t < 1) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        fromRef.current = value;
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      fromRef.current = value;
+    };
+  }, [value, instant]);
+
+  if (value == null) return <span className={`tabular-nums ${className}`}>—</span>;
+  return (
+    <span className={`tabular-nums ${className}`}>
+      {display.toLocaleString()}
+      {suffix}
+    </span>
+  );
+};
+
+/** Sliding-pill segmented control with 160ms spring-like ease indicator. */
+export interface SlidingSegmentedOption<T extends string> {
+  readonly value: T;
+  readonly label: string;
+  readonly count?: number;
+}
+
+export function SlidingSegmented<T extends string>({
+  value,
+  onChange,
+  options,
+  size = 'sm',
+}: {
+  value: T;
+  onChange: (next: T) => void;
+  options: readonly SlidingSegmentedOption<T>[];
+  size?: 'sm' | 'md';
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+  });
+
+  const measure = () => {
+    const activeBtn = btnRefs.current[value];
+    if (!activeBtn) return;
+    setPill({
+      left: activeBtn.offsetLeft,
+      width: activeBtn.offsetWidth,
+      ready: true,
+    });
+  };
+
+  useLayoutEffect(() => {
+    measure();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, options.length, options.map((o) => `${o.label}:${o.count ?? ''}`).join('|')]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  const padCls = size === 'sm' ? 'h-7 px-2.5 text-[11.5px]' : 'h-8 px-3 text-[12px]';
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative inline-flex items-center rounded-lg p-[3px] border select-none"
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      {pill.ready && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[3px] bottom-[3px] rounded-[6px] shadow-xs"
+          style={{
+            left: 0,
+            width: pill.width,
+            transform: `translate3d(${pill.left}px, 0, 0)`,
+            backgroundColor: 'var(--bg-card)',
+            border: '1px solid var(--border-subtle)',
+            transition: 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1)',
+          }}
+        />
+      )}
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            ref={(node) => {
+              btnRefs.current[opt.value] = node;
+            }}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={`relative z-10 inline-flex items-center gap-1.5 rounded-[6px] border-0 bg-transparent font-medium cursor-pointer transition-colors duration-120 ${padCls}`}
+            style={{
+              color: active ? 'var(--text-heading)' : 'var(--text-secondary)',
+            }}
+          >
+            <span>{opt.label}</span>
+            {opt.count !== undefined && (
+              <span
+                className="tabular-nums text-[10.5px] font-semibold"
+                style={{ opacity: active ? 0.85 : 0.6 }}
+              >
+                {opt.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Compact semantic trend delta badge (e.g. "+14%" green, "-6%" red, "Flat" neutral). */
 export const DeltaPill: React.FC<{ current: number; previous: number }> = ({
   current,
   previous,
@@ -75,22 +239,25 @@ export const DeltaPill: React.FC<{ current: number; previous: number }> = ({
   );
 };
 
-/** Lightweight SVG sparkline with area fade for KPI cards. */
+/** Interactive SVG sparkline that scrubs the parent KPI card headline on hover. */
 export const MiniSparkline: React.FC<{
   values: readonly number[];
+  hoveredIdx: number | null;
+  onHoverIdx: (idx: number | null) => void;
   strokeColor?: string;
   height?: number;
-}> = ({ values, strokeColor = 'var(--text-heading)', height = 40 }) => {
+}> = ({ values, hoveredIdx, onHoverIdx, strokeColor = 'var(--text-heading)', height = 42 }) => {
   const safe = values.length > 1 ? values : [0, values[0] ?? 0];
-  const W = 160;
+  const W = 180;
   const H = height;
-  const pad = 4;
+  const padX = 6;
+  const padY = 5;
   const max = Math.max(1, ...safe);
-  const stepX = (W - pad * 2) / (safe.length - 1);
+  const stepX = (W - padX * 2) / (safe.length - 1);
 
   const pts = safe.map((v, i) => ({
-    x: pad + i * stepX,
-    y: H - pad - ((v / max) * (H - pad * 2)),
+    x: padX + i * stepX,
+    y: H - padY - (v / max) * (H - padY * 2),
   }));
 
   let line = `M ${pts[0].x} ${pts[0].y}`;
@@ -99,72 +266,135 @@ export const MiniSparkline: React.FC<{
     line += ` C ${cx} ${pts[i].y}, ${cx} ${pts[i + 1].y}, ${pts[i + 1].x} ${pts[i + 1].y}`;
   }
   const area = `${line} L ${pts[pts.length - 1].x} ${H} L ${pts[0].x} ${H} Z`;
-  const last = pts[pts.length - 1];
+  const focusIdx = hoveredIdx !== null ? Math.min(hoveredIdx, pts.length - 1) : pts.length - 1;
+  const focusPt = pts[focusIdx];
+  const hitW = W / pts.length;
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height }} aria-hidden="true">
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full overflow-visible"
+      style={{ height }}
+      onMouseLeave={() => onHoverIdx(null)}
+      role="img"
+      aria-label="7-day trend sparkline"
+    >
       <defs>
-        <linearGradient id="dashMiniSparkFill" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id="dashMiniSparkFillV46" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={strokeColor} stopOpacity="0.16" />
           <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path d={area} fill="url(#dashMiniSparkFill)" />
+      <path d={area} fill="url(#dashMiniSparkFillV46)" />
       <path
         d={line}
         fill="none"
         stroke={strokeColor}
-        strokeWidth="1.8"
+        strokeWidth="1.9"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx={last.x} cy={last.y} r="3" fill={strokeColor} />
+      {hoveredIdx !== null && (
+        <line
+          x1={focusPt.x}
+          y1={2}
+          x2={focusPt.x}
+          y2={H}
+          stroke="var(--border-strong, var(--border-subtle))"
+          strokeWidth="1"
+          strokeDasharray="2 2"
+        />
+      )}
+      <circle
+        cx={focusPt.x}
+        cy={focusPt.y}
+        r={hoveredIdx !== null ? 4 : 3}
+        fill="var(--bg-card)"
+        stroke={strokeColor}
+        strokeWidth="2.2"
+        style={{ transition: 'cx 120ms ease, cy 120ms ease, r 120ms ease' }}
+      />
+      {pts.map((p, idx) => (
+        <rect
+          key={idx}
+          x={Math.max(0, p.x - hitW / 2)}
+          y={0}
+          width={hitW}
+          height={H}
+          fill="transparent"
+          style={{ cursor: 'crosshair' }}
+          onMouseEnter={() => onHoverIdx(idx)}
+        />
+      ))}
     </svg>
   );
 };
 
-/** 7-bar monochrome vertical mini bar chart for KPI cards. */
+/** Interactive 7-bar monochrome vertical mini bar chart that scrubs parent KPI card on hover. */
 export const MiniBarSpark: React.FC<{
   values: readonly number[];
+  hoveredIdx: number | null;
+  onHoverIdx: (idx: number | null) => void;
   height?: number;
-}> = ({ values, height = 40 }) => {
+}> = ({ values, hoveredIdx, onHoverIdx, height = 42 }) => {
   const safe = values.length > 0 ? values.slice(-10) : [0, 0, 0, 0, 0, 0, 0];
   const max = Math.max(1, ...safe);
-  const W = 160;
+  const W = 180;
   const H = height;
   const gap = 5;
-  const barW = Math.max(6, (W - gap * (safe.length - 1)) / safe.length);
+  const slotW = W / safe.length;
+  const barW = Math.max(8, (W - gap * (safe.length - 1)) / safe.length);
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height }} aria-hidden="true">
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="w-full"
+      style={{ height }}
+      onMouseLeave={() => onHoverIdx(null)}
+      role="img"
+      aria-label="7-day volume bars"
+    >
       {safe.map((v, i) => {
-        const isLast = i === safe.length - 1;
+        const isFocus = hoveredIdx !== null ? i === hoveredIdx : i === safe.length - 1;
         const barH = Math.max(4, (v / max) * (H - 4));
         const x = i * (barW + gap);
         const y = H - barH;
         return (
-          <rect
+          <g
             key={i}
-            x={x}
-            y={y}
-            width={barW}
-            height={barH}
-            rx="3"
-            fill={isLast ? 'var(--text-heading)' : 'var(--border-strong, var(--border-subtle))'}
-            opacity={isLast ? 0.92 : 0.72}
-          />
+            style={{ cursor: 'crosshair' }}
+            onMouseEnter={() => onHoverIdx(i)}
+          >
+            <rect x={i * slotW} y={0} width={slotW} height={H} fill="transparent" />
+            <rect
+              x={x}
+              y={y}
+              width={barW}
+              height={barH}
+              rx="3"
+              fill={isFocus ? 'var(--text-heading)' : 'var(--border-strong, var(--border-subtle))'}
+              opacity={isFocus ? 0.95 : hoveredIdx !== null ? 0.42 : 0.7}
+              style={{ transition: 'fill 120ms ease, opacity 120ms ease, height 150ms ease, y 150ms ease' }}
+            />
+          </g>
         );
       })}
     </svg>
   );
 };
 
-/** 4x10 dot-matrix waffle grid visualizing bin capacity occupancy (occupied / reserved / empty). */
+export type CapacityBucket = 'occupied' | 'reserved' | 'empty';
+
+/** Interactive 4x10 dot-matrix waffle grid with bucket hover highlight & mini tooltip pill. */
 export const MiniWaffleGrid: React.FC<{
   occupied: number;
   reserved: number;
+  empty: number;
   total: number;
-}> = ({ occupied, reserved, total }) => {
+  activeBucket: CapacityBucket | null;
+  onHoverBucket: (bucket: CapacityBucket | null) => void;
+}> = ({ occupied, reserved, empty, total, activeBucket, onHoverBucket }) => {
+  const { tr } = useI18n();
   const cols = 10;
   const rows = 4;
   const cells = cols * rows;
@@ -172,89 +402,200 @@ export const MiniWaffleGrid: React.FC<{
   const occCells = Math.min(cells, Math.round((occupied / denom) * cells));
   const resCells = Math.min(cells - occCells, Math.round((reserved / denom) * cells));
 
+  const bucketInfo: Record<CapacityBucket, { label: string; count: number; pct: number }> = {
+    occupied: {
+      label: tr('Occupied', '已占用'),
+      count: occupied,
+      pct: Math.round((occupied / denom) * 100),
+    },
+    reserved: {
+      label: tr('Reserved', '预留'),
+      count: reserved,
+      pct: Math.round((reserved / denom) * 100),
+    },
+    empty: {
+      label: tr('Available', '空闲'),
+      count: empty,
+      pct: Math.round((empty / denom) * 100),
+    },
+  };
+
   return (
-    <div
-      className="grid gap-[4px]"
-      style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
-      aria-hidden="true"
-    >
-      {Array.from({ length: cells }, (_, idx) => {
-        let bg = 'var(--border-subtle)';
-        let opacity = 0.55;
-        if (idx < occCells) {
-          bg = 'var(--text-heading)';
-          opacity = 0.9;
-        } else if (idx < occCells + resCells) {
-          bg = 'var(--status-amber)';
-          opacity = 0.85;
-        }
-        return (
-          <span
-            key={idx}
-            className="block h-[7px] rounded-[2px]"
-            style={{ backgroundColor: bg, opacity }}
-          />
-        );
-      })}
+    <div className="relative" onMouseLeave={() => onHoverBucket(null)}>
+      {activeBucket && (
+        <div
+          className="pointer-events-none absolute -top-7 right-0 z-20 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shadow-sm whitespace-nowrap"
+          style={{
+            backgroundColor: 'var(--bg-card)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-heading)',
+          }}
+        >
+          {bucketInfo[activeBucket].label}: {bucketInfo[activeBucket].count} ({bucketInfo[activeBucket].pct}%)
+        </div>
+      )}
+      <div
+        className="grid gap-[4px]"
+        style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+      >
+        {Array.from({ length: cells }, (_, idx) => {
+          const bucket: CapacityBucket =
+            idx < occCells ? 'occupied' : idx < occCells + resCells ? 'reserved' : 'empty';
+          const bg =
+            bucket === 'occupied'
+              ? 'var(--text-heading)'
+              : bucket === 'reserved'
+                ? 'var(--status-amber)'
+                : 'var(--border-subtle)';
+          const highlighted = activeBucket === null || activeBucket === bucket;
+          const opacity = highlighted
+            ? bucket === 'empty'
+              ? 0.65
+              : 0.92
+            : 0.22;
+
+          return (
+            <span
+              key={idx}
+              onMouseEnter={() => onHoverBucket(bucket)}
+              className="block h-[8px] rounded-[2px] cursor-crosshair"
+              style={{
+                backgroundColor: bg,
+                opacity,
+                transform: activeBucket === bucket ? 'scale(1.08)' : 'scale(1)',
+                transition: 'opacity 120ms ease, transform 120ms ease',
+              }}
+            />
+          );
+        })}
+      </div>
     </div>
   );
 };
 
-/** Multi-segment horizontal indicator bar for compact KPI cards. */
+/** Interactive segmented bar with subtle hover readout. */
 export const MiniSegmentedBar: React.FC<{
-  segments: ReadonlyArray<{ value: number; color: string }>;
+  segments: ReadonlyArray<{ key: string; label: string; value: number; color: string }>;
 }> = ({ segments }) => {
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const total = Math.max(
     1,
     segments.reduce((sum, s) => sum + Math.max(0, s.value), 0),
   );
+  const activeSeg = segments.find((s) => s.key === hoveredKey);
+
   return (
-    <div
-      className="flex h-[8px] w-full overflow-hidden rounded-full gap-[2px]"
-      style={{ backgroundColor: 'var(--bg-elevated)' }}
-      aria-hidden="true"
-    >
-      {segments.map((seg, i) => {
-        const pct = (Math.max(0, seg.value) / total) * 100;
-        if (pct <= 0) return null;
-        return (
-          <span
-            key={i}
-            className="h-full rounded-full transition-all duration-150"
-            style={{ width: `${pct}%`, backgroundColor: seg.color }}
-          />
-        );
-      })}
+    <div className="relative" onMouseLeave={() => setHoveredKey(null)}>
+      {activeSeg && (
+        <div
+          className="pointer-events-none absolute -top-7 right-0 z-20 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shadow-sm whitespace-nowrap"
+          style={{
+            backgroundColor: 'var(--bg-card)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-heading)',
+          }}
+        >
+          {activeSeg.label}: {activeSeg.value.toLocaleString()} ({Math.round((activeSeg.value / total) * 100)}%)
+        </div>
+      )}
+      <div
+        className="flex h-[9px] w-full overflow-hidden rounded-full gap-[2px]"
+        style={{ backgroundColor: 'var(--bg-elevated)' }}
+      >
+        {segments.map((seg) => {
+          const pct = (Math.max(0, seg.value) / total) * 100;
+          if (pct <= 0) return null;
+          const dimmed = hoveredKey !== null && hoveredKey !== seg.key;
+          return (
+            <span
+              key={seg.key}
+              onMouseEnter={() => setHoveredKey(seg.key)}
+              className="h-full rounded-full cursor-crosshair"
+              style={{
+                width: `${pct}%`,
+                backgroundColor: seg.color,
+                opacity: dimmed ? 0.35 : 0.95,
+                transition: 'width 180ms ease, opacity 120ms ease',
+              }}
+            />
+          );
+        })}
+      </div>
     </div>
   );
 };
+
+export interface BreakdownSlice {
+  readonly label: string;
+  readonly qty: number;
+  readonly pct: number;
+}
 
 export interface ComboDayPoint {
   readonly label: string;
   readonly outbound: number;
   readonly inbound: number;
+  readonly breakdown?: readonly BreakdownSlice[];
 }
 
 /**
- * Monochrome-first Bar + Line Combo Chart with floating hover comparison tooltip.
- * Bars = Outbound volume; Smooth Line = Inbound volume.
+ * V4.6 Magnetic Bar + Line Combo Chart:
+ * - Tooltip hidden until hover or click-pin (zero default occlusion).
+ * - Vertical crosshair & rich popover glide smoothly with 120ms cubic-bezier(0.22, 1, 0.36, 1).
+ * - Clickable legend isolates Outbound or Inbound series.
+ * - Click any bar to pin/unpin date and cross-filter the Recent Operations Orders table below.
+ * - Rich Top-4 Customer (3PL) / Carrier (1PL) animated breakdown bars inside popover.
  */
 export const ThroughputComboChart: React.FC<{
   points: readonly ComboDayPoint[];
   outboundLabel: string;
   inboundLabel: string;
+  breakdownDimension?: 'customer' | 'carrier';
+  pinnedDateLabel: string | null;
+  onTogglePinDate: (dateLabel: string | null) => void;
   height?: number;
-}> = ({ points, outboundLabel, inboundLabel, height = 256 }) => {
+}> = ({
+  points,
+  outboundLabel,
+  inboundLabel,
+  breakdownDimension = 'customer',
+  pinnedDateLabel,
+  onTogglePinDate,
+  height = 264,
+}) => {
   const { tr } = useI18n();
   const safePoints = useMemo(
-    () => (points.length > 0 ? points : [{ label: '—', outbound: 0, inbound: 0 }]),
+    () => (points.length > 0 ? points : [{ label: '—', outbound: 0, inbound: 0, breakdown: [] }]),
     [points],
   );
-  const [activeIdx, setActiveIdx] = useState<number>(() => Math.max(0, safePoints.length - 1));
-  const clampedIdx = Math.min(activeIdx, safePoints.length - 1);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [seriesMode, setSeriesMode] = useState<'all' | 'outbound' | 'inbound'>('all');
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [wrapWidth, setWrapWidth] = useState<number>(740);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) setWrapWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const pinnedIdx = useMemo(() => {
+    if (!pinnedDateLabel) return null;
+    const found = safePoints.findIndex((p) => p.label === pinnedDateLabel);
+    return found >= 0 ? found : null;
+  }, [safePoints, pinnedDateLabel]);
+
+  const activeIdx = hoveredIdx ?? pinnedIdx;
+  const showOverlay = activeIdx !== null;
+  const selIdx = activeIdx ?? safePoints.length - 1;
 
   const W = 740;
-  const H = 250;
+  const H = 256;
   const padL = 44;
   const padR = 20;
   const padT = 22;
@@ -263,10 +604,17 @@ export const ThroughputComboChart: React.FC<{
   const plotH = H - padT - padB;
 
   const maxVal = useMemo(() => {
-    const raw = Math.max(10, ...safePoints.map((p) => Math.max(p.outbound, p.inbound)));
+    const raw = Math.max(
+      10,
+      ...safePoints.map((p) => {
+        if (seriesMode === 'outbound') return p.outbound;
+        if (seriesMode === 'inbound') return p.inbound;
+        return Math.max(p.outbound, p.inbound);
+      }),
+    );
     const mag = Math.pow(10, Math.floor(Math.log10(raw)));
     return Math.ceil(raw / mag) * mag;
-  }, [safePoints]);
+  }, [safePoints, seriesMode]);
 
   const slotW = plotW / safePoints.length;
   const barW = Math.min(28, Math.max(6, slotW * 0.56));
@@ -289,43 +637,98 @@ export const ThroughputComboChart: React.FC<{
     return d;
   }, [coords]);
 
-  const sel = coords[clampedIdx];
-  const prev = clampedIdx > 0 ? coords[clampedIdx - 1] : null;
+  const sel = coords[Math.min(selIdx, coords.length - 1)];
+  const prev = selIdx > 0 ? coords[selIdx - 1] : null;
   const outDelta = prev ? sel.outbound - prev.outbound : 0;
   const inDelta = prev ? sel.inbound - prev.inbound : 0;
-  const totalDay = Math.max(1, sel.outbound + sel.inbound);
-  const outSharePct = Math.round((sel.outbound / totalDay) * 100);
-  const inSharePct = 100 - outSharePct;
+  const breakdown = sel.breakdown ?? [];
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
-  const tipPctLeft = Math.min(72, Math.max(4, ((sel.cx / W) * 100) - 14));
+  const tipWidth = 236;
+  const selPxX = (sel.cx / W) * wrapWidth;
+  // Flip smoothly to left of bar when near right edge so popover never clips
+  const rawTipLeft =
+    selPxX + 18 + tipWidth > wrapWidth
+      ? Math.max(8, selPxX - tipWidth - 18)
+      : Math.max(8, selPxX + 18);
+
+  const toggleSeries = (target: 'outbound' | 'inbound') => {
+    setSeriesMode((cur) => (cur === target ? 'all' : target));
+  };
 
   return (
     <div className="relative select-none" style={{ width: '100%' }}>
-      {/* Legend strip */}
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-        <div className="flex items-center gap-4 text-v4-muted">
-          <span className="inline-flex items-center gap-1.5">
+      {/* Interactive Legend + Pin Hint */}
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => toggleSeries('outbound')}
+            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer transition-all duration-120"
+            style={{
+              borderColor:
+                seriesMode === 'outbound' ? 'var(--text-heading)' : 'var(--border-subtle)',
+              backgroundColor:
+                seriesMode === 'outbound' ? 'var(--bg-elevated)' : 'transparent',
+              color:
+                seriesMode === 'inbound' ? 'var(--text-secondary)' : 'var(--text-heading)',
+              opacity: seriesMode === 'inbound' ? 0.45 : 1,
+            }}
+          >
             <span
               className="inline-block h-2.5 w-2.5 rounded-[3px]"
               style={{ backgroundColor: 'var(--text-heading)' }}
             />
             <span>{outboundLabel}</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleSeries('inbound')}
+            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer transition-all duration-120"
+            style={{
+              borderColor:
+                seriesMode === 'inbound' ? 'var(--status-green)' : 'var(--border-subtle)',
+              backgroundColor:
+                seriesMode === 'inbound' ? 'var(--status-green-bg)' : 'transparent',
+              color:
+                seriesMode === 'outbound' ? 'var(--text-secondary)' : 'var(--text-heading)',
+              opacity: seriesMode === 'outbound' ? 0.45 : 1,
+            }}
+          >
             <span
-              className="inline-block h-[2px] w-4 rounded-full"
+              className="inline-block h-[2.5px] w-3.5 rounded-full"
               style={{ backgroundColor: 'var(--status-green)' }}
             />
             <span>{inboundLabel}</span>
-          </span>
+          </button>
         </div>
-        <span className="text-[11.5px] text-v4-muted tabular-nums">
-          {tr(`Selected: ${sel.label}`, `当前聚焦：${sel.label}`)}
-        </span>
+        <div className="flex items-center gap-2 text-[11px] text-v4-muted">
+          {pinnedDateLabel ? (
+            <button
+              type="button"
+              onClick={() => onTogglePinDate(null)}
+              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
+              style={{
+                borderColor: 'var(--text-heading)',
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-heading)',
+              }}
+            >
+              <span>{tr(`Pinned: ${pinnedDateLabel}`, `已钉选：${pinnedDateLabel}`)}</span>
+              <span>×</span>
+            </button>
+          ) : (
+            <span>{tr('Hover to inspect · Click bar to pin & filter orders', '悬停查看下钻 · 单击立柱钉选并联动筛选下方单据')}</span>
+          )}
+        </div>
       </div>
 
-      <div className="relative" style={{ height }}>
+      <div
+        ref={wrapRef}
+        className="relative"
+        style={{ height }}
+        onMouseLeave={() => setHoveredIdx(null)}
+      >
         <svg
           viewBox={`0 0 ${W} ${H}`}
           width="100%"
@@ -362,28 +765,44 @@ export const ThroughputComboChart: React.FC<{
             );
           })}
 
-          {/* Vertical focus guide */}
-          <line
-            x1={sel.cx}
-            y1={padT}
-            x2={sel.cx}
-            y2={padT + plotH}
-            stroke="var(--border-strong, var(--border-subtle))"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-          />
+          {/* Magnetic vertical guide line */}
+          <g
+            style={{
+              transform: `translate3d(${sel.cx}px, 0, 0)`,
+              opacity: showOverlay ? 0.9 : 0,
+              transition:
+                'transform 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
+              pointerEvents: 'none',
+            }}
+          >
+            <line
+              x1={0}
+              y1={padT}
+              x2={0}
+              y2={padT + plotH}
+              stroke="var(--text-heading)"
+              strokeWidth="1"
+              strokeDasharray="3 3"
+              opacity="0.45"
+            />
+          </g>
 
           {/* Outbound bars */}
           {coords.map((c, idx) => {
-            const isActive = idx === clampedIdx;
-            const h = Math.max(c.outbound > 0 ? 3 : 0, c.outH);
+            const isHovered = hoveredIdx === idx;
+            const isPinned = pinnedIdx === idx;
+            const isFocused = isHovered || isPinned;
+            const showBar = seriesMode !== 'inbound';
+            const h = showBar ? Math.max(c.outbound > 0 ? 3 : 0, c.outH) : 0;
             const y = padT + plotH - h;
             return (
               <g
                 key={`${c.label}-${idx}`}
                 style={{ cursor: 'pointer' }}
-                onMouseEnter={() => setActiveIdx(idx)}
-                onClick={() => setActiveIdx(idx)}
+                onMouseEnter={() => setHoveredIdx(idx)}
+                onClick={() =>
+                  onTogglePinDate(pinnedDateLabel === c.label ? null : c.label)
+                }
               >
                 <rect
                   x={c.cx - slotW / 2}
@@ -398,57 +817,83 @@ export const ThroughputComboChart: React.FC<{
                   width={barW}
                   height={h}
                   rx="4"
-                  fill={isActive ? 'var(--text-heading)' : 'var(--border-strong, var(--border-subtle))'}
-                  opacity={isActive ? 0.92 : 0.62}
+                  fill={
+                    isFocused
+                      ? 'var(--text-heading)'
+                      : 'var(--border-strong, var(--border-subtle))'
+                  }
+                  opacity={
+                    !showBar
+                      ? 0
+                      : isFocused
+                        ? 0.96
+                        : showOverlay
+                          ? 0.42
+                          : 0.68
+                  }
+                  style={{
+                    transition:
+                      'height 150ms ease, y 150ms ease, fill 150ms ease, opacity 140ms ease',
+                  }}
                 />
+                {isPinned && (
+                  <circle
+                    cx={c.cx}
+                    cy={Math.max(padT + 4, y - 7)}
+                    r="3.5"
+                    fill="var(--text-heading)"
+                  />
+                )}
               </g>
             );
           })}
 
-          {/* Inbound trend line */}
-          {inboundPath && (
+          {/* Inbound smooth line */}
+          {inboundPath && seriesMode !== 'outbound' && (
             <path
               d={inboundPath}
               fill="none"
               stroke="var(--status-green)"
-              strokeWidth="2.2"
+              strokeWidth={seriesMode === 'inbound' ? '2.6' : '2.1'}
               strokeLinecap="round"
               strokeLinejoin="round"
-              pointerEvents="none"
+              style={{ transition: 'opacity 140ms ease', pointerEvents: 'none' }}
             />
           )}
 
-          {/* Inbound node markers */}
-          {coords.map((c, idx) => {
-            const isActive = idx === clampedIdx;
-            if (!isActive && coords.length > 14) return null;
-            return (
-              <circle
-                key={`in-${idx}`}
-                cx={c.cx}
-                cy={c.inY}
-                r={isActive ? 4.5 : 2.8}
-                fill="var(--bg-card)"
-                stroke="var(--status-green)"
-                strokeWidth={isActive ? 2.5 : 1.8}
-                pointerEvents="none"
-              />
-            );
-          })}
+          {/* Inbound markers */}
+          {seriesMode !== 'outbound' &&
+            coords.map((c, idx) => {
+              const isFocus = idx === activeIdx;
+              if (!isFocus && coords.length > 14) return null;
+              return (
+                <circle
+                  key={`in-${idx}`}
+                  cx={c.cx}
+                  cy={c.inY}
+                  r={isFocus ? 4.8 : 2.6}
+                  fill="var(--bg-card)"
+                  stroke="var(--status-green)"
+                  strokeWidth={isFocus ? 2.5 : 1.7}
+                  style={{ transition: 'r 120ms ease', pointerEvents: 'none' }}
+                />
+              );
+            })}
 
           {/* X-axis labels */}
           {coords.map((c, idx) => {
             const step = coords.length > 12 ? Math.ceil(coords.length / 8) : 1;
-            if (idx % step !== 0 && idx !== coords.length - 1) return null;
+            const isFocus = idx === activeIdx;
+            if (idx % step !== 0 && idx !== coords.length - 1 && !isFocus) return null;
             return (
               <text
                 key={`lbl-${idx}`}
                 x={c.cx}
                 y={H - 8}
                 textAnchor="middle"
-                fill={idx === clampedIdx ? 'var(--text-heading)' : 'var(--text-secondary)'}
+                fill={isFocus ? 'var(--text-heading)' : 'var(--text-secondary)'}
                 fontSize="10.5"
-                fontWeight={idx === clampedIdx ? '700' : '500'}
+                fontWeight={isFocus ? '700' : '500'}
               >
                 {c.label}
               </text>
@@ -456,61 +901,101 @@ export const ThroughputComboChart: React.FC<{
           })}
         </svg>
 
-        {/* Floating monochrome comparison popover */}
+        {/* Magnetic Floating Rich Tooltip (only visible on hover or pin) */}
         <div
-          className="pointer-events-none absolute top-2 z-10 w-[215px] rounded-xl border p-3 shadow-md transition-all duration-150"
+          className="pointer-events-none absolute top-2 left-0 z-20 rounded-xl border p-3 shadow-lg"
           style={{
-            left: `${tipPctLeft}%`,
+            width: tipWidth,
+            transform: `translate3d(${rawTipLeft}px, 0, 0)`,
+            opacity: showOverlay ? 1 : 0,
+            visibility: showOverlay ? 'visible' : 'hidden',
             backgroundColor: 'var(--bg-card)',
             borderColor: 'var(--border-subtle)',
+            transition:
+              'transform 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
           }}
         >
           <div className="flex items-center justify-between text-[11px] font-semibold text-v4-heading pb-1.5 border-b border-v4-border">
-            <span className="tabular-nums">{sel.label}</span>
+            <span className="tabular-nums flex items-center gap-1.5">
+              <span>{sel.label}</span>
+              {pinnedIdx === selIdx && (
+                <span
+                  className="rounded px-1 py-0.2 text-[9.5px] font-bold"
+                  style={{ backgroundColor: 'var(--text-heading)', color: 'var(--bg-card)' }}
+                >
+                  PIN
+                </span>
+              )}
+            </span>
             <span className="text-v4-muted font-normal">
-              {prev ? tr(`vs ${prev.label}`, `对比 ${prev.label}`) : tr('Daily total', '当日汇总')}
+              {prev ? tr(`vs ${prev.label}`, `对比 ${prev.label}`) : tr('Daily', '当日')}
             </span>
           </div>
-          <div className="mt-2 space-y-2 text-[11.5px]">
-            <div>
-              <div className="flex items-center justify-between tabular-nums">
-                <span className="text-v4-muted">{outboundLabel}</span>
-                <span className="font-bold text-v4-heading">
-                  {sel.outbound.toLocaleString()}
-                  {prev && outDelta !== 0 && (
-                    <span
-                      className="ml-1.5 text-[10.5px] font-semibold"
-                      style={{ color: outDelta > 0 ? 'var(--status-green)' : 'var(--status-red)' }}
-                    >
-                      {outDelta > 0 ? `+${outDelta}` : outDelta}
-                    </span>
-                  )}
-                </span>
-              </div>
-              <div className="mt-1 h-[4px] w-full rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-                <div className="h-full rounded-full" style={{ width: `${outSharePct}%`, backgroundColor: 'var(--text-heading)' }} />
-              </div>
+
+          <div className="mt-2 space-y-1.5 text-[11.5px]">
+            <div className="flex items-center justify-between tabular-nums">
+              <span className="text-v4-muted">{outboundLabel}</span>
+              <span className="font-bold text-v4-heading">
+                {sel.outbound.toLocaleString()}
+                {prev && outDelta !== 0 && (
+                  <span
+                    className="ml-1.5 text-[10.5px] font-semibold"
+                    style={{ color: outDelta > 0 ? 'var(--status-green)' : 'var(--status-red)' }}
+                  >
+                    {outDelta > 0 ? `+${outDelta}` : outDelta}
+                  </span>
+                )}
+              </span>
             </div>
-            <div>
-              <div className="flex items-center justify-between tabular-nums">
-                <span className="text-v4-muted">{inboundLabel}</span>
-                <span className="font-bold text-v4-heading">
-                  {sel.inbound.toLocaleString()}
-                  {prev && inDelta !== 0 && (
-                    <span
-                      className="ml-1.5 text-[10.5px] font-semibold"
-                      style={{ color: inDelta > 0 ? 'var(--status-green)' : 'var(--status-red)' }}
-                    >
-                      {inDelta > 0 ? `+${inDelta}` : inDelta}
-                    </span>
-                  )}
-                </span>
-              </div>
-              <div className="mt-1 h-[4px] w-full rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-elevated)' }}>
-                <div className="h-full rounded-full" style={{ width: `${inSharePct}%`, backgroundColor: 'var(--status-green)' }} />
-              </div>
+            <div className="flex items-center justify-between tabular-nums">
+              <span className="text-v4-muted">{inboundLabel}</span>
+              <span className="font-bold text-v4-heading">
+                {sel.inbound.toLocaleString()}
+                {prev && inDelta !== 0 && (
+                  <span
+                    className="ml-1.5 text-[10.5px] font-semibold"
+                    style={{ color: inDelta > 0 ? 'var(--status-green)' : 'var(--status-red)' }}
+                  >
+                    {inDelta > 0 ? `+${inDelta}` : inDelta}
+                  </span>
+                )}
+              </span>
             </div>
           </div>
+
+          {/* Mode-Aware Top 4 Breakdown Bars (Customer in 3PL / Carrier in 1PL) */}
+          {breakdown.length > 0 && (
+            <div className="mt-2.5 border-t border-v4-border pt-2 space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-v4-muted">
+                {breakdownDimension === 'customer'
+                  ? tr('Top Customers (Outbound)', '出库贡献 Top 货主')
+                  : tr('Top Carriers / Channels', '出库贡献 Top 承运商')}
+              </div>
+              {breakdown.map((b) => (
+                <div key={b.label} className="space-y-0.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                    <span className="truncate text-v4-ink">{b.label}</span>
+                    <span className="shrink-0 font-semibold text-v4-heading">
+                      {b.qty.toLocaleString()}
+                    </span>
+                  </div>
+                  <div
+                    className="h-[4px] w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: 'var(--bg-elevated)' }}
+                  >
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.max(4, b.pct)}%`,
+                        backgroundColor: 'var(--text-heading)',
+                        transition: 'width 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -527,6 +1012,7 @@ export interface PreviewOrderSummary {
   qty: number;
   status: string;
   createdAt: string;
+  dateLabel: string; // MM-DD for chart date cross-filtering
 }
 
 export interface LazyOrderDetail {
@@ -540,7 +1026,7 @@ export interface LazyOrderDetail {
   items: Array<{ sku: string; name: string; qty: number; secondaryQty?: number }>;
 }
 
-/** Right-hand contextual inline preview panel loaded lazily when a Dashboard table row is clicked. */
+/** Animated contextual inline preview panel with status-aware quick actions & keyboard hint. */
 export const OrderPreviewPanel: React.FC<{
   summary: PreviewOrderSummary;
   detail: LazyOrderDetail | null;
@@ -549,12 +1035,39 @@ export const OrderPreviewPanel: React.FC<{
   hideCustomer?: boolean;
   onClose: () => void;
   onOpenFullPage: () => void;
-}> = ({ summary, detail, loading, tone, hideCustomer, onClose, onOpenFullPage }) => {
+  onQuickFloorAction?: () => void;
+  quickFloorLabel?: string;
+}> = ({
+  summary,
+  detail,
+  loading,
+  tone,
+  hideCustomer,
+  onClose,
+  onOpenFullPage,
+  onQuickFloorAction,
+  quickFloorLabel,
+}) => {
   const { tr } = useI18n();
+  const [entered, setEntered] = useState(false);
+
+  useEffect(() => {
+    setEntered(false);
+    const id = requestAnimationFrame(() => setEntered(true));
+    return () => cancelAnimationFrame(id);
+  }, [summary.id]);
+
   const items = detail?.items ?? [];
 
   return (
-    <div className="space-y-3.5">
+    <div
+      className="space-y-3.5"
+      style={{
+        opacity: entered ? 1 : 0,
+        transform: entered ? 'translate3d(0, 0, 0)' : 'translate3d(8px, 0, 0)',
+        transition: 'opacity 150ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
+      }}
+    >
       <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-v4-border">
         <div className="min-w-0">
           <div className="text-[11px] font-semibold uppercase tracking-wide text-v4-muted">
@@ -573,12 +1086,12 @@ export const OrderPreviewPanel: React.FC<{
             onClick={onClose}
             className="v4-btn-ghost h-7 px-2 text-[11.5px]"
           >
-            {tr('Back', '返回预警')}
+            {tr('Back', '返回')}
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5 text-[12px]">
+      <div className="grid grid-cols-2 gap-2 text-[12px]">
         {!hideCustomer && (
           <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
             <div className="text-[11px] text-v4-muted">{tr('Owner / Customer', '归属货主')}</div>
@@ -589,7 +1102,9 @@ export const OrderPreviewPanel: React.FC<{
         )}
         <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
           <div className="text-[11px] text-v4-muted">
-            {summary.sourceType === 'receiving' ? tr('Tracking / Type', '物流单号 / 类型') : tr('Carrier / Tracking', '承运商 / 运单号')}
+            {summary.sourceType === 'receiving'
+              ? tr('Tracking / Type', '物流单号 / 类型')
+              : tr('Carrier / Tracking', '承运商 / 运单号')}
           </div>
           <div className="mt-0.5 font-semibold text-v4-heading truncate">
             {detail?.carrierOrTracking || summary.carrierOrType}
@@ -627,7 +1142,7 @@ export const OrderPreviewPanel: React.FC<{
             {tr('No line items attached yet', '暂无明细 SKU 记录')}
           </div>
         ) : (
-          <div className="max-h-[210px] space-y-1.5 overflow-y-auto pr-0.5">
+          <div className="max-h-[190px] space-y-1.5 overflow-y-auto pr-0.5">
             {items.slice(0, 8).map((it, idx) => (
               <div
                 key={`${it.sku}-${idx}`}
@@ -647,23 +1162,40 @@ export const OrderPreviewPanel: React.FC<{
         )}
       </div>
 
-      <div className="pt-1 flex items-center justify-between gap-2">
-        <span className="text-[11px] text-v4-muted tabular-nums">
-          {detail?.createdAt || summary.createdAt}
-        </span>
+      <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {onQuickFloorAction && quickFloorLabel && (
+            <button
+              type="button"
+              onClick={onQuickFloorAction}
+              className="v4-btn-ghost h-8 px-2.5 text-[11.5px] font-semibold"
+            >
+              {quickFloorLabel}
+            </button>
+          )}
+        </div>
         <button
           type="button"
           onClick={onOpenFullPage}
-          className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12px] font-semibold transition-opacity hover:opacity-90 cursor-pointer border-0"
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-opacity hover:opacity-90 cursor-pointer border-0"
           style={{ backgroundColor: 'var(--text-heading)', color: 'var(--bg-card)' }}
         >
           <span>
             {summary.sourceType === 'receiving'
-              ? tr('Open Receiving Workspace', '进入收货作业')
-              : tr('Open Outbound Workspace', '进入出库履约')}
+              ? tr('Open Receiving', '进入收货作业')
+              : tr('Open Fulfillment', '进入出库履约')}
           </span>
           <ArrowUpRightIcon size={13} />
         </button>
+      </div>
+
+      {/* Subtle Linear-style keyboard triage legend */}
+      <div
+        className="flex items-center justify-between border-t pt-2 text-[10.5px] text-v4-muted"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
+        <span className="tabular-nums">{detail?.createdAt || summary.createdAt}</span>
+        <span>{tr('↑ ↓ Switch · Enter Open · Esc Close', '↑ ↓ 切单 · Enter 打开 · Esc 返回')}</span>
       </div>
     </div>
   );
