@@ -4,9 +4,12 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  UnauthorizedException,
 } from '@nestjs/common';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { assertTransition, OUTBOUND_TRANSITIONS } from '../common/state-machine';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { BillsService } from '../bills/bills.service';
 import { EvidenceStorageService } from '../evidence/evidence-storage.service';
@@ -1430,5 +1433,331 @@ export class CarriersService {
       createdCount: createdOrderNos.length,
       createdOrderNos,
     };
+  }
+
+  // ─── Milestone B: EasyPost Signed Webhook, Replay Guard & Status Writeback ─
+
+  verifyEasyPostHmac(
+    rawBody: Buffer | string,
+    signatureHeader: string | undefined,
+    secret: string,
+  ): boolean {
+    const rawSig = String(signatureHeader ?? '').trim();
+    const cleanSecret = String(secret ?? '').trim();
+    if (!rawSig || !cleanSecret) return false;
+    const providedHex = rawSig.replace(/^hmac-sha256-hex=/i, '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(providedHex)) return false;
+
+    const expectedHex = createHmac('sha256', cleanSecret)
+      .update(typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody)
+      .digest('hex')
+      .toLowerCase();
+    const a = Buffer.from(expectedHex, 'utf8');
+    const b = Buffer.from(providedHex, 'utf8');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private async resolveEasyPostWebhookSecrets(): Promise<string[]> {
+    const secrets = new Set<string>();
+    const envRaw = process.env.EASYPOST_WEBHOOK_SECRET?.trim();
+    if (envRaw) {
+      for (const part of envRaw.split(',')) {
+        const t = part.trim();
+        if (t) secrets.add(t);
+      }
+    }
+
+    if ((this.prisma as any)?.erpIntegrationApp?.findMany) {
+      const apps = await this.prisma.erpIntegrationApp.findMany({
+        where: { platform: 'EASYPOST', status: 'ACTIVE', webhookSecretEncrypted: { not: null } },
+        select: { webhookSecretEncrypted: true },
+      });
+      for (const app of apps) {
+        if (app.webhookSecretEncrypted) {
+          try {
+            const dec = decryptSecret(app.webhookSecretEncrypted);
+            if (dec) secrets.add(dec);
+          } catch {
+            // ignore corrupted secret
+          }
+        }
+      }
+    }
+    return [...secrets];
+  }
+
+  async handleEasyPostTrackingWebhook(params: {
+    rawBody: Buffer | string;
+    signatureHeader?: string;
+    payload: {
+      id?: string;
+      description?: string;
+      created_at?: string;
+      result?: {
+        id?: string;
+        tracking_code?: string;
+        status?: string;
+        status_detail?: string;
+        carrier?: string;
+        tracking_details?: Array<{
+          message?: string;
+          status?: string;
+          datetime?: string;
+          tracking_location?: { city?: string; state?: string; country?: string };
+        }>;
+      };
+    };
+    skipSignatureAndWindow?: boolean;
+    enforceWarehouseScope?: boolean;
+    actor?: { sub?: string };
+  }) {
+    const payload = params.payload ?? {};
+    const eventId = String(payload.id ?? '').trim() || `ep-${Date.now()}`;
+
+    if (!params.skipSignatureAndWindow) {
+      const secrets = await this.resolveEasyPostWebhookSecrets();
+      if (secrets.length === 0) {
+        throw new UnauthorizedException('尚未配置 EasyPost Webhook 密钥，拒绝未验签回调');
+      }
+      const valid = secrets.some((s) =>
+        this.verifyEasyPostHmac(params.rawBody, params.signatureHeader, s),
+      );
+      if (!valid) {
+        throw new UnauthorizedException('EasyPost Webhook HMAC-SHA256 验签失败');
+      }
+
+      // Replay window guard: reject stale events older than 15 minutes
+      if (payload.created_at) {
+        const eventMs = Date.parse(payload.created_at);
+        const MAX_DRIFT_MS = 15 * 60 * 1000;
+        if (!Number.isFinite(eventMs) || Math.abs(Date.now() - eventMs) > MAX_DRIFT_MS) {
+          throw new UnauthorizedException('EasyPost Webhook 时间戳已过期（超过 15 分钟重放窗口）');
+        }
+      }
+    }
+
+    const description = String(payload.description ?? '').toLowerCase();
+    const result = payload.result;
+    if (description && !description.startsWith('tracker.')) {
+      return { accepted: true, ignored: true, eventId, description };
+    }
+
+    const trackingCode = String(result?.tracking_code ?? '').trim();
+    if (!trackingCode) {
+      return { accepted: true, ignored: true, eventId, reason: 'missing_tracking_code' };
+    }
+
+    // Event-ID replay deduplication for public webhook deliveries
+    if (!params.skipSignatureAndWindow && this.prisma.operationLog?.findFirst) {
+      const prior = await this.prisma.operationLog.findFirst({
+        where: {
+          entityType: 'EASYPOST_WEBHOOK_EVENT',
+          entityId: eventId,
+          action: 'WEBHOOK_INGESTED',
+        },
+        select: { id: true },
+      });
+      if (prior) {
+        return { accepted: true, duplicate: true, eventId, trackingCode };
+      }
+    }
+
+    let order = await this.prisma.outboundOrder.findFirst({
+      where: { trackingNo: trackingCode },
+      select: { id: true, orderNo: true, warehouseId: true, customerId: true, status: true, trackingNo: true },
+    });
+    if (!order && this.prisma.orderLabel?.findFirst) {
+      const lb = await this.prisma.orderLabel.findFirst({
+        where: { trackingNo: trackingCode },
+        select: { outboundOrderId: true },
+      });
+      if (lb?.outboundOrderId) {
+        order = await this.prisma.outboundOrder.findUnique({
+          where: { id: lb.outboundOrderId },
+          select: { id: true, orderNo: true, warehouseId: true, customerId: true, status: true, trackingNo: true },
+        });
+      }
+    }
+
+    if (!order) {
+      return { accepted: true, matched: false, eventId, trackingCode };
+    }
+
+    if (params.enforceWarehouseScope) {
+      assertWarehouseAccess(order.warehouseId);
+    }
+
+    const epStatus = String(result?.status ?? 'unknown').trim().toLowerCase();
+    const details = Array.isArray(result?.tracking_details) ? result.tracking_details : [];
+    const latest = details.length > 0 ? details[details.length - 1] : null;
+    const locStr = [
+      latest?.tracking_location?.city,
+      latest?.tracking_location?.state,
+      latest?.tracking_location?.country,
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const normalizedTag =
+      epStatus === 'return_to_sender'
+        ? 'RETURN_TO_SENDER'
+        : epStatus === 'failure' || epStatus === 'error'
+          ? 'UNDELIVERABLE'
+          : epStatus.toUpperCase();
+    const traceParts = [
+      `[${latest?.datetime || payload.created_at || new Date().toISOString()}]`,
+      `EasyPost:${normalizedTag}`,
+      latest?.message || result?.status_detail || '',
+      locStr ? `(${locStr})` : '',
+    ].filter(Boolean);
+    const traceText = traceParts.join(' ');
+
+    const isAlertStatus = epStatus === 'return_to_sender' || epStatus === 'failure' || epStatus === 'error';
+    let transitionedToSigned = false;
+
+    const txOutcome = await this.prisma.$transaction(async (tx) => {
+      if (!params.skipSignatureAndWindow && (tx as any)?.operationLog?.findFirst) {
+        const dup = await tx.operationLog.findFirst({
+          where: {
+            entityType: 'EASYPOST_WEBHOOK_EVENT',
+            entityId: eventId,
+            action: 'WEBHOOK_INGESTED',
+          },
+          select: { id: true },
+        });
+        if (dup) {
+          return { duplicate: true };
+        }
+      }
+
+      const freshOrder = await tx.outboundOrder.findUnique({
+        where: { id: order!.id },
+        select: { id: true, orderNo: true, status: true, warehouseId: true, customerId: true },
+      });
+      if (!freshOrder) return { duplicate: false };
+
+      if (epStatus === 'delivered' && freshOrder.status === 'SHIPPED') {
+        assertTransition(freshOrder.status, 'SIGNED', OUTBOUND_TRANSITIONS, '出库单');
+        const updated = await tx.outboundOrder.updateMany({
+          where: { id: freshOrder.id, status: 'SHIPPED' },
+          data: { status: 'SIGNED', trackingTrace: traceText },
+        });
+        transitionedToSigned = updated.count > 0;
+      } else {
+        await tx.outboundOrder.update({
+          where: { id: freshOrder.id },
+          data: { trackingTrace: traceText },
+        });
+      }
+
+      await this.opLog.log(
+        {
+          entityType: 'EASYPOST_WEBHOOK_EVENT',
+          entityId: eventId,
+          action: params.skipSignatureAndWindow ? 'WEBHOOK_REPLAYED' : 'WEBHOOK_INGESTED',
+          afterData: {
+            orderId: freshOrder.id,
+            orderNo: freshOrder.orderNo,
+            trackingCode,
+            epStatus,
+            transitionedToSigned,
+            isAlertStatus,
+          },
+          description: `${params.skipSignatureAndWindow ? '[重放] ' : ''}EasyPost 轨迹回调 ${freshOrder.orderNo}：${normalizedTag}${transitionedToSigned ? '（已自动签收 SIGNED）' : ''}`,
+          operatorId: params.actor?.sub,
+        },
+        tx,
+      );
+
+      if (transitionedToSigned) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'ORDER_DELIVERED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: freshOrder.id,
+            warehouseId: freshOrder.warehouseId,
+            customerId: freshOrder.customerId,
+            payload: {
+              orderNo: freshOrder.orderNo,
+              trackingNo: trackingCode,
+              carrier: result?.carrier ?? null,
+              eventId,
+              deliveredAt: latest?.datetime || payload.created_at || new Date().toISOString(),
+            },
+          },
+          tx,
+        );
+      } else if (isAlertStatus) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'CARRIER_TRACKING_ALERT',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: freshOrder.id,
+            warehouseId: freshOrder.warehouseId,
+            customerId: freshOrder.customerId,
+            payload: {
+              orderNo: freshOrder.orderNo,
+              trackingNo: trackingCode,
+              status: normalizedTag,
+              detail: traceText,
+              eventId,
+            },
+          },
+          tx,
+        );
+      }
+
+      return { duplicate: false };
+    });
+
+    if (txOutcome.duplicate) {
+      return { accepted: true, duplicate: true, eventId, trackingCode };
+    }
+
+    return {
+      accepted: true,
+      matched: true,
+      duplicate: false,
+      replayed: Boolean(params.skipSignatureAndWindow),
+      eventId,
+      orderId: order.id,
+      orderNo: order.orderNo,
+      trackingCode,
+      epStatus,
+      transitionedToSigned,
+      isAlertStatus,
+      trackingTrace: traceText,
+    };
+  }
+
+  async replayEasyPostTrackingWebhook(
+    payload: {
+      id?: string;
+      description?: string;
+      created_at?: string;
+      result?: {
+        id?: string;
+        tracking_code?: string;
+        status?: string;
+        status_detail?: string;
+        carrier?: string;
+        tracking_details?: Array<{
+          message?: string;
+          status?: string;
+          datetime?: string;
+          tracking_location?: { city?: string; state?: string; country?: string };
+        }>;
+      };
+    },
+    actor?: { sub?: string },
+  ) {
+    return this.handleEasyPostTrackingWebhook({
+      rawBody: Buffer.from(JSON.stringify(payload ?? {}), 'utf8'),
+      payload,
+      skipSignatureAndWindow: true,
+      enforceWarehouseScope: true,
+      actor,
+    });
   }
 }

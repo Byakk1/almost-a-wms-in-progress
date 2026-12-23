@@ -5,11 +5,17 @@ import { ErpConnectorsService } from './erp-connectors.service';
 import { ErpConnectorsController } from './erp-connectors.controller';
 import { OpenErpController } from './open-erp.controller';
 import { ShopifyWebhookController } from './shopify-webhook.controller';
+import { WooCommerceWebhookController } from './woocommerce-webhook.controller';
 import { ShopifyFulfillmentService } from './shopify-fulfillment.service';
 
 @Module({
   imports: [OutboundOrdersModule, IntegrationsModule],
-  controllers: [ErpConnectorsController, OpenErpController, ShopifyWebhookController],
+  controllers: [
+    ErpConnectorsController,
+    OpenErpController,
+    ShopifyWebhookController,
+    WooCommerceWebhookController,
+  ],
   providers: [ErpConnectorsService, ShopifyFulfillmentService],
   exports: [ErpConnectorsService, ShopifyFulfillmentService],
 })

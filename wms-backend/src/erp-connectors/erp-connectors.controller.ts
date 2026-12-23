@@ -30,8 +30,17 @@ export class ErpConnectorsController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Post('apps/:id/sync-channel')
-  async syncChannel(@Param('id') id: string, @Req() req: { user: Actor }) {
-    return ok(await this.svc.syncSdkChannelOrders(id, req.user));
+  async syncChannel(
+    @Param('id') id: string,
+    @Body() body: { previewOnly?: boolean; persist?: boolean },
+    @Req() req: { user: Actor },
+  ) {
+    return ok(
+      await this.svc.syncSdkChannelOrders(id, req.user, {
+        previewOnly: body?.previewOnly,
+        persist: body?.persist,
+      }),
+    );
   }
 
   // ─── ErpIntegrationApp Management ──────────────────────────────────────
@@ -77,7 +86,13 @@ export class ErpConnectorsController {
     @Body() body: { fullSync?: boolean },
     @Req() req: { user: Actor },
   ) {
-    return ok(await this.svc.pushShopifyInventory(id, { fullSync: Boolean(body?.fullSync), actor: req.user }));
+    return ok(await this.svc.pushInventoryForApp(id, { fullSync: Boolean(body?.fullSync), actor: req.user }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('orders/:orderId/push-fulfillment')
+  async pushChannelFulfillment(@Param('orderId') orderId: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.pushShopifyFulfillment(orderId, req.user));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')

@@ -3,11 +3,12 @@ import { IntegrationsModule } from '../integrations/integrations.module';
 import { BillsModule } from '../bills/bills.module';
 import { EvidenceModule } from '../evidence/evidence.module';
 import { CarriersController } from './carriers.controller';
+import { EasyPostWebhookController } from './easypost-webhook.controller';
 import { CarriersService } from './carriers.service';
 
 @Module({
   imports: [IntegrationsModule, BillsModule, EvidenceModule],
-  controllers: [CarriersController],
+  controllers: [CarriersController, EasyPostWebhookController],
   providers: [CarriersService],
   exports: [CarriersService],
 })

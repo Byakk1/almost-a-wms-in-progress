@@ -1314,7 +1314,10 @@ export class ErpConnectorsService {
 
     await this.prisma.erpIntegrationApp.update({
       where: { id: app.id },
-      data: { lastOrderSyncAt: new Date(), lastError: failedCount > 0 ? `${failedCount} order(s) failed mapping` : null },
+      data: {
+        ...(failedCount === 0 ? { lastOrderSyncAt: new Date() } : {}),
+        lastError: failedCount > 0 ? `${failedCount} order(s) failed mapping` : null,
+      },
     });
 
     await this.opLog.log({
@@ -1642,7 +1645,74 @@ export class ErpConnectorsService {
     };
   }
 
-  async syncSdkChannelOrders(appId: string, actor?: { sub?: string }) {
+  private async ingestCanonicalChannelOrder(
+    app: { id: string; customerId: string; defaultWarehouseId: string; shopDomainOrAppId: string; platform: string },
+    channelId: string,
+    order: {
+      externalOrderId: string;
+      orderRef: string;
+      currency?: string;
+      recipient: {
+        name: string;
+        phone?: string;
+        email?: string;
+        address1: string;
+        address2?: string;
+        city: string;
+        province: string;
+        zip: string;
+        country: string;
+      };
+      lines: Array<{ channelSku: string; title?: string; quantity: number; unitPrice?: number }>;
+    },
+    sourceLabel: string,
+  ) {
+    const extId = String(order.externalOrderId ?? '').trim();
+    if (!extId) throw new BadRequestException(`${channelId} 订单缺少 externalOrderId`);
+
+    const validLines = (order.lines ?? []).filter(
+      (li) => String(li.channelSku ?? '').trim() !== '' && Number(li.quantity ?? 0) > 0,
+    );
+    if (validLines.length === 0) {
+      return { skipped: true, reason: `${channelId} 订单无有效带 SKU 的商品行`, externalOrderId: extId };
+    }
+
+    const r = order.recipient;
+    const res = await this.erpCreateOrder(
+      app.customerId,
+      {
+        referenceNo: (order.orderRef || `${channelId}-${extId}`).trim(),
+        platform: channelId,
+        platformOrderNo: extId,
+        warehouseId: app.defaultWarehouseId,
+        recipientName: (r?.name || `${channelId} Customer`).trim(),
+        recipientPhone: r?.phone || undefined,
+        recipientEmail: r?.email || undefined,
+        recipientCountry: (r?.country || 'US').slice(0, 2).toUpperCase(),
+        recipientProvince: r?.province || undefined,
+        recipientCity: r?.city || undefined,
+        recipientZip: r?.zip || undefined,
+        recipientAddress1: r?.address1 || 'N/A',
+        recipientAddress2: r?.address2 || undefined,
+        remark: `${channelId} ${app.shopDomainOrAppId} (${sourceLabel})`,
+        items: validLines.map((li) => ({
+          skuCode: String(li.channelSku).trim(),
+          qty: Math.max(1, Math.floor(Number(li.quantity ?? 1))),
+          declaredValue: li.unitPrice != null ? Number(li.unitPrice) : undefined,
+          currency: order.currency || 'USD',
+        })),
+      },
+      { sub: `${channelId.toLowerCase()}:${app.shopDomainOrAppId}` },
+    );
+
+    return { skipped: false, externalOrderId: extId, ...res };
+  }
+
+  async syncSdkChannelOrders(
+    appId: string,
+    actor?: { sub?: string },
+    opts?: { previewOnly?: boolean; persist?: boolean },
+  ) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
     const channelId = this.resolveSdkChannelId(app.platform);
@@ -1657,6 +1727,15 @@ export class ErpConnectorsService {
       accessToken: token,
       webhookSecret,
     };
+    // WooCommerce persists pulled orders by default (Milestone B); other SDK channels
+    // default to safe previewOnly unless explicitly requested with persist: true.
+    const defaultPersist = channelId === 'WOOCOMMERCE';
+    const previewOnly =
+      opts?.previewOnly !== undefined
+        ? Boolean(opts.previewOnly)
+        : opts?.persist !== undefined
+          ? !Boolean(opts.persist)
+          : !defaultPersist;
 
     try {
       const orders = await connector.pullOrders(cfg, {
@@ -1667,27 +1746,94 @@ export class ErpConnectorsService {
         ? await connector.pullFbaInboundPlans(cfg)
         : [];
 
-      // Do NOT advance lastOrderSyncAt here because SDK preview pulls do not yet persist
-      // OutboundOrder / ReceivingOrder rows — advancing the cursor would skip unpersisted orders
-      // on the next incremental pull. Only clear lastError after a healthy fetch.
+      if (previewOnly) {
+        await this.prisma.erpIntegrationApp.update({
+          where: { id: app.id },
+          data: { lastError: null },
+        });
+        await this.opLog.log({
+          entityType: 'ERP_INTEGRATION_APP',
+          entityId: app.id,
+          action: 'SDK_CHANNEL_SYNC_PREVIEW',
+          afterData: {
+            platform: app.platform,
+            channelId,
+            pulledOrders: orders.length,
+            fbaInboundPlans: fbaInboundPlans.length,
+            previewOnly: true,
+            cursorAdvanced: false,
+          },
+          description: `Connector SDK 预览拉取 ${app.platform}（${app.shopDomainOrAppId}）：拉取 ${orders.length} 单，FBA 头程计划 ${fbaInboundPlans.length} 份（预览模式，游标未推进）`,
+          operatorId: actor?.sub,
+        });
+        return {
+          appId: app.id,
+          platform: app.platform,
+          channelId,
+          previewOnly: true,
+          cursorAdvanced: false,
+          pulledCount: orders.length,
+          createdCount: 0,
+          duplicateCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          orders,
+          fbaInboundPlans,
+        };
+      }
+
+      // True bi-directional persistence: idempotently ingest each pulled order into OutboundOrder
+      const results: Array<Record<string, unknown>> = [];
+      let createdCount = 0;
+      let duplicateCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+
+      for (const o of orders) {
+        try {
+          const r = await this.ingestCanonicalChannelOrder(app, channelId, o, 'SDK_PULL');
+          if ((r as any).duplicate) duplicateCount += 1;
+          else if ((r as any).skipped) skippedCount += 1;
+          else createdCount += 1;
+          results.push(r);
+        } catch (err) {
+          failedCount += 1;
+          results.push({
+            externalOrderId: o.externalOrderId,
+            orderRef: o.orderRef,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      // Cursor safety invariant: ONLY advance lastOrderSyncAt when zero orders failed persistence.
+      const cursorAdvanced = failedCount === 0;
       await this.prisma.erpIntegrationApp.update({
         where: { id: app.id },
-        data: { lastError: null },
+        data: {
+          ...(cursorAdvanced ? { lastOrderSyncAt: new Date() } : {}),
+          lastError:
+            failedCount > 0
+              ? `${failedCount} order(s) failed persistence (cursor held)`
+              : null,
+        },
       });
 
       await this.opLog.log({
         entityType: 'ERP_INTEGRATION_APP',
         entityId: app.id,
-        action: 'SDK_CHANNEL_SYNC_PREVIEW',
+        action: 'SDK_CHANNEL_SYNC_PERSISTED',
         afterData: {
           platform: app.platform,
           channelId,
           pulledOrders: orders.length,
-          fbaInboundPlans: fbaInboundPlans.length,
-          previewOnly: true,
-          cursorAdvanced: false,
+          createdCount,
+          duplicateCount,
+          skippedCount,
+          failedCount,
+          cursorAdvanced,
         },
-        description: `Connector SDK 预览拉取 ${app.platform}（${app.shopDomainOrAppId}）：拉取 ${orders.length} 单，FBA 头程计划 ${fbaInboundPlans.length} 份（未落库，游标未推进）`,
+        description: `拉取并落库 ${app.platform}（${app.shopDomainOrAppId}）订单：拉取 ${orders.length}，新建 ${createdCount}，去重 ${duplicateCount}，失败 ${failedCount}${cursorAdvanced ? '' : '（游标已保护未推进）'}`,
         operatorId: actor?.sub,
       });
 
@@ -1695,10 +1841,14 @@ export class ErpConnectorsService {
         appId: app.id,
         platform: app.platform,
         channelId,
-        previewOnly: true,
-        cursorAdvanced: false,
+        previewOnly: false,
+        cursorAdvanced,
         pulledCount: orders.length,
-        orders,
+        createdCount,
+        duplicateCount,
+        skippedCount,
+        failedCount,
+        results,
         fbaInboundPlans,
       };
     } catch (err: any) {
@@ -1709,6 +1859,217 @@ export class ErpConnectorsService {
       });
       throw err;
     }
+  }
+
+  /**
+   * Milestone B: Public inbound WooCommerce HMAC-SHA256 Webhook receiver.
+   * Verifies X-WC-Webhook-Signature (base64 HMAC-SHA256) against encrypted webhookSecret,
+   * handles WooCommerce ping handshake, and idempotently persists fulfillable orders.
+   */
+  async handleWooCommerceOrderWebhook(params: {
+    sourceUrl?: string;
+    signatureHeader?: string;
+    deliveryId?: string;
+    topic?: string;
+    rawBody: Buffer | string;
+    payload: any;
+  }) {
+    const rawSource = String(params.sourceUrl ?? '').trim();
+    const domain = rawSource ? this.normalizeDomain(rawSource) : '';
+    if (!domain) {
+      throw new UnauthorizedException('缺少 X-WC-Webhook-Source 请求头');
+    }
+
+    const app = await this.prisma.erpIntegrationApp.findFirst({
+      where: {
+        platform: 'WOOCOMMERCE',
+        status: 'ACTIVE',
+        OR: [
+          { shopDomainOrAppId: domain },
+          { shopDomainOrAppId: `https://${domain}` },
+          { shopDomainOrAppId: `https://${domain}/` },
+        ],
+      },
+    });
+    if (!app) {
+      throw new NotFoundException(`未找到已启用的 WooCommerce 店铺连接器：${domain}`);
+    }
+    if (!app.webhookSecretEncrypted) {
+      throw new UnauthorizedException('该 WooCommerce 店铺尚未配置 webhookSecret，拒绝未经验签的回调');
+    }
+
+    const connector = this.sdkRegistry.getChannel('WOOCOMMERCE');
+    const secret = decryptSecret(app.webhookSecretEncrypted);
+    const sig = String(params.signatureHeader ?? '').trim();
+    const verification = connector?.verifyWebhook
+      ? connector.verifyWebhook(params.rawBody, sig, secret)
+      : { valid: false, reason: 'WooCommerce connector unavailable' };
+
+    if (!verification.valid) {
+      throw new UnauthorizedException(
+        `WooCommerce Webhook HMAC-SHA256 验签失败：${verification.reason ?? 'signature mismatch'}`,
+      );
+    }
+
+    // Handle WooCommerce webhook activation ping (no order id / line_items)
+    const p = params.payload ?? {};
+    if (!p?.id && (p?.webhook_id !== undefined || String(params.topic ?? '').includes('ping'))) {
+      return { accepted: true, ping: true, shopDomain: domain };
+    }
+
+    if (!app.syncOrdersEnabled) {
+      return { accepted: true, skipped: true, reason: 'syncOrdersEnabled=false', shopDomain: domain };
+    }
+
+    const wooStatus = String(p.status ?? 'processing').toLowerCase();
+    if (['cancelled', 'refunded', 'failed', 'trash', 'pending', 'on-hold'].includes(wooStatus)) {
+      return {
+        accepted: true,
+        skipped: true,
+        reason: `order_status_${wooStatus}`,
+        externalOrderId: String(p.id ?? ''),
+        shopDomain: domain,
+      };
+    }
+
+    const canonical = {
+      externalOrderId: String(p.id ?? '').trim(),
+      orderRef: `WOO-${p.number ?? p.id}`,
+      currency: String(p.currency ?? 'USD'),
+      recipient: {
+        name:
+          `${p.shipping?.first_name ?? ''} ${p.shipping?.last_name ?? ''}`.trim() ||
+          `${p.billing?.first_name ?? ''} ${p.billing?.last_name ?? ''}`.trim() ||
+          'Woo Buyer',
+        email: p.billing?.email ?? undefined,
+        phone: p.shipping?.phone ?? p.billing?.phone ?? undefined,
+        address1: String(p.shipping?.address_1 ?? p.billing?.address_1 ?? 'N/A'),
+        address2: p.shipping?.address_2 ?? undefined,
+        city: String(p.shipping?.city ?? p.billing?.city ?? ''),
+        province: String(p.shipping?.state ?? p.billing?.state ?? ''),
+        zip: String(p.shipping?.postcode ?? p.billing?.postcode ?? ''),
+        country: String(p.shipping?.country ?? p.billing?.country ?? 'US'),
+      },
+      lines: Array.isArray(p.line_items)
+        ? p.line_items.map((it: any) => ({
+            channelSku: String(it.sku ?? it.product_id ?? '').trim(),
+            title: String(it.name ?? 'Item'),
+            quantity: Number(it.quantity ?? 1),
+            unitPrice: it.price != null ? Number(it.price) : undefined,
+          }))
+        : [],
+    };
+
+    const ingested = await this.ingestCanonicalChannelOrder(
+      app,
+      'WOOCOMMERCE',
+      canonical,
+      params.deliveryId ? `WEBHOOK:${params.deliveryId}` : 'WEBHOOK',
+    );
+    await this.prisma.erpIntegrationApp.update({
+      where: { id: app.id },
+      data: { lastOrderSyncAt: new Date(), lastError: null },
+    });
+
+    return { accepted: true, shopDomain: domain, deliveryId: params.deliveryId ?? null, ...ingested };
+  }
+
+  /**
+   * Milestone B: Platform-agnostic inventory push (routes SHOPIFY to native inventory_levels/set,
+   * and WOOCOMMERCE / SDK channels to connector.pushInventory using warehouse-isolated QUALIFIED stock).
+   */
+  async pushInventoryForApp(
+    appId: string,
+    opts?: { fullSync?: boolean; actor?: { sub?: string } },
+  ) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
+    if (!app) throw new NotFoundException('外部连接器不存在');
+    if (app.platform === 'SHOPIFY') {
+      return this.pushShopifyInventory(appId, opts);
+    }
+
+    const channelId = this.resolveSdkChannelId(app.platform);
+    const connector = this.sdkRegistry.getChannel(channelId);
+    if (!connector || !connector.pushInventory) {
+      throw new BadRequestException(`平台 ${app.platform} 暂不支持库存主动回推`);
+    }
+
+    const token = app.encryptedCredentials ? decryptSecret(app.encryptedCredentials) : '';
+    const webhookSecret = app.webhookSecretEncrypted ? decryptSecret(app.webhookSecretEncrypted) : undefined;
+    const cfg = {
+      shopDomainOrAppId: app.shopDomainOrAppId,
+      accessToken: token,
+      webhookSecret,
+    };
+
+    const mappings = await this.prisma.channelSkuMapping.findMany({
+      where: {
+        customerId: app.customerId,
+        platform: { in: [channelId, 'ALL'] },
+      },
+      include: { product: { select: { id: true, sku: true } } },
+    });
+    if (mappings.length === 0) {
+      return { appId: app.id, platform: app.platform, skipped: true, reason: 'no_mappings', pushed: 0 };
+    }
+
+    const byExternal = new Map<string, typeof mappings>();
+    for (const m of mappings) {
+      const list = byExternal.get(m.externalSkuCode) ?? [];
+      list.push(m);
+      byExternal.set(m.externalSkuCode, list);
+    }
+
+    const productIds = Array.from(new Set(mappings.map((m) => m.productId)));
+    const stockAgg = await this.prisma.inventory.groupBy({
+      by: ['productId'],
+      where: {
+        warehouseId: app.defaultWarehouseId,
+        customerId: app.customerId,
+        productId: { in: productIds },
+        inventoryStatus: 'QUALIFIED',
+      },
+      _sum: { availableQty: true },
+    });
+    const availByProduct = new Map<string, number>();
+    for (const row of stockAgg) {
+      availByProduct.set(row.productId, Number(row._sum.availableQty ?? 0));
+    }
+
+    const updates = [...byExternal.entries()].map(([externalSkuCode, rows]) => {
+      const platformSpecific = rows.filter((r) => r.platform === channelId);
+      const effectiveRows = platformSpecific.length > 0 ? platformSpecific : rows;
+      const availableQty = computeBundleAvailableQty(
+        effectiveRows.map((r) => ({ productId: r.productId, bundleMultiplier: r.bundleMultiplier })),
+        availByProduct,
+      );
+      return {
+        channelSku: externalSkuCode,
+        availableQty,
+      };
+    });
+
+    const pushRes = await connector.pushInventory(cfg, updates);
+    await this.prisma.erpIntegrationApp.update({
+      where: { id: app.id },
+      data: { lastStockSyncAt: new Date(), lastError: null },
+    });
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: app.id,
+      action: 'SDK_PUSH_INVENTORY',
+      afterData: { platform: app.platform, channelId, requested: updates.length, ...pushRes },
+      description: `回推 ${app.platform}（${app.shopDomainOrAppId}）库存：更新 ${pushRes.updated} 个 SKU`,
+      operatorId: opts?.actor?.sub,
+    });
+
+    return {
+      appId: app.id,
+      platform: app.platform,
+      channelId,
+      pushed: pushRes.updated,
+      mode: pushRes.mode,
+    };
   }
 
   async pullOrdersForApp(appId: string, actor?: { sub?: string }) {

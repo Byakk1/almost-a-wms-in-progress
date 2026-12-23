@@ -142,4 +142,13 @@ export class CarriersController {
   async syncIssues(@Req() req: { user: Actor }) {
     return ok(await this.svc.syncCarrierIssues(req.user));
   }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('webhooks/easypost/replay')
+  async replayEasyPostWebhook(
+    @Body() body: Record<string, unknown>,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.replayEasyPostTrackingWebhook(body as any, req.user));
+  }
 }
