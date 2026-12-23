@@ -1,10 +1,27 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Modal, Space, Table, Tag } from 'antd';
 import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
 import { downloadTextFile } from '../../utils/download';
 import { useI18n } from '../../i18n';
+
+/** Deterministic dual-32-bit FNV-1a key so retries of the exact same CSV + options share one Idempotency-Key. */
+function buildCsvIdempotencyKey(endpoint: string, extraPayloadKey: string, csvText: string): string {
+  const input = `${endpoint}|${extraPayloadKey}|${csvText}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const p1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const p2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `csv-imp-${p1}${p2}`;
+}
 
 export interface CsvImportResult {
   dryRun: boolean;
@@ -55,6 +72,12 @@ export const CsvBulkImportModal: React.FC<CsvBulkImportModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<CsvImportResult | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const extraPayloadKey = JSON.stringify(extraPayload ?? {});
+
+  // Clear stale dry-run errors whenever external selectors (warehouse/customer/mode/refNo) change
+  useEffect(() => {
+    setResult(null);
+  }, [extraPayloadKey]);
 
   const handleClose = () => {
     setResult(null);
@@ -101,11 +124,18 @@ export const CsvBulkImportModal: React.FC<CsvBulkImportModalProps> = ({
 
     setLoading(true);
     try {
-      const res: any = await request.post(importEndpoint, {
-        ...(extraPayload ?? {}),
-        dryRun,
-        csvText,
-      });
+      const headers = dryRun
+        ? undefined
+        : { 'Idempotency-Key': buildCsvIdempotencyKey(importEndpoint, extraPayloadKey, csvText) };
+      const res: any = await request.post(
+        importEndpoint,
+        {
+          ...(extraPayload ?? {}),
+          dryRun,
+          csvText,
+        },
+        headers ? { headers } : undefined,
+      );
       const data: CsvImportResult = res?.data;
       setResult(data);
       if (dryRun) {

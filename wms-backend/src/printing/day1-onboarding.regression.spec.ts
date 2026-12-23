@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import {
   CODE128_PATTERNS,
   encodeCode128B,
@@ -11,6 +11,7 @@ import {
 import { PrintingService } from './printing.service';
 import { LocationsService } from '../locations/locations.service';
 import { InventoryService } from '../inventory/inventory.service';
+import { buildCsvText } from '../common/csv.util';
 
 describe('Milestone A · Commit 2: Day-1 Onboarding Bulk Imports & Code128 Vector Barcodes', () => {
   describe('ISO/IEC 15417 Code128B Encoder, ZPL Sanitizer & Vector PDF Renderers', () => {
@@ -145,9 +146,51 @@ describe('Milestone A · Commit 2: Day-1 Onboarding Bulk Imports & Code128 Vecto
       expect(res.created).toBe(1);
       expect(res.updated).toBe(1);
       expect(createManyCalls[0].data[0].code).toBe('A-01-02');
-      // Existing OCCUPIED bin must stay OCCUPIED even though CSV passed EMPTY
-      expect(updateCalls[0].data.status).toBe('OCCUPIED');
+      // Existing OCCUPIED bin must stay OCCUPIED even though CSV passed EMPTY (status omitted from updateData)
+      expect(updateCalls[0].data.status).toBeUndefined();
       expect(opLog.log).toHaveBeenCalledTimes(1);
+    });
+
+    it('merges only supplied columns on partial-CSV UPSERT without wiping omitted metadata', async () => {
+      const updateCalls: any[] = [];
+      const prisma: any = {
+        warehouse: { findUnique: jest.fn(async () => ({ id: 'wh-1', code: 'WH1', name: 'Main' })) },
+        location: {
+          findMany: jest.fn(async () => [
+            { id: 'loc-1', code: 'A-01-01', status: 'EMPTY', minQty: 5, maxQty: 50 },
+          ]),
+          createMany: jest.fn(),
+          update: jest.fn(async (arg: any) => {
+            updateCalls.push(arg);
+            return arg;
+          }),
+        },
+        $transaction: jest.fn(async (fn: any) => fn(prisma)),
+      };
+      const svc = new LocationsService(prisma, { log: jest.fn(async () => undefined) } as any);
+
+      const res = await svc.bulkImport({
+        warehouseId: 'wh-1',
+        dryRun: false,
+        mode: 'UPSERT',
+        csvText: 'code,minQty,maxQty\nA-01-01,10,80',
+      });
+      expect(res.committed).toBe(true);
+      expect(res.updated).toBe(1);
+      expect(updateCalls[0].data).toEqual({ minQty: 10, maxQty: 80 });
+      expect('zone' in updateCalls[0].data).toBe(false);
+      expect('locationType' in updateCalls[0].data).toBe(false);
+      expect('pickSeq' in updateCalls[0].data).toBe(false);
+    });
+
+    it('neutralizes non-numeric leading minus formulas in CSV export while keeping negative numbers intact', () => {
+      const csv = buildCsvText(
+        ['a', 'b', 'c', 'd'],
+        [{ a: '-1+1', b: '-cmd|calc', c: '-42', d: '-3.14' }],
+      );
+      expect(csv).toContain("'-1+1");
+      expect(csv).toContain("'-cmd|calc");
+      expect(csv).toContain(',-42,-3.14');
     });
   });
 
@@ -256,6 +299,57 @@ describe('Milestone A · Commit 2: Day-1 Onboarding Bulk Imports & Code128 Vecto
       ).rejects.toThrow(BadRequestException);
       expect(prisma.$transaction).not.toHaveBeenCalled();
     });
+
+    it('blocks duplicate OPENING_STOCK referenceNo in same warehouse with 409 Conflict (and flags in dryRun)', async () => {
+      const prisma: any = {
+        warehouse: { findUnique: jest.fn(async () => ({ id: 'wh-1', code: 'WH1', name: 'Main' })) },
+        location: {
+          findMany: jest.fn(async () => [{ id: 'loc-1', code: 'A-01-01', status: 'EMPTY' }]),
+        },
+        customer: {
+          findMany: jest.fn(async () => [{ id: 'cust-1', code: 'C1', status: 'ACTIVE' }]),
+        },
+        product: {
+          findMany: jest.fn(async () => [{ id: 'prod-1', customerId: 'cust-1', sku: 'SKU-1', unit: 'pcs' }]),
+        },
+        inventoryTransaction: {
+          findFirst: jest.fn(async () => ({ id: 'tx-existing-1' })),
+        },
+        inventory: {
+          findFirst: jest.fn(),
+          create: jest.fn(),
+        },
+        $transaction: jest.fn(async (fn: any) => fn(prisma)),
+      };
+      const svc = new InventoryService(
+        prisma,
+        { log: jest.fn() } as any,
+        { record: jest.fn() } as any,
+      );
+
+      // Dry-run surfaces row-0 duplicate warning
+      const dry = await svc.bulkImportOpeningStock({
+        warehouseId: 'wh-1',
+        customerId: 'cust-1',
+        referenceNo: 'OPENING-DUP-1',
+        dryRun: true,
+        csvText: 'sku,locationCode,qty\nSKU-1,A-01-01,10',
+      });
+      expect(dry.errorCount).toBe(1);
+      expect(dry.errors[0].rowNo).toBe(0);
+
+      // Formal commit throws 409 Conflict without creating inventory
+      await expect(
+        svc.bulkImportOpeningStock({
+          warehouseId: 'wh-1',
+          customerId: 'cust-1',
+          referenceNo: 'OPENING-DUP-1',
+          dryRun: false,
+          csvText: 'sku,locationCode,qty\nSKU-1,A-01-01,10',
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect(prisma.inventory.create).not.toHaveBeenCalled();
+    });
   });
 
   describe('PrintingService batch barcodes & 2-Page Demo Test Barcode Sheet', () => {
@@ -290,6 +384,23 @@ describe('Milestone A · Commit 2: Day-1 Onboarding Bulk Imports & Code128 Vecto
       expect(sheet.mimeType).toBe('application/pdf');
       const pdfBytes = Buffer.from(sheet.contentBase64, 'base64');
       expect(pdfBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+      // ZPL pre-filtering drops pure-control-char items so labelCount matches emitted ZPL labels
+      const zplFiltered = await svc.generateBarcodeBatch({
+        targetType: 'CUSTOM',
+        format: 'ZPL',
+        items: [{ code: '^^^~~~' }, { code: 'BIN-OK-1' }],
+      });
+      expect(zplFiltered.labelCount).toBe(1);
+      expect(zplFiltered.zplText).toContain('^FDBIN-OK-1^FS');
+
+      await expect(
+        svc.generateBarcodeBatch({
+          targetType: 'CUSTOM',
+          format: 'ZPL',
+          items: [{ code: '^^^~~~' }],
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 });

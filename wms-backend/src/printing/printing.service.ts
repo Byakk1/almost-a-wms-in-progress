@@ -23,6 +23,7 @@ import {
   renderBarcodeBatchZpl,
   renderDemoBarcodeSheetPdf,
   sanitizeCode128Text,
+  sanitizeZplText,
 } from './code128';
 import type { Actor } from '../users/users.service';
 
@@ -459,6 +460,11 @@ export class PrintingService {
     const labels: BarcodeLabelItem[] = [];
     let resolvedWarehouseId: string | null = scope ?? dto.warehouseId?.trim() ?? null;
 
+    const sanitizeCodeForFormat = (raw: string): string => {
+      const c128 = sanitizeCode128Text(raw);
+      return dto.format === 'ZPL' ? sanitizeZplText(c128) : c128;
+    };
+
     if (dto.targetType === 'LOCATION') {
       const ids = Array.isArray(dto.ids) ? dto.ids.filter(Boolean).slice(0, 250) : [];
       const where: any = { status: { not: 'DISABLED' } };
@@ -483,7 +489,7 @@ export class PrintingService {
       for (const loc of locs) {
         assertWarehouseAccess(loc.warehouseId);
         resolvedWarehouseId = resolvedWarehouseId ?? loc.warehouseId;
-        const safe = sanitizeCode128Text(loc.code);
+        const safe = sanitizeCodeForFormat(loc.code);
         if (!safe) continue;
         labels.push({
           code: safe,
@@ -506,7 +512,7 @@ export class PrintingService {
       }
       for (const p of prods) {
         const rawCode = p.barcode?.trim() || p.sku;
-        const safe = sanitizeCode128Text(rawCode);
+        const safe = sanitizeCodeForFormat(rawCode);
         if (!safe) continue;
         labels.push({
           code: safe,
@@ -519,7 +525,7 @@ export class PrintingService {
     } else {
       const custom = Array.isArray(dto.items) ? dto.items.slice(0, 250) : [];
       for (const it of custom) {
-        const safe = sanitizeCode128Text(it.code);
+        const safe = sanitizeCodeForFormat(it.code);
         if (!safe) continue;
         labels.push({
           code: safe,

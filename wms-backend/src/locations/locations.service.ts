@@ -275,7 +275,7 @@ export class LocationsService {
 
     const existingRows = await this.prisma.location.findMany({
       where: { warehouseId },
-      select: { id: true, code: true, status: true },
+      select: { id: true, code: true, status: true, minQty: true, maxQty: true },
     });
     const existingByCode = new Map(existingRows.map((l) => [l.code.toUpperCase(), l]));
 
@@ -283,14 +283,23 @@ export class LocationsService {
       rowNo: number;
       code: string;
       zone: string | null;
+      hasZone: boolean;
       row: string | null;
+      hasRow: boolean;
       col: number | null;
+      hasCol: boolean;
       floor: number | null;
+      hasFloor: boolean;
       pickSeq: number | null;
+      hasPickSeq: boolean;
       locationType: 'PICK' | 'STORAGE';
+      hasLocationType: boolean;
       minQty: number;
+      hasMinQty: boolean;
       maxQty: number;
+      hasMaxQty: boolean;
       status: 'EMPTY' | 'DISABLED';
+      hasStatus: boolean;
       existingId: string | null;
       existingStatus: LocationStatus | null;
     }
@@ -339,8 +348,10 @@ export class LocationsService {
 
       const minQty = minQtyP.val ?? 0;
       const maxQty = maxQtyP.val ?? 0;
-      if (maxQty > 0 && maxQty < minQty) {
-        rowErrs.push(`maxQty (${maxQty}) 不能小于 minQty (${minQty})`);
+      const effectiveMinQty = minQtyP.val ?? (existing?.minQty ?? 0);
+      const effectiveMaxQty = maxQtyP.val ?? (existing?.maxQty ?? 0);
+      if (effectiveMaxQty > 0 && effectiveMaxQty < effectiveMinQty) {
+        rowErrs.push(`maxQty (${effectiveMaxQty}) 不能小于 minQty (${effectiveMinQty})`);
       }
 
       const rawType = String(r.locationType ?? '').trim().toUpperCase();
@@ -379,19 +390,29 @@ export class LocationsService {
 
       seenCodes.add(code);
       const zoneTrimmed = String(r.zone ?? '').trim();
+      const rowTrimmed = String(r.row ?? '').trim();
       const inferredZone = zoneTrimmed || (code.includes('-') ? code.split('-')[0].slice(0, 16) : null);
       valid.push({
         rowNo: r.rowNo,
         code,
         zone: inferredZone,
-        row: String(r.row ?? '').trim() || null,
+        hasZone: Boolean(zoneTrimmed),
+        row: rowTrimmed || null,
+        hasRow: Boolean(rowTrimmed),
         col: colP.val,
+        hasCol: colP.val !== null,
         floor: floorP.val,
+        hasFloor: floorP.val !== null,
         pickSeq: pickSeqP.val ?? (idx + 1) * 10,
+        hasPickSeq: pickSeqP.val !== null,
         locationType,
+        hasLocationType: Boolean(rawType),
         minQty,
+        hasMinQty: minQtyP.val !== null,
         maxQty,
+        hasMaxQty: maxQtyP.val !== null,
         status,
+        hasStatus: Boolean(rawStatus),
         existingId: existing?.id ?? null,
         existingStatus: existing?.status ?? null,
       });
@@ -456,24 +477,28 @@ export class LocationsService {
       }
 
       for (const v of toUpdate) {
-        // Never overwrite OCCUPIED/RESERVED status back to EMPTY via CSV upsert
-        const safeStatus =
-          v.existingStatus === 'OCCUPIED' || v.existingStatus === 'RESERVED'
-            ? v.existingStatus
-            : v.status;
+        // Conditional merge: only overwrite columns actually supplied in the CSV/JSON row,
+        // and never overwrite OCCUPIED/RESERVED status back to EMPTY/DISABLED.
+        const updateData: Record<string, unknown> = {};
+        if (v.hasZone) updateData.zone = v.zone;
+        if (v.hasRow) updateData.row = v.row;
+        if (v.hasCol) updateData.col = v.col;
+        if (v.hasFloor) updateData.floor = v.floor;
+        if (v.hasPickSeq) updateData.pickSeq = v.pickSeq;
+        if (v.hasLocationType) updateData.locationType = v.locationType;
+        if (v.hasMinQty) updateData.minQty = v.minQty;
+        if (v.hasMaxQty) updateData.maxQty = v.maxQty;
+        if (
+          v.hasStatus &&
+          v.existingStatus !== 'OCCUPIED' &&
+          v.existingStatus !== 'RESERVED'
+        ) {
+          updateData.status = v.status;
+        }
+        if (Object.keys(updateData).length === 0) continue;
         await tx.location.update({
           where: { id: v.existingId! },
-          data: {
-            zone: v.zone,
-            row: v.row,
-            col: v.col,
-            floor: v.floor,
-            pickSeq: v.pickSeq,
-            locationType: v.locationType,
-            minQty: v.minQty,
-            maxQty: v.maxQty,
-            status: safeStatus,
-          },
+          data: updateData,
         });
       }
 

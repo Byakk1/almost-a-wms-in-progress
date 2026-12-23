@@ -97,7 +97,7 @@ export function pickCsvCell(
 
 function escapeCsvCell(val: unknown, neutralizeFormula = true): string {
   let str = String(val ?? '');
-  if (neutralizeFormula && /^[=+@\t\r]/.test(str)) {
+  if (neutralizeFormula && (/^[=+@\t\r]/.test(str) || /^-(?!\d+(\.\d+)?$)/.test(str))) {
     str = `'${str}`;
   }
   if (/[",\r\n]/.test(str)) {

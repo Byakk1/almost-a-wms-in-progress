@@ -966,6 +966,18 @@ export class InventoryService {
     const totalQtyPlanned = valid.reduce((sum, v) => sum + v.qty, 0);
 
     if (dryRun) {
+      const priorImport = await (this.prisma as any)?.inventoryTransaction?.findFirst?.({
+        where: { warehouseId, refType: 'OPENING_STOCK', refNo: referenceNo },
+        select: { id: true },
+      });
+      if (priorImport) {
+        errors.unshift({
+          rowNo: 0,
+          sku: referenceNo,
+          locationCode: warehouse.code,
+          message: `期初批次号「${referenceNo}」在仓库 ${warehouse.code} 中已导入过，请更换新的期初批次号以避免库存翻倍`,
+        });
+      }
       return {
         dryRun: true,
         committed: false,
@@ -1003,6 +1015,16 @@ export class InventoryService {
     const touchedLocationIds = [...new Set(valid.map((v) => v.locationId))];
 
     await this.prisma.$transaction(async (tx) => {
+      const priorImport = await (tx as any)?.inventoryTransaction?.findFirst?.({
+        where: { warehouseId, refType: 'OPENING_STOCK', refNo: referenceNo },
+        select: { id: true },
+      });
+      if (priorImport) {
+        throw new ConflictException(
+          `期初批次号「${referenceNo}」在仓库 ${warehouse.code} 中已导入过，已拦截重复入库以防库存翻倍。如需追加期初库存，请更换新的批次号。`,
+        );
+      }
+
       for (const v of valid) {
         const existing = await tx.inventory.findFirst({
           where: {
