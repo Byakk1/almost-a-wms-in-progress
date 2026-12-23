@@ -9,6 +9,10 @@ import { ModuleEnabledGuard } from './guards/module-enabled.guard';
 import { REQUIRE_MODULE_KEY, type RequireModuleMetadata } from './decorators/require-module.decorator';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
 import { ScheduledJobsService } from '../jobs/scheduled-jobs.service';
+import { CustomersController } from '../customers/customers.controller';
+import { CustomerTransactionsController } from '../customers/customer-transactions.controller';
+import { CustomersService } from '../customers/customers.service';
+import { BoxesController } from '../boxes/boxes.controller';
 
 describe('Milestone A: 3-Module Feature Switches (Approach A) Regressions', () => {
   it('defaults to full 3PL mode (all 3 modules ON, setupCompleted=false) when SystemModuleConfig has no row', async () => {
@@ -251,5 +255,124 @@ describe('Milestone A: 3-Module Feature Switches (Approach A) Regressions', () =
     expect(auditRes.result).toEqual({ skipped: true, reason: 'BILLING_MODULE_DISABLED' });
     expect(snapshotTake).not.toHaveBeenCalled();
     expect(lockRun).not.toHaveBeenCalled();
+  });
+
+  it('decorates CustomersController, CustomerTransactionsController, and BoxesController with expected @RequireModule metadata', () => {
+    expect(Reflect.getMetadata(REQUIRE_MODULE_KEY, CustomersController)).toEqual({
+      module: 'billing',
+      blockReads: false,
+    });
+    expect(Reflect.getMetadata(REQUIRE_MODULE_KEY, CustomerTransactionsController)).toEqual({
+      module: 'billing',
+      blockReads: false,
+    });
+    expect(Reflect.getMetadata(REQUIRE_MODULE_KEY, BoxesController)).toEqual({
+      module: 'fbaTransit',
+      blockReads: false,
+    });
+  });
+
+  it('prevents deleting or deactivating a customer bound as SystemModuleConfig.defaultCustomerId (409 Conflict)', async () => {
+    const boundCustomer = {
+      id: 'cust-self-1',
+      code: 'SELF',
+      name: 'Self-Operated Warehouse',
+      contactName: null,
+      phone: null,
+      status: 'ACTIVE',
+      settlementType: 'credit',
+      billingCurrency: 'CAD',
+      balance: 0,
+      frozenBalance: 0,
+      creditLimit: 0,
+      enforcePrepaidHold: false,
+      minMonthlyCharge: null,
+      freeStorageDays: null,
+      customDimDivisor: null,
+      invoiceLocale: 'en-US',
+      salesOwnerId: null,
+      departmentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const prisma: any = {
+      customer: {
+        findUnique: jest.fn(async () => boundCustomer),
+        delete: jest.fn(),
+        update: jest.fn(async ({ data }: any) => ({ ...boundCustomer, ...data })),
+      },
+      systemModuleConfig: {
+        findUnique: jest.fn(async () => ({ defaultCustomerId: 'cust-self-1' })),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(prisma)),
+    };
+    const svc = new CustomersService(prisma, { log: jest.fn(async () => undefined) } as any);
+
+    await expect(svc.remove('cust-self-1')).rejects.toThrow(ConflictException);
+    expect(prisma.customer.delete).not.toHaveBeenCalled();
+
+    await expect(svc.changeStatus('cust-self-1', 'INACTIVE')).rejects.toThrow(ConflictException);
+    expect(prisma.customer.update).not.toHaveBeenCalled();
+
+    // Activating (non-destructive) remains allowed
+    await expect(svc.changeStatus('cust-self-1', 'ACTIVE')).resolves.toMatchObject({
+      id: 'cust-self-1',
+      status: 'ACTIVE',
+    });
+  });
+
+  it('self-heals resolveEffectiveCustomerId() when bound defaultCustomerId is INACTIVE or deleted', async () => {
+    const healedSelf = {
+      id: 'cust-self-healed',
+      code: 'SELF',
+      name: 'Self-Operated Warehouse (自营默认货主)',
+      status: 'ACTIVE',
+      enforcePrepaidHold: false,
+    };
+    let boundId = 'cust-stale-inactive';
+    const prisma: any = {
+      systemModuleConfig: {
+        findUnique: jest.fn(async () => ({
+          id: 'default',
+          billingEnabled: false,
+          fbaTransitEnabled: false,
+          returnsVasEnabled: false,
+          defaultCustomerId: boundId,
+          setupCompletedAt: new Date(),
+          updatedBy: 'admin-1',
+          updatedAt: new Date(),
+        })),
+        update: jest.fn(async ({ data }: any) => {
+          boundId = data.defaultCustomerId;
+          return { id: 'default', defaultCustomerId: boundId };
+        }),
+      },
+      customer: {
+        findUnique: jest.fn(async ({ where }: any) => {
+          if (where.id === 'cust-stale-inactive') {
+            return { id: 'cust-stale-inactive', code: 'OLD', name: 'Old', status: 'INACTIVE' };
+          }
+          if (where.code === 'SELF') {
+            return { ...healedSelf, status: 'INACTIVE', enforcePrepaidHold: true };
+          }
+          return null;
+        }),
+        update: jest.fn(async () => healedSelf),
+      },
+    };
+    const svc = new SystemModulesService(prisma);
+
+    const resolved = await svc.resolveEffectiveCustomerId(undefined);
+    expect(resolved).toBe('cust-self-healed');
+    expect(prisma.customer.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'cust-self-healed' },
+        data: { status: 'ACTIVE', enforcePrepaidHold: false },
+      }),
+    );
+    expect(prisma.systemModuleConfig.update).toHaveBeenCalledWith({
+      where: { id: 'default' },
+      data: { defaultCustomerId: 'cust-self-healed' },
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { CustomerStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
@@ -286,6 +286,15 @@ export class CustomersService {
       if (!exists) {
         throw new NotFoundException('客户不存在');
       }
+      const modCfg = await (tx as any)?.systemModuleConfig?.findUnique?.({
+        where: { id: 'default' },
+        select: { defaultCustomerId: true },
+      });
+      if (modCfg?.defaultCustomerId === id) {
+        throw new ConflictException(
+          `客户 ${exists.code} 当前绑定为 1PL 自营模式默认货主，禁止删除。请先在「系统设置 → 功能模块」中解绑或更换默认货主。`,
+        );
+      }
       await tx.customer.delete({ where: { id } });
       await this.opLog.log(
         {
@@ -306,6 +315,17 @@ export class CustomersService {
       const exists = await tx.customer.findUnique({ where: { id } });
       if (!exists) {
         throw new NotFoundException('客户不存在');
+      }
+      if (status === 'INACTIVE') {
+        const modCfg = await (tx as any)?.systemModuleConfig?.findUnique?.({
+          where: { id: 'default' },
+          select: { defaultCustomerId: true },
+        });
+        if (modCfg?.defaultCustomerId === id) {
+          throw new ConflictException(
+            `客户 ${exists.code} 当前绑定为 1PL 自营模式默认货主，禁止停用。请先在「系统设置 → 功能模块」中解绑或更换默认货主。`,
+          );
+        }
       }
 
       const updated = await tx.customer.update({

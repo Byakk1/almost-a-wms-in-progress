@@ -2,7 +2,9 @@ import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@ne
 import { ok } from '../common/api-response';
 import { CustomersService } from './customers.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import { RequireModule } from '../common/decorators/require-module.decorator';
 
+@RequireModule('billing')
 @Controller('customers')
 export class CustomersController {
   constructor(private readonly customersService: CustomersService) {}

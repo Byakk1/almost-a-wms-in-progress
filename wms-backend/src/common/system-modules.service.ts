@@ -143,10 +143,21 @@ export class SystemModulesService {
     }
 
     if (cfg.defaultCustomerId) {
-      return cfg.defaultCustomerId;
+      const customerRepo = (this.prisma as any)?.customer;
+      if (!customerRepo || typeof customerRepo.findUnique !== 'function') {
+        return cfg.defaultCustomerId;
+      }
+      const bound = await customerRepo.findUnique({
+        where: { id: cfg.defaultCustomerId },
+        select: { id: true, status: true },
+      });
+      if (bound && bound.status === 'ACTIVE') {
+        return bound.id;
+      }
     }
 
-    // Defensive self-heal: if billingEnabled=false without a bound defaultCustomerId, provision SELF.
+    // Defensive self-heal: if billingEnabled=false without a valid ACTIVE defaultCustomerId
+    // (e.g. bound customer was manually deleted/deactivated in DB), auto-provision or re-activate SELF.
     const self = await this.ensureDefaultCustomer(this.prisma, null);
     if (typeof (this.prisma as any)?.systemModuleConfig?.update === 'function') {
       await this.prisma.systemModuleConfig.update({

@@ -2,12 +2,14 @@ import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { BoxesService } from './boxes.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { CreateBoxDto } from './dto/create-box.dto';
 import { MeasureBoxDto } from './dto/measure-box.dto';
 import { SignOutBoxesDto } from './dto/sign-out-boxes.dto';
 
 // Global prefix 'api/v1' is applied in main.ts — keep the path bare here, or the
 // route doubles up (the ExceptionCase controller shipped that bug once already).
+@RequireModule('fbaTransit')
 @Controller('boxes')
 export class BoxesController {
   constructor(private readonly svc: BoxesService) {}

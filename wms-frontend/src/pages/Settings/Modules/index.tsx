@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Select, Space, Switch, Tag } from 'antd';
 import { V4Card, V4PageHeader, V4StatusPill } from '../../../components/v4';
 import { useI18n } from '../../../i18n';
@@ -41,7 +41,7 @@ const SystemModulesPage: React.FC = () => {
     setDraftDefaultCustomerId(defaultCustomerId);
   }, [billingEnabled, fbaTransitEnabled, returnsVasEnabled, defaultCustomerId]);
 
-  useEffect(() => {
+  const loadCustomerOptions = useCallback(() => {
     request
       .get('/products/customer-options')
       .then((res: any) => {
@@ -56,6 +56,10 @@ const SystemModulesPage: React.FC = () => {
       })
       .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    loadCustomerOptions();
+  }, [loadCustomerOptions]);
 
   const handleSave = async (override?: {
     billingEnabled: boolean;
@@ -75,6 +79,7 @@ const SystemModulesPage: React.FC = () => {
         defaultCustomerId: !next.billingEnabled ? draftDefaultCustomerId : undefined,
         markSetupCompleted: true,
       });
+      loadCustomerOptions();
       message.success(tr('System module settings saved', '系统功能模块开关已更新并全局生效'));
     } catch (err: any) {
       const respData = err?.response?.data;

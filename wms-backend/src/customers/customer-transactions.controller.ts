@@ -2,6 +2,7 @@ import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { CustomersService } from './customers.service';
 import { Roles } from '../common/decorators/roles.decorator';
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { CreateCustomerTransactionDto } from './dto/create-customer-transaction.dto';
 
 /**
@@ -9,6 +10,7 @@ import { CreateCustomerTransactionDto } from './dto/create-customer-transaction.
  * CustomersController already owns `@Get(':id')` — a `/customers/transactions`
  * route would be captured by it as an id lookup.
  */
+@RequireModule('billing')
 @Controller('customer-transactions')
 export class CustomerTransactionsController {
   constructor(private readonly customersService: CustomersService) {}
