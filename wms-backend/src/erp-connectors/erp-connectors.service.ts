@@ -11,6 +11,7 @@ import { OperationLogService } from '../common/operation-log.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
+import { assertWarehouseAccess } from '../common/warehouse-scope';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import {
@@ -145,7 +146,9 @@ export class ErpConnectorsService {
 
     const platform = dto.platform.toUpperCase();
     const shopDomainOrAppId =
-      platform === 'SHOPIFY' ? this.normalizeDomain(dto.shopDomainOrAppId) : dto.shopDomainOrAppId.trim();
+      platform === 'SHOPIFY' || platform === 'WOOCOMMERCE'
+        ? this.normalizeDomain(dto.shopDomainOrAppId)
+        : dto.shopDomainOrAppId.trim();
 
     const encryptedCredentials = dto.credentials?.trim() ? encryptSecret(dto.credentials.trim()) : null;
     const credentialHint = dto.credentials?.trim() ? maskSecretHint(dto.credentials.trim()) : null;
@@ -1242,9 +1245,20 @@ export class ErpConnectorsService {
     }
 
     const ingested = await this.ingestShopifyOrder(app, params.payload, 'WEBHOOK');
-    await this.prisma.erpIntegrationApp.update({
-      where: { id: app.id },
-      data: { lastOrderSyncAt: new Date(), lastError: null },
+    // Do NOT advance lastOrderSyncAt or clear lastError on single-order webhooks:
+    // an asynchronous webhook arriving while a previous batch pull held its cursor
+    // would skip failed orders from the polling window.
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: app.id,
+      action: 'SHOPIFY_WEBHOOK_ORDER',
+      afterData: {
+        shopDomain: domain,
+        shopifyOrderId: (ingested as any).shopifyOrderId ?? null,
+        duplicate: Boolean((ingested as any).duplicate),
+        skipped: Boolean((ingested as any).skipped),
+      },
+      description: `接收 Shopify Webhook 订单回调（${domain}）`,
     });
 
     return { accepted: true, shopDomain: domain, ...ingested };
@@ -1253,6 +1267,7 @@ export class ErpConnectorsService {
   async pullShopifyOrders(appId: string, actor?: { sub?: string }) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('外部连接器不存在');
+    assertWarehouseAccess(app.defaultWarehouseId);
     if (app.platform !== 'SHOPIFY') {
       throw new BadRequestException('当前仅 SHOPIFY 连接器支持主动拉单，国内 ERP 请使用 /api/v1/open/erp/* 推送网关');
     }
@@ -1358,6 +1373,7 @@ export class ErpConnectorsService {
   ) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('外部连接器不存在');
+    assertWarehouseAccess(app.defaultWarehouseId);
     if (app.platform !== 'SHOPIFY') {
       throw new BadRequestException('当前仅 SHOPIFY 连接器支持库存主动回推');
     }
@@ -1626,6 +1642,7 @@ export class ErpConnectorsService {
   async testSdkAppConnection(appId: string) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
+    assertWarehouseAccess(app.defaultWarehouseId);
     const channelId = this.resolveSdkChannelId(app.platform);
     const connector = this.sdkRegistry.getChannel(channelId);
     const token = app.encryptedCredentials ? decryptSecret(app.encryptedCredentials) : '';
@@ -1715,6 +1732,7 @@ export class ErpConnectorsService {
   ) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
+    assertWarehouseAccess(app.defaultWarehouseId);
     const channelId = this.resolveSdkChannelId(app.platform);
     const connector = this.sdkRegistry.getChannel(channelId);
     if (!connector) {
@@ -1880,15 +1898,20 @@ export class ErpConnectorsService {
       throw new UnauthorizedException('缺少 X-WC-Webhook-Source 请求头');
     }
 
+    const domainVariants = [
+      domain,
+      `https://${domain}`,
+      `https://${domain}/`,
+      `http://${domain}`,
+      `http://${domain}/`,
+    ];
     const app = await this.prisma.erpIntegrationApp.findFirst({
       where: {
         platform: 'WOOCOMMERCE',
         status: 'ACTIVE',
-        OR: [
-          { shopDomainOrAppId: domain },
-          { shopDomainOrAppId: `https://${domain}` },
-          { shopDomainOrAppId: `https://${domain}/` },
-        ],
+        OR: domainVariants.map((variant) => ({
+          shopDomainOrAppId: { equals: variant, mode: 'insensitive' as const },
+        })),
       },
     });
     if (!app) {
@@ -1966,9 +1989,20 @@ export class ErpConnectorsService {
       canonical,
       params.deliveryId ? `WEBHOOK:${params.deliveryId}` : 'WEBHOOK',
     );
-    await this.prisma.erpIntegrationApp.update({
-      where: { id: app.id },
-      data: { lastOrderSyncAt: new Date(), lastError: null },
+    // Do NOT advance lastOrderSyncAt or clear lastError on single-order webhooks:
+    // keep the incremental polling cursor intact so failed batch orders are never skipped.
+    await this.opLog.log({
+      entityType: 'ERP_INTEGRATION_APP',
+      entityId: app.id,
+      action: 'WOOCOMMERCE_WEBHOOK_ORDER',
+      afterData: {
+        shopDomain: domain,
+        deliveryId: params.deliveryId ?? null,
+        externalOrderId: canonical.externalOrderId,
+        duplicate: Boolean((ingested as any).duplicate),
+        skipped: Boolean((ingested as any).skipped),
+      },
+      description: `接收 WooCommerce Webhook 订单回调（${domain}，单号 ${canonical.orderRef}）`,
     });
 
     return { accepted: true, shopDomain: domain, deliveryId: params.deliveryId ?? null, ...ingested };
@@ -1984,6 +2018,7 @@ export class ErpConnectorsService {
   ) {
     const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
     if (!app) throw new NotFoundException('外部连接器不存在');
+    assertWarehouseAccess(app.defaultWarehouseId);
     if (app.platform === 'SHOPIFY') {
       return this.pushShopifyInventory(appId, opts);
     }

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { decryptSecret } from '../common/crypto-box';
+import { assertWarehouseAccess } from '../common/warehouse-scope';
 import { createDefaultConnectorRegistry } from '../connector-sdk';
 
 const SHOPIFY_API_VERSION = '2025-01';
@@ -46,6 +47,7 @@ export class ShopifyFulfillmentService {
       select: {
         id: true,
         orderNo: true,
+        warehouseId: true,
         customerId: true,
         platformCode: true,
         platformRef: true,
@@ -57,6 +59,7 @@ export class ShopifyFulfillmentService {
     if (!order) {
       return { pushed: false, skipped: true, reason: '出库单不存在' };
     }
+    assertWarehouseAccess(order.warehouseId);
     const platform = String(order.platformCode || '').trim().toUpperCase();
     if (!platform || !order.platformRef) {
       return { pushed: false, skipped: true, reason: '非外部电商渠道订单，跳过回传' };

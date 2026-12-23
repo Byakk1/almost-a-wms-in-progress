@@ -1,6 +1,7 @@
 import { createHmac } from 'crypto';
-import { UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { encryptSecret } from '../common/crypto-box';
+import { runAsActor } from '../common/actor-context';
 import { ErpConnectorsService } from './erp-connectors.service';
 import { ShopifyFulfillmentService } from './shopify-fulfillment.service';
 import { CarriersService } from '../carriers/carriers.service';
@@ -206,6 +207,7 @@ describe('Milestone B · Commit 1: WooCommerce Bi-Directional Sync & EasyPost Si
           findUnique: jest.fn(async () => ({
             id: 'ob-woo-1',
             orderNo: 'OB-WOO-001',
+            warehouseId: 'wh-1',
             customerId: 'cust-1',
             platformCode: 'WOOCOMMERCE',
             platformRef: '8821',
@@ -231,6 +233,173 @@ describe('Milestone B · Commit 1: WooCommerce Bi-Directional Sync & EasyPost Si
       expect(fulRes.pushed).toBe(true);
       expect(fulRes.platform).toBe('WOOCOMMERCE');
       expect(fulRes.externalRef).toMatch(/^WOO-FUL-/);
+    });
+
+    it('[P1-1] single-order WooCommerce & Shopify webhooks never advance lastOrderSyncAt or clear lastError', async () => {
+      const secret = 'cursor-guard-secret-777';
+      const heldCursor = new Date('2026-12-20T09:00:00.000Z');
+      const { svc, prisma, appUpdates } = buildWooHarness({ skuMapped: true, webhookSecret: secret });
+
+      // Simulate a prior failed batch pull that held lastOrderSyncAt and wrote lastError
+      const appRow = await prisma.erpIntegrationApp.findUnique();
+      appRow.lastOrderSyncAt = heldCursor;
+      appRow.lastError = '1 order(s) failed persistence (cursor held)';
+
+      const wooPayload = {
+        id: 9012,
+        number: '9012',
+        status: 'processing',
+        currency: 'USD',
+        shipping: { first_name: 'Grace', last_name: 'Hopper', address_1: '1 Main', city: 'NY', state: 'NY', postcode: '10001', country: 'US' },
+        line_items: [{ sku: 'WOO-SKU-100', name: 'Mug', quantity: 1, price: '10.00' }],
+      };
+      const rawWoo = Buffer.from(JSON.stringify(wooPayload), 'utf8');
+      const wooSig = createHmac('sha256', secret).update(rawWoo).digest('base64');
+
+      const wooRes: any = await svc.handleWooCommerceOrderWebhook({
+        sourceUrl: 'https://shop.demo.test/',
+        signatureHeader: wooSig,
+        rawBody: rawWoo,
+        payload: wooPayload,
+      });
+      expect(wooRes.accepted).toBe(true);
+      expect(appUpdates).toHaveLength(0);
+      expect(appRow.lastOrderSyncAt).toBe(heldCursor);
+      expect(appRow.lastError).toBe('1 order(s) failed persistence (cursor held)');
+
+      // Shopify webhook must also leave lastOrderSyncAt and lastError untouched
+      const shRow = {
+        ...appRow,
+        id: 'app-sh-guard',
+        platform: 'SHOPIFY',
+        shopDomainOrAppId: 'guard.myshopify.com',
+      };
+      prisma.erpIntegrationApp.findFirst.mockResolvedValueOnce(shRow);
+      const shPayload = {
+        id: 777001,
+        name: '#777',
+        currency: 'USD',
+        shipping_address: { name: 'Grace', address1: '1 Main', city: 'NY', province_code: 'NY', zip: '10001', country_code: 'US' },
+        line_items: [{ sku: 'WOO-SKU-100', name: 'Mug', quantity: 1, price: '10.00' }],
+      };
+      const rawSh = Buffer.from(JSON.stringify(shPayload), 'utf8');
+      const shSig = createHmac('sha256', secret).update(rawSh).digest('base64');
+
+      const shRes: any = await svc.handleShopifyOrdersPaidWebhook({
+        shopDomain: 'guard.myshopify.com',
+        hmacHeader: shSig,
+        rawBody: rawSh,
+        payload: shPayload,
+      });
+      expect(shRes.accepted).toBe(true);
+      expect(appUpdates).toHaveLength(0);
+      expect(shRow.lastOrderSyncAt).toBe(heldCursor);
+      expect(shRow.lastError).toBe('1 order(s) failed persistence (cursor held)');
+    });
+
+    it('[P1-3] normalizes WOOCOMMERCE store domain on createApp and matches legacy uppercase/http:// domains in webhook', async () => {
+      const secret = 'woo-domain-secret-555';
+      const createdPayloads: any[] = [];
+      const prisma: any = {
+        customer: { findUnique: jest.fn(async () => ({ id: 'cust-1' })) },
+        warehouse: { findUnique: jest.fn(async () => ({ id: 'wh-1' })) },
+        erpIntegrationApp: {
+          create: jest.fn(async ({ data }: any) => {
+            createdPayloads.push(data);
+            return { id: 'app-woo-norm', ...data, createdAt: new Date(), updatedAt: new Date() };
+          }),
+          findFirst: jest.fn(async ({ where }: any) => {
+            // Assert webhook query includes case-insensitive http:// and https:// variants
+            const variants = (where.OR ?? []).map((clause: any) => clause.shopDomainOrAppId);
+            const hasInsensitiveHttp = variants.some(
+              (v: any) => v?.equals === 'http://myshop.com/' && v?.mode === 'insensitive',
+            );
+            const hasInsensitiveBare = variants.some(
+              (v: any) => v?.equals === 'myshop.com' && v?.mode === 'insensitive',
+            );
+            if (!hasInsensitiveHttp || !hasInsensitiveBare) return null;
+            return {
+              id: 'app-woo-legacy',
+              customerId: 'cust-1',
+              defaultWarehouseId: 'wh-1',
+              platform: 'WOOCOMMERCE',
+              shopDomainOrAppId: 'http://MyShop.com/',
+              status: 'ACTIVE',
+              syncOrdersEnabled: true,
+              webhookSecretEncrypted: encryptSecret(secret),
+            };
+          }),
+        },
+      };
+      const svc = new ErpConnectorsService(
+        prisma,
+        { log: jest.fn(async () => undefined) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      );
+
+      await svc.createApp({
+        customerId: 'cust-1',
+        defaultWarehouseId: 'wh-1',
+        platform: 'WOOCOMMERCE',
+        shopDomainOrAppId: 'HTTPS://MyShop.com///',
+        credentials: 'ck_test:cs_test',
+      } as any);
+      expect(createdPayloads[0].shopDomainOrAppId).toBe('myshop.com');
+
+      const pingBody = Buffer.from(JSON.stringify({ webhook_id: 99 }), 'utf8');
+      const pingSig = createHmac('sha256', secret).update(pingBody).digest('base64');
+      const pingRes: any = await svc.handleWooCommerceOrderWebhook({
+        sourceUrl: 'HTTP://MYSHOP.COM/',
+        signatureHeader: pingSig,
+        rawBody: pingBody,
+        payload: { webhook_id: 99 },
+      });
+      expect(pingRes.accepted).toBe(true);
+      expect(pingRes.ping).toBe(true);
+    });
+
+    it('[P2-2] blocks cross-warehouse manual sync, inventory push, and fulfillment push with 403 Forbidden', async () => {
+      const { svc } = buildWooHarness({ skuMapped: true });
+      const otherWarehouseActor = {
+        sub: 'wh-admin-2',
+        role: 'WAREHOUSE_ADMIN',
+        warehouseId: 'wh-other',
+      };
+
+      await expect(
+        runAsActor(otherWarehouseActor, () => svc.syncSdkChannelOrders('app-woo-1', otherWarehouseActor)),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        runAsActor(otherWarehouseActor, () =>
+          svc.pushInventoryForApp('app-woo-1', { actor: otherWarehouseActor }),
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      const prismaFul: any = {
+        outboundOrder: {
+          findUnique: jest.fn(async () => ({
+            id: 'ob-woo-1',
+            orderNo: 'OB-WOO-001',
+            warehouseId: 'wh-1',
+            customerId: 'cust-1',
+            platformCode: 'WOOCOMMERCE',
+            platformRef: '8821',
+            carrier: 'UPS',
+            trackingNo: '1Z999AA10123456784',
+            status: 'SHIPPED',
+          })),
+        },
+        erpIntegrationApp: { findFirst: jest.fn() },
+      };
+      const fulSvc = new ShopifyFulfillmentService(prismaFul, { log: jest.fn() } as any);
+      await expect(
+        runAsActor(otherWarehouseActor, () =>
+          fulSvc.pushOrderFulfillment('ob-woo-1', otherWarehouseActor),
+        ),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 
@@ -323,9 +492,52 @@ describe('Milestone B · Commit 1: WooCommerce Bi-Directional Sync & EasyPost Si
       await expect(
         svc.handleEasyPostTrackingWebhook({ rawBody, signatureHeader: sig, payload: stalePayload }),
       ).rejects.toThrow(UnauthorizedException);
+      // [P2-1] Missing created_at on public webhook path must be rejected with 401 (no silent replay bypass)
+      const noTimestampPayload = {
+        id: 'evt_no_ts',
+        description: 'tracker.updated',
+        result: { tracking_code: 'EZ1000000001', status: 'in_transit' },
+      };
+      const signedNoTs = signPayload(noTimestampPayload);
+      await expect(
+        svc.handleEasyPostTrackingWebhook({
+          rawBody: signedNoTs.rawBody,
+          signatureHeader: signedNoTs.sig,
+          payload: noTimestampPayload,
+        }),
+      ).rejects.toThrow(UnauthorizedException);
     });
 
-    it('transitions SHIPPED -> SIGNED on delivered, deduplicates eventId replays, and allows admin replay', async () => {
+    it('[P2-1] derives deterministic SHA-256 eventId when payload.id is omitted so duplicate deliveries deduplicate', async () => {
+      const { svc, orderState } = buildEasyPostHarness('SHIPPED');
+      const noIdPayload = {
+        description: 'tracker.updated',
+        created_at: new Date().toISOString(),
+        result: { tracking_code: 'EZ1000000001', status: 'in_transit' },
+      };
+      const { rawBody, sig } = signPayload(noIdPayload);
+
+      const first: any = await svc.handleEasyPostTrackingWebhook({
+        rawBody,
+        signatureHeader: sig,
+        payload: noIdPayload,
+      });
+      expect(first.accepted).toBe(true);
+      expect(first.duplicate).toBe(false);
+      expect(first.eventId).toMatch(/^ep-sha256-[0-9a-f]{16}$/);
+      expect(orderState.trackingTrace).toContain('EasyPost:IN_TRANSIT');
+
+      // Re-delivering the exact same payload without id hits deterministic dedup
+      const second: any = await svc.handleEasyPostTrackingWebhook({
+        rawBody,
+        signatureHeader: sig,
+        payload: noIdPayload,
+      });
+      expect(second.duplicate).toBe(true);
+      expect(second.eventId).toBe(first.eventId);
+    });
+
+    it('transitions SHIPPED -> SIGNED on delivered, deduplicates eventId replays, and allows admin replay on non-terminal orders', async () => {
       const { svc, orderState, enqueuedEvents } = buildEasyPostHarness('SHIPPED');
       const deliveredPayload = {
         id: 'evt_deliv_100',
@@ -365,18 +577,52 @@ describe('Milestone B · Commit 1: WooCommerce Bi-Directional Sync & EasyPost Si
       });
       expect(resDup.duplicate).toBe(true);
 
-      // Admin replay of an older return_to_sender event succeeds and enqueues CARRIER_TRACKING_ALERT
+      // [P1-2] Late/replayed return_to_sender on an already SIGNED order MUST be ignored (no trace overwrite, no alert)
+      const deliveredTraceSnapshot = orderState.trackingTrace;
       const alertPayload = {
-        id: 'evt_rts_200',
+        id: 'evt_rts_late_on_signed',
         description: 'tracker.updated',
         created_at: new Date(Date.now() - 3600_000).toISOString(),
         result: { tracking_code: 'EZ1000000001', status: 'return_to_sender', status_detail: 'address_unknown' },
       };
-      const replayRes: any = await svc.replayEasyPostTrackingWebhook(alertPayload, { sub: 'admin-1' });
+      const ignoredRes: any = await svc.replayEasyPostTrackingWebhook(alertPayload, { sub: 'admin-1' });
+      expect(ignoredRes.ignored).toBe(true);
+      expect(ignoredRes.reason).toBe('terminal_order_status');
+      expect(orderState.trackingTrace).toBe(deliveredTraceSnapshot);
+      expect(enqueuedEvents.some((e) => e.eventType === 'CARRIER_TRACKING_ALERT')).toBe(false);
+
+      // [P1-2] Cancelled orders also ignore incoming EasyPost callbacks
+      const cancelledHarness = buildEasyPostHarness('CANCELLED');
+      cancelledHarness.orderState.trackingTrace = 'ORIGINAL_CANCELLED_TRACE';
+      const cancelRes: any = await cancelledHarness.svc.replayEasyPostTrackingWebhook(
+        {
+          id: 'evt_fail_on_cancelled',
+          description: 'tracker.updated',
+          created_at: new Date().toISOString(),
+          result: { tracking_code: 'EZ1000000001', status: 'failure' },
+        },
+        { sub: 'admin-1' },
+      );
+      expect(cancelRes.ignored).toBe(true);
+      expect(cancelRes.reason).toBe('terminal_order_status');
+      expect(cancelledHarness.orderState.trackingTrace).toBe('ORIGINAL_CANCELLED_TRACE');
+      expect(cancelledHarness.enqueuedEvents).toHaveLength(0);
+
+      // Admin replay of an older return_to_sender event on an active SHIPPED order succeeds and enqueues CARRIER_TRACKING_ALERT
+      const shippedHarness = buildEasyPostHarness('SHIPPED');
+      const replayRes: any = await shippedHarness.svc.replayEasyPostTrackingWebhook(
+        {
+          id: 'evt_rts_200',
+          description: 'tracker.updated',
+          created_at: new Date(Date.now() - 3600_000).toISOString(),
+          result: { tracking_code: 'EZ1000000001', status: 'return_to_sender', status_detail: 'address_unknown' },
+        },
+        { sub: 'admin-1' },
+      );
       expect(replayRes.replayed).toBe(true);
       expect(replayRes.isAlertStatus).toBe(true);
-      expect(orderState.trackingTrace).toContain('RETURN_TO_SENDER');
-      expect(enqueuedEvents.some((e) => e.eventType === 'CARRIER_TRACKING_ALERT')).toBe(true);
+      expect(shippedHarness.orderState.trackingTrace).toContain('RETURN_TO_SENDER');
+      expect(shippedHarness.enqueuedEvents.some((e) => e.eventType === 'CARRIER_TRACKING_ALERT')).toBe(true);
     });
   });
 });

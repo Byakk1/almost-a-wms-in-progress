@@ -6,7 +6,7 @@ import {
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { assertTransition, OUTBOUND_TRANSITIONS } from '../common/state-machine';
@@ -1513,7 +1513,11 @@ export class CarriersService {
     actor?: { sub?: string };
   }) {
     const payload = params.payload ?? {};
-    const eventId = String(payload.id ?? '').trim() || `ep-${Date.now()}`;
+    const rawBuf = Buffer.isBuffer(params.rawBody)
+      ? params.rawBody
+      : Buffer.from(String(params.rawBody ?? ''), 'utf8');
+    const bodyHash16 = createHash('sha256').update(rawBuf).digest('hex').slice(0, 16);
+    const eventId = String(payload.id ?? '').trim() || `ep-sha256-${bodyHash16}`;
 
     if (!params.skipSignatureAndWindow) {
       const secrets = await this.resolveEasyPostWebhookSecrets();
@@ -1527,13 +1531,15 @@ export class CarriersService {
         throw new UnauthorizedException('EasyPost Webhook HMAC-SHA256 验签失败');
       }
 
-      // Replay window guard: reject stale events older than 15 minutes
-      if (payload.created_at) {
-        const eventMs = Date.parse(payload.created_at);
-        const MAX_DRIFT_MS = 15 * 60 * 1000;
-        if (!Number.isFinite(eventMs) || Math.abs(Date.now() - eventMs) > MAX_DRIFT_MS) {
-          throw new UnauthorizedException('EasyPost Webhook 时间戳已过期（超过 15 分钟重放窗口）');
-        }
+      // Replay window guard: require created_at and reject stale/future events outside ±15 minutes
+      const createdAtRaw = String(payload.created_at ?? '').trim();
+      if (!createdAtRaw) {
+        throw new UnauthorizedException('EasyPost Webhook 缺少 created_at 时间戳，拒绝未受防重放保护的回调');
+      }
+      const eventMs = Date.parse(createdAtRaw);
+      const MAX_DRIFT_MS = 15 * 60 * 1000;
+      if (!Number.isFinite(eventMs) || Math.abs(Date.now() - eventMs) > MAX_DRIFT_MS) {
+        throw new UnauthorizedException('EasyPost Webhook 时间戳已过期（超过 15 分钟重放窗口）');
       }
     }
 
@@ -1635,7 +1641,31 @@ export class CarriersService {
         where: { id: order!.id },
         select: { id: true, orderNo: true, status: true, warehouseId: true, customerId: true },
       });
-      if (!freshOrder) return { duplicate: false };
+      if (!freshOrder) return { duplicate: false, ignored: false };
+
+      // Terminal-state guard: never overwrite trackingTrace or emit alerts for SIGNED/CANCELLED orders.
+      if (freshOrder.status === 'SIGNED' || freshOrder.status === 'CANCELLED') {
+        await this.opLog.log(
+          {
+            entityType: 'EASYPOST_WEBHOOK_EVENT',
+            entityId: eventId,
+            action: params.skipSignatureAndWindow ? 'WEBHOOK_REPLAYED' : 'WEBHOOK_INGESTED',
+            afterData: {
+              orderId: freshOrder.id,
+              orderNo: freshOrder.orderNo,
+              orderStatus: freshOrder.status,
+              trackingCode,
+              epStatus,
+              ignored: true,
+              reason: 'terminal_order_status',
+            },
+            description: `${params.skipSignatureAndWindow ? '[重放] ' : ''}忽略终态订单 ${freshOrder.orderNo}（${freshOrder.status}）的 EasyPost 回调：${normalizedTag}`,
+            operatorId: params.actor?.sub,
+          },
+          tx,
+        );
+        return { duplicate: false, ignored: true, reason: 'terminal_order_status' as const };
+      }
 
       if (epStatus === 'delivered' && freshOrder.status === 'SHIPPED') {
         assertTransition(freshOrder.status, 'SIGNED', OUTBOUND_TRANSITIONS, '出库单');
@@ -1708,11 +1738,27 @@ export class CarriersService {
         );
       }
 
-      return { duplicate: false };
+      return { duplicate: false, ignored: false };
     });
 
     if (txOutcome.duplicate) {
       return { accepted: true, duplicate: true, eventId, trackingCode };
+    }
+    if (txOutcome.ignored) {
+      return {
+        accepted: true,
+        matched: true,
+        ignored: true,
+        reason: txOutcome.reason,
+        replayed: Boolean(params.skipSignatureAndWindow),
+        eventId,
+        orderId: order.id,
+        orderNo: order.orderNo,
+        trackingCode,
+        epStatus,
+        transitionedToSigned: false,
+        isAlertStatus: false,
+      };
     }
 
     return {
