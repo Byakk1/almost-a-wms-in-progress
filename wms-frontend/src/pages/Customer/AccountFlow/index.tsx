@@ -187,6 +187,28 @@ const AccountFlow: React.FC = () => {
           'Top-up, deduction, and balance adjustment ledger synchronized with customer accounts',
           '账户充值 / 扣款 / 调整记录，客户余额随流水同步变动'
         )}
+        extra={
+          <div className="flex items-center gap-2">
+            <V4ExportButton
+              entityType="ACCOUNT_FLOW"
+              supportedFormats={['XLSX', 'CSV']}
+              filters={{
+                customerId: customerId || undefined,
+                type: typeFilter || undefined,
+              }}
+              label={tr('Export Ledger', '导出流水')}
+            />
+            <button
+              type="button"
+              disabled={!canWrite}
+              onClick={() => setOpen(true)}
+              className="v4-btn-primary"
+            >
+              <IconPlus />
+              <span>{tr('Record Entry', '记一笔')}</span>
+            </button>
+          </div>
+        }
       />
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
@@ -259,28 +281,6 @@ const AccountFlow: React.FC = () => {
               }}
               onRefresh={() => void fetchFlows()}
               loading={loading}
-              extra={
-                <div className="flex items-center gap-2">
-                  <V4ExportButton
-                    entityType="ACCOUNT_FLOW"
-                    supportedFormats={['XLSX', 'CSV']}
-                    filters={{
-                      customerId: customerId || undefined,
-                      type: typeFilter || undefined,
-                    }}
-                    label={tr('Export Ledger', '导出流水')}
-                  />
-                  <button
-                    type="button"
-                    disabled={!canWrite}
-                    onClick={() => setOpen(true)}
-                    className="v4-btn-primary"
-                  >
-                    <IconPlus />
-                    <span>{tr('Record Entry', '记一笔')}</span>
-                  </button>
-                </div>
-              }
             />
           }
           pagination={{
