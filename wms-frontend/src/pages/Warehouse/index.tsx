@@ -11,12 +11,15 @@ import {
 import {
   EditOutlined,
   SafetyOutlined,
+  UploadOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
 import request from '../../utils/request';
 import { useCan } from '../../router/permissions';
 import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
+import { useSystemModules } from '../../contexts/SystemModulesContext';
+import CsvBulkImportModal from '../../components/v4/CsvBulkImportModal';
 import {
   V4Card,
   V4DataTable,
@@ -79,8 +82,16 @@ interface InventorySummary {
 
 const InventoryQuery: React.FC = () => {
   const { tr, locale } = useI18n();
+  const { billingEnabled, defaultCustomerCode } = useSystemModules();
   const canAdjust = useCan('inventory.adjust'); // POST /inventory/adjust — admin only
   const canSetSafety = useCan('product.safetyStock'); // PUT /products/:id/safety-stock — admin only
+
+  const [openingModalOpen, setOpeningModalOpen] = useState(false);
+  const [warehouses, setWarehouses] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [openingWhId, setOpeningWhId] = useState<string>('');
+  const [openingCustomerId, setOpeningCustomerId] = useState<string>('');
+  const [openingRefNo, setOpeningRefNo] = useState<string>('');
 
   const [summary, setSummary] = useState<InventorySummary | null>(null);
   const [viewMode, setViewMode] = useState<'detail' | 'lowStock'>('detail');
@@ -665,6 +676,42 @@ const InventoryQuery: React.FC = () => {
                 },
               ]}
             />
+            {canAdjust && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpeningRefNo(`OPENING-${new Date().toISOString().slice(0, 10)}`);
+                  request
+                    .get('/warehouses')
+                    .then((res: any) => {
+                      const list = Array.isArray(res?.data) ? res.data : [];
+                      setWarehouses(list);
+                      if (!openingWhId && list[0]?.id) setOpeningWhId(list[0].id);
+                    })
+                    .catch(() => undefined);
+                  if (billingEnabled) {
+                    request
+                      .get('/products/customer-options')
+                      .then((res: any) => {
+                        const list = Array.isArray(res?.data) ? res.data : [];
+                        setCustomers(
+                          list.map((c: any) => ({
+                            id: c.id,
+                            code: c.customerCode ?? c.code ?? '',
+                            name: c.name ?? '',
+                          })),
+                        );
+                      })
+                      .catch(() => undefined);
+                  }
+                  setOpeningModalOpen(true);
+                }}
+                className="v4-btn-ghost"
+              >
+                <UploadOutlined />
+                <span>{tr('Import Opening Stock', '导入期初库存')}</span>
+              </button>
+            )}
             <V4ExportButton
               entityType="INVENTORY_STOCK"
               selectedIds={viewMode === 'detail' ? selectedIds : []}
@@ -1005,6 +1052,80 @@ const InventoryQuery: React.FC = () => {
           </>
         )}
       </Modal>
+
+      <CsvBulkImportModal
+        open={openingModalOpen}
+        onClose={() => setOpeningModalOpen(false)}
+        title={tr('Bulk Import Opening Stock (CSV)', 'Day-1 期初库存批量导入（CSV）')}
+        subtitle={tr(
+          'Atomically loads opening stock into existing bins and writes balanced INBOUND inventory transactions with zero ledger drift.',
+          '原子写入期初库存并同步登记 INBOUND 库存流水（refType=OPENING_STOCK），保证库存对账零差异；校验不通过时整批回滚不写半截数据。',
+        )}
+        templateEndpoint="/inventory/opening-stock/import-template"
+        importEndpoint="/inventory/opening-stock/bulk-import"
+        extraPayload={{
+          warehouseId: openingWhId || undefined,
+          customerId: billingEnabled ? openingCustomerId || undefined : undefined,
+          referenceNo: openingRefNo.trim() || undefined,
+        }}
+        validateBeforeSubmit={() =>
+          !openingWhId ? tr('Please select a target warehouse', '请先选择目标仓库') : null
+        }
+        controls={
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <div className="text-[12px] font-medium text-v4-muted mb-1">
+                {tr('Target Warehouse', '目标仓库')}
+              </div>
+              <Select
+                style={{ width: '100%' }}
+                value={openingWhId || undefined}
+                onChange={(v) => setOpeningWhId(v)}
+                placeholder={tr('Select warehouse', '选择仓库')}
+                options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))}
+              />
+            </div>
+            {billingEnabled ? (
+              <div>
+                <div className="text-[12px] font-medium text-v4-muted mb-1">
+                  {tr('Default Owner (optional if CSV has customerCode)', '默认货主（若 CSV 未填 customerCode）')}
+                </div>
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: '100%' }}
+                  value={openingCustomerId || undefined}
+                  onChange={(v) => setOpeningCustomerId(v ?? '')}
+                  placeholder={tr('Select default customer', '选择默认货主')}
+                  options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+                />
+              </div>
+            ) : (
+              <div>
+                <div className="text-[12px] font-medium text-v4-muted mb-1">
+                  {tr('1PL Internal Owner', '1PL 默认内部货主')}
+                </div>
+                <Input disabled value={defaultCustomerCode || 'SELF'} />
+              </div>
+            )}
+            <div>
+              <div className="text-[12px] font-medium text-v4-muted mb-1">
+                {tr('Opening Batch Ref', '期初批次号')}
+              </div>
+              <Input
+                value={openingRefNo}
+                onChange={(e) => setOpeningRefNo(e.target.value)}
+                placeholder="OPENING-2026-12-23"
+              />
+            </div>
+          </div>
+        }
+        onCommitted={() => {
+          void loadSummary();
+          void loadInventory(1, pageSize, appliedFilters);
+        }}
+      />
     </div>
   );
 };

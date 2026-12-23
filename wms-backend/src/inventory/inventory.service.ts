@@ -1,11 +1,14 @@
-import { Injectable, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
+import { SystemModulesService } from '../common/system-modules.service';
 import { AdjustInventoryDto } from './dto/adjust-inventory.dto';
-import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from '../common/warehouse-scope';
+import type { BulkImportOpeningStockDto } from './dto/bulk-import-opening-stock.dto';
+import { assertWarehouseAccess, NO_WAREHOUSE_SENTINEL, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
 import { releaseLocationIfEmpty } from '../common/location-status.util';
 import { isCheckViolation } from '../common/doc-no';
+import { buildCsvText, parseCsvTable, pickCsvCell } from '../common/csv.util';
 import { StaleStateException } from '../common/stale-state.exception';
 
 interface ListInventoryQuery {
@@ -73,6 +76,7 @@ export class InventoryService {
     private readonly prisma: PrismaService,
     private readonly opLog: OperationLogService,
     private readonly invTx: InventoryTransactionService,
+    @Optional() private readonly systemModules?: SystemModulesService,
   ) {}
 
   private async computeLowStockRows(
@@ -642,6 +646,473 @@ export class InventoryService {
       ledgerDriftCount: ledgerDrifts.length,
       ledgerDrifts,
       readyToValidateConstraint: conservationViolations.length === 0,
+    };
+  }
+
+  getOpeningStockTemplate(): { fileName: string; mimeType: string; csvText: string } {
+    const csvText = buildCsvText(
+      ['sku', 'locationCode', 'qty', 'batchNo', 'expiryDate', 'customerCode', 'inventoryStatus', 'storageType', 'unit'],
+      [
+        {
+          sku: 'SKU-DEMO-001',
+          locationCode: 'A-01-01',
+          qty: 50,
+          batchNo: 'OPEN-2026',
+          expiryDate: '',
+          customerCode: '',
+          inventoryStatus: 'QUALIFIED',
+          storageType: 'DROPSHIP',
+          unit: 'pcs',
+        },
+        {
+          sku: 'SKU-DEMO-002',
+          locationCode: 'A-01-02',
+          qty: 20,
+          batchNo: 'LOT-2612',
+          expiryDate: '2027-12-31',
+          customerCode: '',
+          inventoryStatus: 'QUALIFIED',
+          storageType: 'DROPSHIP',
+          unit: 'pcs',
+        },
+      ],
+    );
+    return {
+      fileName: 'opening-stock-import-template.csv',
+      mimeType: 'text/csv; charset=utf-8',
+      csvText,
+    };
+  }
+
+  /**
+   * Day-1 Opening Stock bulk import.
+   * Atomically increments/creates Inventory rows (preserving totalQty === availableQty + frozenQty),
+   * writes matching INBOUND InventoryTransaction rows (refType='OPENING_STOCK') so InventoryService.reconcile()
+   * reports zero ledger drift, and transitions touched EMPTY locations to OCCUPIED.
+   */
+  async bulkImportOpeningStock(dto: BulkImportOpeningStockDto) {
+    const warehouseId = resolveScopedWarehouseForWrite(dto.warehouseId);
+    if (!warehouseId) {
+      throw new BadRequestException('请选择目标仓库（warehouseId 不能为空）');
+    }
+    const warehouse = await this.prisma.warehouse.findUnique({
+      where: { id: warehouseId },
+      select: { id: true, code: true, name: true },
+    });
+    if (!warehouse) {
+      throw new NotFoundException('目标仓库不存在');
+    }
+
+    const dryRun = Boolean(dto.dryRun);
+    const allowPartial = Boolean(dto.allowPartial);
+    const referenceNo =
+      dto.referenceNo?.trim() || `OPENING-${new Date().toISOString().slice(0, 10)}`;
+
+    interface RawOpeningRow {
+      rowNo: number;
+      sku: string;
+      locationCode: string;
+      qty: string | number;
+      batchNo?: string;
+      expiryDate?: string;
+      customerCode?: string;
+      inventoryStatus?: string;
+      storageType?: string;
+      unit?: string;
+    }
+
+    const rawRows: RawOpeningRow[] = [];
+    if (dto.csvText && dto.csvText.trim()) {
+      const parsed = parseCsvTable(dto.csvText);
+      for (const r of parsed.rows) {
+        rawRows.push({
+          rowNo: r.rowNo,
+          sku: pickCsvCell(r.raw, ['sku', 'productSku', '商品编码', '商品SKU']),
+          locationCode: pickCsvCell(r.raw, ['locationCode', 'location_code', 'binCode', '库位编码', '库位']),
+          qty: pickCsvCell(r.raw, ['qty', 'quantity', 'openingQty', '期初数量', '数量']),
+          batchNo: pickCsvCell(r.raw, ['batchNo', 'batch_no', 'lotNo', '批次号', '批次']),
+          expiryDate: pickCsvCell(r.raw, ['expiryDate', 'expiry_date', '效期', '有效期']),
+          customerCode: pickCsvCell(r.raw, ['customerCode', 'customer_code', '货主编码', '客户编码']),
+          inventoryStatus: pickCsvCell(r.raw, ['inventoryStatus', 'inventory_status', '库存状态']),
+          storageType: pickCsvCell(r.raw, ['storageType', 'storage_type', '仓储业务线']),
+          unit: pickCsvCell(r.raw, ['unit', '单位']),
+        });
+      }
+    } else if (Array.isArray(dto.rows) && dto.rows.length > 0) {
+      dto.rows.forEach((r, idx) => {
+        rawRows.push({
+          rowNo: idx + 2,
+          sku: String(r.sku ?? ''),
+          locationCode: String(r.locationCode ?? ''),
+          qty: r.qty,
+          batchNo: r.batchNo,
+          expiryDate: r.expiryDate,
+          customerCode: r.customerCode,
+          inventoryStatus: r.inventoryStatus,
+          storageType: r.storageType,
+          unit: r.unit,
+        });
+      });
+    }
+
+    if (rawRows.length === 0) {
+      throw new BadRequestException('导入内容为空，请上传或粘贴包含数据行的 CSV');
+    }
+    if (rawRows.length > 5000) {
+      throw new BadRequestException('单次最多导入 5,000 条期初库存，请分批上传');
+    }
+
+    // Resolve default customerId when any row omits customerCode
+    let fallbackCustomerId: string | null = dto.customerId?.trim() || null;
+    const anyRowMissingCustomerCode = rawRows.some((r) => !String(r.customerCode ?? '').trim());
+    if (!fallbackCustomerId && anyRowMissingCustomerCode && this.systemModules) {
+      const cfg = await this.systemModules.getConfig();
+      if (!cfg.billingEnabled) {
+        fallbackCustomerId = await this.systemModules.resolveEffectiveCustomerId(undefined);
+      }
+    }
+
+    // Batch-preload locations, customers, and products to avoid N+1 queries
+    const locationCodes = [
+      ...new Set(
+        rawRows.flatMap((r) => {
+          const t = String(r.locationCode ?? '').trim();
+          return t ? [t, t.toUpperCase()] : [];
+        }),
+      ),
+    ];
+    const customerCodes = [
+      ...new Set(
+        rawRows.flatMap((r) => {
+          const t = String(r.customerCode ?? '').trim();
+          return t ? [t, t.toUpperCase()] : [];
+        }),
+      ),
+    ];
+    const skus = [...new Set(rawRows.map((r) => String(r.sku ?? '').trim()).filter(Boolean))];
+
+    type LocLite = { id: string; code: string; status: string };
+    type CustLite = { id: string; code: string; status: string };
+
+    const [locations, customers]: [LocLite[], CustLite[]] = await Promise.all([
+      locationCodes.length > 0
+        ? this.prisma.location.findMany({
+            where: { warehouseId, code: { in: locationCodes } },
+            select: { id: true, code: true, status: true },
+          })
+        : Promise.resolve<LocLite[]>([]),
+      customerCodes.length > 0 || fallbackCustomerId
+        ? this.prisma.customer.findMany({
+            where: {
+              OR: [
+                ...(fallbackCustomerId ? [{ id: fallbackCustomerId }] : []),
+                ...(customerCodes.length > 0 ? [{ code: { in: customerCodes } }] : []),
+              ],
+            },
+            select: { id: true, code: true, status: true },
+          })
+        : Promise.resolve<CustLite[]>([]),
+    ]);
+
+    const locByCode = new Map<string, LocLite>(locations.map((l) => [l.code.toUpperCase(), l]));
+    const custById = new Map<string, CustLite>(customers.map((c) => [c.id, c]));
+    const custByCode = new Map<string, CustLite>(customers.map((c) => [c.code.toUpperCase(), c]));
+    const customerIds = [...new Set(customers.map((c) => c.id))];
+
+    const products =
+      skus.length > 0 && customerIds.length > 0
+        ? await this.prisma.product.findMany({
+            where: { customerId: { in: customerIds }, sku: { in: skus } },
+            select: { id: true, customerId: true, sku: true, unit: true },
+          })
+        : [];
+    const prodByKey = new Map(products.map((p) => [`${p.customerId}::${p.sku}`, p]));
+
+    interface ValidOpeningRow {
+      rowNo: number;
+      customerId: string;
+      productId: string;
+      sku: string;
+      locationId: string;
+      locationCode: string;
+      qty: number;
+      batchNo: string | null;
+      expiryDate: Date | null;
+      inventoryStatus: 'QUALIFIED' | 'DAMAGED' | 'PENDING_CHECK';
+      storageType: 'DROPSHIP' | 'FBA';
+      unit: string;
+    }
+
+    const valid: ValidOpeningRow[] = [];
+    const errors: Array<{ rowNo: number; sku: string; locationCode: string; message: string }> = [];
+    const errorCsvRows: Array<Record<string, unknown>> = [];
+
+    for (const r of rawRows) {
+      const rowErrs: string[] = [];
+      const sku = String(r.sku ?? '').trim();
+      const locationCode = String(r.locationCode ?? '').trim().toUpperCase();
+      const custCodeRaw = String(r.customerCode ?? '').trim();
+
+      if (!sku) rowErrs.push('SKU 不能为空');
+      if (!locationCode) rowErrs.push('库位编码 locationCode 不能为空');
+
+      const qtyNum = Number(r.qty);
+      if (!Number.isInteger(qtyNum) || qtyNum < 1 || qtyNum > 10_000_000) {
+        rowErrs.push('期初数量 qty 须为 1–10,000,000 的正整数');
+      }
+
+      const loc = locationCode ? locByCode.get(locationCode) : undefined;
+      if (locationCode && !loc) {
+        rowErrs.push(`库位 ${locationCode} 在仓库 ${warehouse.code} 中不存在，请先导入或创建库位`);
+      } else if (loc && loc.status === 'DISABLED') {
+        rowErrs.push(`库位 ${locationCode} 已停用（DISABLED），不可入库`);
+      }
+
+      const cust = custCodeRaw
+        ? custByCode.get(custCodeRaw.toUpperCase())
+        : fallbackCustomerId
+          ? custById.get(fallbackCustomerId)
+          : undefined;
+      if (!cust) {
+        rowErrs.push(
+          custCodeRaw
+            ? `货主编码 ${custCodeRaw} 不存在`
+            : '未指定归属货主（请选择默认货主或在 CSV 中填写 customerCode）',
+        );
+      } else if (cust.status !== 'ACTIVE') {
+        rowErrs.push(`货主 ${cust.code} 非启用状态`);
+      }
+
+      const prod = cust && sku ? prodByKey.get(`${cust.id}::${sku}`) : undefined;
+      if (cust && sku && !prod) {
+        rowErrs.push(`货主 ${cust.code} 名下不存在 SKU「${sku}」，请先在商品管理导入 SKU`);
+      }
+
+      let expiryDate: Date | null = null;
+      const expStr = String(r.expiryDate ?? '').trim();
+      if (expStr) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(expStr)) {
+          rowErrs.push(`expiryDate 格式须为 YYYY-MM-DD（当前：${expStr}）`);
+        } else {
+          const d = new Date(`${expStr}T00:00:00.000Z`);
+          if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== expStr) {
+            rowErrs.push(`expiryDate 不是有效日期（${expStr}）`);
+          } else {
+            expiryDate = d;
+          }
+        }
+      }
+
+      const statusRaw = String(r.inventoryStatus ?? '').trim().toUpperCase();
+      let inventoryStatus: 'QUALIFIED' | 'DAMAGED' | 'PENDING_CHECK' = 'QUALIFIED';
+      if (statusRaw) {
+        if (statusRaw === 'QUALIFIED' || statusRaw === 'DAMAGED' || statusRaw === 'PENDING_CHECK') {
+          inventoryStatus = statusRaw;
+        } else {
+          rowErrs.push(`inventoryStatus 无效（${statusRaw}），可选 QUALIFIED / DAMAGED / PENDING_CHECK`);
+        }
+      }
+
+      const stRaw = String(r.storageType ?? '').trim().toUpperCase();
+      let storageType: 'DROPSHIP' | 'FBA' = 'DROPSHIP';
+      if (stRaw) {
+        if (stRaw === 'DROPSHIP' || stRaw === 'FBA') storageType = stRaw;
+        else rowErrs.push(`storageType 无效（${stRaw}），可选 DROPSHIP / FBA`);
+      }
+
+      if (rowErrs.length > 0) {
+        const msg = rowErrs.join('；');
+        errors.push({ rowNo: r.rowNo, sku, locationCode, message: msg });
+        errorCsvRows.push({
+          rowNo: r.rowNo,
+          sku,
+          locationCode,
+          qty: r.qty ?? '',
+          batchNo: r.batchNo ?? '',
+          expiryDate: r.expiryDate ?? '',
+          customerCode: r.customerCode ?? '',
+          inventoryStatus: r.inventoryStatus ?? '',
+          storageType: r.storageType ?? '',
+          unit: r.unit ?? '',
+          error: msg,
+        });
+        continue;
+      }
+
+      valid.push({
+        rowNo: r.rowNo,
+        customerId: cust!.id,
+        productId: prod!.id,
+        sku: prod!.sku,
+        locationId: loc!.id,
+        locationCode: loc!.code,
+        qty: qtyNum,
+        batchNo: String(r.batchNo ?? '').trim() || null,
+        expiryDate,
+        inventoryStatus,
+        storageType,
+        unit: String(r.unit ?? '').trim() || prod!.unit || 'pcs',
+      });
+    }
+
+    const errorCsv =
+      errorCsvRows.length > 0
+        ? buildCsvText(
+            ['rowNo', 'sku', 'locationCode', 'qty', 'batchNo', 'expiryDate', 'customerCode', 'inventoryStatus', 'storageType', 'unit', 'error'],
+            errorCsvRows,
+          )
+        : null;
+
+    const totalQtyPlanned = valid.reduce((sum, v) => sum + v.qty, 0);
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        committed: false,
+        warehouseCode: warehouse.code,
+        referenceNo,
+        totalRows: rawRows.length,
+        validCount: valid.length,
+        errorCount: errors.length,
+        importedRows: 0,
+        totalQtyPlanned,
+        totalQtyImported: 0,
+        errors,
+        errorCsv,
+      };
+    }
+
+    if (errors.length > 0 && !allowPartial) {
+      throw new BadRequestException({
+        message: `期初库存校验失败：共 ${errors.length} 行存在错误，本次未写入任何库存，请下载错误明细修正后重导`,
+        dryRun: false,
+        committed: false,
+        totalRows: rawRows.length,
+        validCount: valid.length,
+        errorCount: errors.length,
+        errors,
+        errorCsv,
+      });
+    }
+
+    if (valid.length === 0) {
+      throw new BadRequestException('没有可导入的有效期初库存行');
+    }
+
+    const now = new Date();
+    const touchedLocationIds = [...new Set(valid.map((v) => v.locationId))];
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const v of valid) {
+        const existing = await tx.inventory.findFirst({
+          where: {
+            warehouseId,
+            customerId: v.customerId,
+            productId: v.productId,
+            locationId: v.locationId,
+            batchNo: v.batchNo,
+            inventoryStatus: v.inventoryStatus,
+          },
+          orderBy: { createdAt: 'asc' },
+        });
+
+        let invId: string;
+        let qtyBefore: number;
+        let qtyAfter: number;
+
+        if (existing) {
+          const updated = await tx.inventory.update({
+            where: { id: existing.id },
+            data: {
+              availableQty: { increment: v.qty },
+              totalQty: { increment: v.qty },
+              ...(v.expiryDate && !existing.expiryDate ? { expiryDate: v.expiryDate } : {}),
+              ...(!existing.storageType ? { storageType: v.storageType } : {}),
+            },
+          });
+          invId = updated.id;
+          qtyBefore = updated.availableQty - v.qty;
+          qtyAfter = updated.availableQty;
+        } else {
+          const created = await tx.inventory.create({
+            data: {
+              warehouseId,
+              customerId: v.customerId,
+              productId: v.productId,
+              locationId: v.locationId,
+              batchNo: v.batchNo,
+              expiryDate: v.expiryDate,
+              availableQty: v.qty,
+              frozenQty: 0,
+              totalQty: v.qty,
+              unit: v.unit,
+              inventoryStatus: v.inventoryStatus,
+              storageType: v.storageType,
+              inboundDate: now,
+            },
+          });
+          invId = created.id;
+          qtyBefore = 0;
+          qtyAfter = created.availableQty;
+        }
+
+        await this.invTx.record(
+          {
+            warehouseId,
+            customerId: v.customerId,
+            productId: v.productId,
+            locationId: v.locationId,
+            batchNo: v.batchNo ?? undefined,
+            type: 'INBOUND',
+            qtyBefore,
+            qtyChange: v.qty,
+            qtyAfter,
+            refType: 'OPENING_STOCK',
+            refId: invId,
+            refNo: referenceNo,
+            reason: `期初库存导入 (${referenceNo})`,
+          },
+          tx,
+        );
+      }
+
+      if (touchedLocationIds.length > 0) {
+        await tx.location.updateMany({
+          where: { id: { in: touchedLocationIds }, status: 'EMPTY' },
+          data: { status: 'OCCUPIED' },
+        });
+      }
+
+      await this.opLog.log(
+        {
+          entityType: 'INVENTORY',
+          entityId: warehouseId,
+          action: 'OPENING_STOCK_IMPORT',
+          afterData: {
+            warehouseCode: warehouse.code,
+            referenceNo,
+            importedRows: valid.length,
+            totalQtyImported: totalQtyPlanned,
+          },
+          description: `期初库存批量导入（仓库 ${warehouse.code} / ${referenceNo}）：${valid.length} 行，合计 +${totalQtyPlanned} 件`,
+        },
+        tx,
+      );
+    });
+
+    return {
+      dryRun: false,
+      committed: true,
+      warehouseCode: warehouse.code,
+      referenceNo,
+      totalRows: rawRows.length,
+      validCount: valid.length,
+      errorCount: errors.length,
+      importedRows: valid.length,
+      totalQtyPlanned,
+      totalQtyImported: totalQtyPlanned,
+      errors,
+      errorCsv,
     };
   }
 }

@@ -8,6 +8,7 @@ import {
   SyncOrderLabelDto,
   UpdatePrinterProfileDto,
 } from './dto/printing.dto';
+import { GenerateBarcodeBatchDto } from './dto/barcode-batch.dto';
 import type { Actor } from '../users/users.service';
 
 @Controller('printing')
@@ -74,5 +75,20 @@ export class PrintingController {
   @Get('manifests/:id/scan-form')
   async manifestScanForm(@Param('id') id: string) {
     return ok(await this.svc.getManifestScanForm(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('barcodes/batch')
+  async generateBarcodeBatch(
+    @Body() body: GenerateBarcodeBatchDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.generateBarcodeBatch(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('demo-barcode-sheet')
+  async demoBarcodeSheet(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.svc.generateDemoBarcodeSheet(warehouseId));
   }
 }

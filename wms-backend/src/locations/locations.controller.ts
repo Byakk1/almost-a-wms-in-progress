@@ -3,6 +3,7 @@ import { ok } from '../common/api-response';
 import { LocationsService } from './locations.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CreateLocationDto, UpdateLocationDto } from './dto/location.dto';
+import { BulkImportLocationsDto } from './dto/bulk-import-locations.dto';
 
 @Controller('locations')
 export class LocationsController {
@@ -16,6 +17,18 @@ export class LocationsController {
     @Query('warehouseId') warehouseId?: string,
   ) {
     return ok(await this.locationsService.list({ floor, status, warehouseId }));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Get('import-template')
+  importTemplate() {
+    return ok(this.locationsService.getImportTemplate());
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('bulk-import')
+  async bulkImport(@Body() body: BulkImportLocationsDto) {
+    return ok(await this.locationsService.bulkImport(body));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')

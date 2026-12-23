@@ -17,12 +17,13 @@ import {
   Tag,
   Upload,
 } from 'antd';
-import { ImportOutlined } from '@ant-design/icons';
+import { ImportOutlined, PrinterOutlined } from '@ant-design/icons';
 import request from '../../utils/request';
 import { useCan } from '../../router/permissions';
 import { message, modal } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
 import { useSystemModules } from '../../contexts/SystemModulesContext';
+import BarcodeBatchModal from '../../components/v4/BarcodeBatchModal';
 import {
   V4Card,
   V4DataTable,
@@ -123,6 +124,7 @@ const ProductManage: React.FC = () => {
   const { tr } = useI18n();
   const { billingEnabled, defaultCustomerId } = useSystemModules();
   const hideCustomerField = !billingEnabled && Boolean(defaultCustomerId);
+  const [barcodeOpen, setBarcodeOpen] = useState(false);
   const canWrite = useCan('product.write');
 
   const [rows, setRows] = useState<Product[]>([]);
@@ -436,22 +438,32 @@ const ProductManage: React.FC = () => {
               onRefresh={() => void fetchProducts()}
               loading={loading}
               extra={
-                canWrite ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setImportModal({ open: true })}
-                      className="v4-btn-ghost"
-                    >
-                      <ImportOutlined />
-                      <span>{tr('Import XLSX', '批量导入')}</span>
-                    </button>
-                    <button type="button" onClick={openCreate} className="v4-btn-primary">
-                      <IconPlus />
-                      <span>{tr('New Product', '新建产品')}</span>
-                    </button>
-                  </>
-                ) : null
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setBarcodeOpen(true)}
+                    className="v4-btn-ghost"
+                  >
+                    <PrinterOutlined />
+                    <span>{tr('Print SKU Barcodes', '打印 SKU 条码')}</span>
+                  </button>
+                  {canWrite && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setImportModal({ open: true })}
+                        className="v4-btn-ghost"
+                      >
+                        <ImportOutlined />
+                        <span>{tr('Import XLSX', '批量导入')}</span>
+                      </button>
+                      <button type="button" onClick={openCreate} className="v4-btn-primary">
+                        <IconPlus />
+                        <span>{tr('New Product', '新建产品')}</span>
+                      </button>
+                    </>
+                  )}
+                </>
               }
             />
           }
@@ -1012,6 +1024,21 @@ const ProductManage: React.FC = () => {
           </>
         )}
       </Drawer>
+
+      <BarcodeBatchModal
+        open={barcodeOpen}
+        onClose={() => setBarcodeOpen(false)}
+        targetType="SKU"
+        ids={rows.map((r) => r.id)}
+        scopeLabel={
+          rows.length > 0
+            ? tr(
+                `Target: ${rows.length} product(s) on current page`,
+                `打印范围：当前页 ${rows.length} 个商品 SKU（按条形码编号或 SKU 编码生成）`,
+              )
+            : tr('Target: up to 100 latest products', '打印范围：最新 100 个商品 SKU')
+        }
+      />
     </div>
   );
 };

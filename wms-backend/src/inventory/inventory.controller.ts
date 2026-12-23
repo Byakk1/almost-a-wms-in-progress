@@ -3,6 +3,7 @@ import { ok } from '../common/api-response';
 import { InventoryService } from './inventory.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { AdjustInventoryDto } from './dto/adjust-inventory.dto';
+import { BulkImportOpeningStockDto } from './dto/bulk-import-opening-stock.dto';
 
 @Controller('inventory')
 export class InventoryController {
@@ -27,6 +28,18 @@ export class InventoryController {
       lowStockOnly: lowStockOnly === 'true',
     });
     return ok(result.data, result.pagination);
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Get('opening-stock/import-template')
+  openingStockImportTemplate() {
+    return ok(this.inventoryService.getOpeningStockTemplate());
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('opening-stock/bulk-import')
+  async bulkImportOpeningStock(@Body() body: BulkImportOpeningStockDto) {
+    return ok(await this.inventoryService.bulkImportOpeningStock(body));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')

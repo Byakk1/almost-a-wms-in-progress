@@ -15,6 +15,15 @@ import {
   SyncOrderLabelDto,
   UpdatePrinterProfileDto,
 } from './dto/printing.dto';
+import { GenerateBarcodeBatchDto } from './dto/barcode-batch.dto';
+import {
+  type BarcodeLabelItem,
+  renderBarcodeBatchPdf4x6,
+  renderBarcodeBatchPdfA4Grid,
+  renderBarcodeBatchZpl,
+  renderDemoBarcodeSheetPdf,
+  sanitizeCode128Text,
+} from './code128';
 import type { Actor } from '../users/users.service';
 
 function escHtml(val: unknown): string {
@@ -434,6 +443,295 @@ export class PrintingService {
       totalWeightKg: Number(manifest.totalWeightKg),
       html,
       zpl,
+    };
+  }
+
+  /**
+   * Generates a batch of vector Code128B barcode labels (4x6 thermal PDF, A4 3x7 grid PDF, or ZPL II)
+   * for Warehouse Locations, Product SKUs, or custom codes.
+   */
+  async generateBarcodeBatch(dto: GenerateBarcodeBatchDto, actor?: Actor) {
+    const scope = scopedWarehouseId();
+    if (scope === NO_WAREHOUSE_SENTINEL) {
+      throw new BadRequestException('当前账号未绑定任何仓库权限');
+    }
+    const defaultCopies = Math.min(50, Math.max(1, Number(dto.copies ?? 1)));
+    const labels: BarcodeLabelItem[] = [];
+    let resolvedWarehouseId: string | null = scope ?? dto.warehouseId?.trim() ?? null;
+
+    if (dto.targetType === 'LOCATION') {
+      const ids = Array.isArray(dto.ids) ? dto.ids.filter(Boolean).slice(0, 250) : [];
+      const where: any = { status: { not: 'DISABLED' } };
+      if (scope) {
+        where.warehouseId = scope;
+      } else if (dto.warehouseId?.trim()) {
+        where.warehouseId = dto.warehouseId.trim();
+      }
+      if (ids.length > 0) {
+        where.id = { in: ids };
+      }
+
+      const locs = await this.prisma.location.findMany({
+        where,
+        include: { warehouse: { select: { id: true, code: true } } },
+        orderBy: [{ pickSeq: 'asc' }, { code: 'asc' }],
+        take: 250,
+      });
+      if (locs.length === 0) {
+        throw new BadRequestException('未找到可打印条码的库位，请先创建或批量导入库位');
+      }
+      for (const loc of locs) {
+        assertWarehouseAccess(loc.warehouseId);
+        resolvedWarehouseId = resolvedWarehouseId ?? loc.warehouseId;
+        const safe = sanitizeCode128Text(loc.code);
+        if (!safe) continue;
+        labels.push({
+          code: safe,
+          title: safe,
+          subtitle: `WH:${loc.warehouse?.code ?? ''} | Zone:${loc.zone ?? '-'} | ${loc.locationType}`,
+          badge: 'BIN LOCATION',
+          copies: defaultCopies,
+        });
+      }
+    } else if (dto.targetType === 'SKU') {
+      const ids = Array.isArray(dto.ids) ? dto.ids.filter(Boolean).slice(0, 250) : [];
+      const prods = await this.prisma.product.findMany({
+        where: ids.length > 0 ? { id: { in: ids } } : {},
+        include: { customer: { select: { code: true } } },
+        orderBy: [{ sku: 'asc' }],
+        take: ids.length > 0 ? ids.length : 100,
+      });
+      if (prods.length === 0) {
+        throw new BadRequestException('未找到可打印条码的商品，请先创建或导入 SKU');
+      }
+      for (const p of prods) {
+        const rawCode = p.barcode?.trim() || p.sku;
+        const safe = sanitizeCode128Text(rawCode);
+        if (!safe) continue;
+        labels.push({
+          code: safe,
+          title: sanitizeCode128Text(p.nameEn || p.sku) || p.sku,
+          subtitle: `SKU:${p.sku} | Owner:${p.customer?.code ?? 'SELF'} | Unit:${p.unit}`,
+          badge: 'SKU BARCODE',
+          copies: defaultCopies,
+        });
+      }
+    } else {
+      const custom = Array.isArray(dto.items) ? dto.items.slice(0, 250) : [];
+      for (const it of custom) {
+        const safe = sanitizeCode128Text(it.code);
+        if (!safe) continue;
+        labels.push({
+          code: safe,
+          title: it.title ? sanitizeCode128Text(it.title) || safe : safe,
+          subtitle: it.subtitle ? sanitizeCode128Text(it.subtitle) : '',
+          badge: 'CHERRY WMS',
+          copies: it.copies ?? defaultCopies,
+        });
+      }
+    }
+
+    if (labels.length === 0) {
+      throw new BadRequestException('没有可编码为 Code128B（ASCII）的有效条码项');
+    }
+
+    const totalExpanded = Math.min(
+      500,
+      labels.reduce((sum, l) => sum + Math.min(100, Math.max(1, Math.floor(l.copies ?? 1))), 0),
+    );
+    const stamp = new Date().toISOString().slice(0, 10);
+
+    if (dto.format === 'ZPL') {
+      const zplText = renderBarcodeBatchZpl(labels);
+      const fileName = `cherry-${dto.targetType.toLowerCase()}-barcodes-${stamp}.zpl`;
+      await this.opLog.log({
+        entityType: 'PRINT_LOG',
+        entityId: resolvedWarehouseId ?? 'global',
+        action: 'BARCODE_BATCH',
+        afterData: { targetType: dto.targetType, format: 'ZPL', labelCount: totalExpanded },
+        description: `批量生成 ${dto.targetType} 条码 ZPL（${totalExpanded} 张）`,
+        operatorId: actor?.sub,
+      });
+      return {
+        format: 'ZPL',
+        fileName,
+        mimeType: 'text/plain; charset=utf-8',
+        labelCount: totalExpanded,
+        zplText,
+        contentBase64: Buffer.from(zplText, 'utf8').toString('base64'),
+      };
+    }
+
+    const pdfBuf =
+      dto.format === 'PDF_4X6'
+        ? await renderBarcodeBatchPdf4x6(labels)
+        : await renderBarcodeBatchPdfA4Grid(labels);
+    const fileName = `cherry-${dto.targetType.toLowerCase()}-barcodes-${dto.format === 'PDF_4X6' ? '4x6' : 'a4'}-${stamp}.pdf`;
+
+    await this.opLog.log({
+      entityType: 'PRINT_LOG',
+      entityId: resolvedWarehouseId ?? 'global',
+      action: 'BARCODE_BATCH',
+      afterData: { targetType: dto.targetType, format: dto.format, labelCount: totalExpanded },
+      description: `批量生成 ${dto.targetType} 条码 PDF（${dto.format}，${totalExpanded} 张）`,
+      operatorId: actor?.sub,
+    });
+
+    return {
+      format: dto.format,
+      fileName,
+      mimeType: 'application/pdf',
+      labelCount: totalExpanded,
+      contentBase64: pdfBuf.toString('base64'),
+    };
+  }
+
+  /**
+   * Generates a 2-page printable A4 Demo Test Barcode Sheet PDF populated from live warehouse
+   * records (Locations, SKUs, Receiving Orders, Outbound Orders, Waves) with clean fallbacks.
+   */
+  async generateDemoBarcodeSheet(requestedWarehouseId?: string) {
+    const scope = scopedWarehouseId();
+    if (scope === NO_WAREHOUSE_SENTINEL) {
+      throw new BadRequestException('当前账号未绑定任何仓库权限');
+    }
+
+    const whId = scope ?? (requestedWarehouseId?.trim() || undefined);
+    const warehouse = whId
+      ? await this.prisma.warehouse.findUnique({
+          where: { id: whId },
+          select: { id: true, code: true, name: true },
+        })
+      : await this.prisma.warehouse.findFirst({
+          where: { isActive: true },
+          orderBy: { code: 'asc' },
+          select: { id: true, code: true, name: true },
+        });
+
+    if (whId && !warehouse) {
+      throw new NotFoundException('目标仓库不存在');
+    }
+    if (warehouse) {
+      assertWarehouseAccess(warehouse.id);
+    }
+
+    const whFilter = warehouse ? { warehouseId: warehouse.id } : {};
+
+    const [locs, prods, receivings, outbounds, waves] = await Promise.all([
+      this.prisma.location.findMany({
+        where: { ...whFilter, status: { not: 'DISABLED' } },
+        orderBy: [{ pickSeq: 'asc' }, { code: 'asc' }],
+        take: 12,
+        select: { code: true, zone: true, locationType: true, status: true },
+      }),
+      this.prisma.product.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 12,
+        select: { sku: true, barcode: true, nameEn: true, unit: true, customer: { select: { code: true } } },
+      }),
+      this.prisma.receivingOrder.findMany({
+        where: whFilter,
+        orderBy: { createdAt: 'desc' },
+        take: 6,
+        select: { receivingNo: true, status: true, expectedQuantity: true },
+      }),
+      this.prisma.outboundOrder.findMany({
+        where: whFilter,
+        orderBy: { createdAt: 'desc' },
+        take: 6,
+        select: { orderNo: true, status: true, carrier: true },
+      }),
+      this.prisma.wave.findMany({
+        where: whFilter,
+        orderBy: { createdAt: 'desc' },
+        take: 6,
+        select: { waveNo: true, status: true },
+      }),
+    ]);
+
+    const fallbackLocations = [
+      { code: 'A-01-01', meta: 'Zone A | PICK | Sample' },
+      { code: 'A-01-02', meta: 'Zone A | PICK | Sample' },
+      { code: 'A-01-03', meta: 'Zone A | PICK | Sample' },
+      { code: 'B-01-01', meta: 'Zone B | STORAGE | Sample' },
+      { code: 'B-01-02', meta: 'Zone B | STORAGE | Sample' },
+      { code: 'B-01-03', meta: 'Zone B | STORAGE | Sample' },
+    ];
+    const fallbackSkus = [
+      { code: 'SKU-DEMO-001', title: 'SKU-DEMO-001', meta: 'Sample Item 1 | pcs' },
+      { code: 'SKU-DEMO-002', title: 'SKU-DEMO-002', meta: 'Sample Item 2 | pcs' },
+      { code: 'SKU-DEMO-003', title: 'SKU-DEMO-003', meta: 'Sample Item 3 | pcs' },
+    ];
+    const fallbackReceivings = [{ code: 'IN-DEMO-0001', meta: 'Sample ASN | Qty 50' }];
+    const fallbackOutbounds = [{ code: 'OB-DEMO-0001', meta: 'Sample Order | STANDARD' }];
+    const fallbackWaves = [{ code: 'WV-DEMO-0001', meta: 'Sample Wave | RELEASED' }];
+
+    const liveLocs = locs
+      .map((l) => ({
+        code: sanitizeCode128Text(l.code),
+        meta: `Zone:${l.zone ?? '-'} | ${l.locationType} | ${l.status}`,
+      }))
+      .filter((l) => Boolean(l.code));
+
+    const liveSkus = prods
+      .map((p) => {
+        const code = sanitizeCode128Text(p.barcode?.trim() || p.sku);
+        return {
+          code,
+          title: sanitizeCode128Text(p.nameEn || p.sku) || code,
+          meta: `SKU:${p.sku} | Owner:${p.customer?.code ?? 'SELF'} | ${p.unit}`,
+        };
+      })
+      .filter((s) => Boolean(s.code));
+
+    const liveReceivings = receivings
+      .map((r) => ({
+        code: sanitizeCode128Text(r.receivingNo),
+        meta: `${r.status} | Expected: ${r.expectedQuantity}`,
+      }))
+      .filter((r) => Boolean(r.code));
+
+    const liveOutbounds = outbounds
+      .map((o) => ({
+        code: sanitizeCode128Text(o.orderNo),
+        meta: `${o.status} | Carrier: ${o.carrier ?? 'STANDARD'}`,
+      }))
+      .filter((o) => Boolean(o.code));
+
+    const liveWaves = waves
+      .map((w) => ({
+        code: sanitizeCode128Text(w.waveNo),
+        meta: `Status: ${w.status}`,
+      }))
+      .filter((w) => Boolean(w.code));
+
+    const warehouseCode = warehouse?.code ?? 'DEMO-WH';
+    const warehouseName = warehouse?.name ?? 'Cherry Demo Warehouse';
+
+    const pdfBuf = await renderDemoBarcodeSheetPdf({
+      warehouseCode,
+      warehouseName,
+      generatedAtIso: new Date().toISOString(),
+      locations: liveLocs.length > 0 ? liveLocs : fallbackLocations,
+      skus: liveSkus.length > 0 ? liveSkus : fallbackSkus,
+      receivingOrders: liveReceivings.length > 0 ? liveReceivings : fallbackReceivings,
+      outboundOrders: liveOutbounds.length > 0 ? liveOutbounds : fallbackOutbounds,
+      waves: liveWaves.length > 0 ? liveWaves : fallbackWaves,
+    });
+
+    return {
+      fileName: `cherry-wms-demo-barcodes-${warehouseCode.toLowerCase()}.pdf`,
+      mimeType: 'application/pdf',
+      warehouseCode,
+      pageCount: 2,
+      counts: {
+        locations: liveLocs.length > 0 ? liveLocs.length : fallbackLocations.length,
+        skus: liveSkus.length > 0 ? liveSkus.length : fallbackSkus.length,
+        receivingOrders: liveReceivings.length > 0 ? liveReceivings.length : fallbackReceivings.length,
+        outboundOrders: liveOutbounds.length > 0 ? liveOutbounds.length : fallbackOutbounds.length,
+        waves: liveWaves.length > 0 ? liveWaves.length : fallbackWaves.length,
+      },
+      contentBase64: pdfBuf.toString('base64'),
     };
   }
 }

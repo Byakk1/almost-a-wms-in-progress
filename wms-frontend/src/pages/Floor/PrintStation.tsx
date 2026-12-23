@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Button, Input, Select } from 'antd';
+import { Button, Input, Select, Space } from 'antd';
+import { FilePdfOutlined, PrinterOutlined } from '@ant-design/icons';
 import { FloorShell, playScanTone } from './FloorShell';
 import { V4Card, V4StatusPill } from '../../components/v4';
+import BarcodeBatchModal from '../../components/v4/BarcodeBatchModal';
+import { openBase64Pdf } from '../../utils/download';
 import { useI18n } from '../../i18n';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
@@ -23,8 +26,34 @@ const PrintStation: React.FC = () => {
   const [printers, setPrinters] = useState<PrinterOpt[]>([]);
   const [printerName, setPrinterName] = useState<string>('Default Printer');
   const [printing, setPrinting] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
+  const [barcodeModal, setBarcodeModal] = useState<{ open: boolean; targetType: 'LOCATION' | 'SKU' }>({
+    open: false,
+    targetType: 'LOCATION',
+  });
   const [preview, setPreview] = useState<{ format: string; payload: string; entityNo: string; reprintCount: number } | null>(null);
   const inputRef = useRef<any>(null);
+
+  const handleDemoBarcodeSheet = async () => {
+    setDemoLoading(true);
+    try {
+      const res: any = await request.get('/printing/demo-barcode-sheet');
+      const data = res?.data;
+      if (data?.contentBase64) {
+        openBase64Pdf(data.contentBase64, data.fileName || 'cherry-wms-demo-barcodes.pdf');
+        message.success(
+          tr(
+            `Generated 2-page Demo Test Barcode PDF (${data.warehouseCode})`,
+            `已生成 2 页可打印 Demo 测试条码表 PDF（${data.warehouseCode}）`,
+          ),
+        );
+      }
+    } catch {
+      // handled by interceptor
+    } finally {
+      setDemoLoading(false);
+    }
+  };
 
   useEffect(() => {
     request
@@ -179,6 +208,43 @@ const PrintStation: React.FC = () => {
           )}
         </V4Card>
       )}
+
+      <V4Card
+        title={tr('Day-1 Barcode Labels & Printable Test Sheet', '开仓条码批量打印 & Demo 测试条码表')}
+        subtitle={tr(
+          'Print crisp ISO-15417 Code 128B vector labels (A4 grid, 4×6 thermal PDF, or Zebra ZPL) or download a 2-page scan test sheet for PDA walkthroughs.',
+          '一键生成真矢量 Code 128B 条码（支持 A4 标签纸、4×6 热敏 PDF 或 Zebra ZPL 指令），或打印 2 页 Demo 测试条码表直接拿扫码枪跑通全流程。',
+        )}
+      >
+        <Space wrap>
+          <Button
+            type="primary"
+            icon={<FilePdfOutlined />}
+            loading={demoLoading}
+            onClick={() => void handleDemoBarcodeSheet()}
+          >
+            {tr('2-Page Demo Test Barcode Sheet (PDF)', '下载 2 页 Demo 测试条码表（PDF）')}
+          </Button>
+          <Button
+            icon={<PrinterOutlined />}
+            onClick={() => setBarcodeModal({ open: true, targetType: 'LOCATION' })}
+          >
+            {tr('Batch Print Bin Barcodes', '批量打印库位条码')}
+          </Button>
+          <Button
+            icon={<PrinterOutlined />}
+            onClick={() => setBarcodeModal({ open: true, targetType: 'SKU' })}
+          >
+            {tr('Batch Print SKU Barcodes', '批量打印 SKU 条码')}
+          </Button>
+        </Space>
+      </V4Card>
+
+      <BarcodeBatchModal
+        open={barcodeModal.open}
+        onClose={() => setBarcodeModal((prev) => ({ ...prev, open: false }))}
+        targetType={barcodeModal.targetType}
+      />
     </FloorShell>
   );
 };

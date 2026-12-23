@@ -14,9 +14,11 @@ import {
   Table,
   Tooltip,
 } from 'antd';
-import { EnvironmentOutlined } from '@ant-design/icons';
+import { EnvironmentOutlined, PrinterOutlined, UploadOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import WarehouseConfigDrawer from './WarehouseConfigDrawer';
+import CsvBulkImportModal from '../../../components/v4/CsvBulkImportModal';
+import BarcodeBatchModal from '../../../components/v4/BarcodeBatchModal';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
@@ -109,6 +111,10 @@ const LocationMap: React.FC = () => {
   const [allWarehouses, setAllWarehouses] = useState<WarehouseOpt[]>([]);
   const [whDrawerOpen, setWhDrawerOpen] = useState(false);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importWhId, setImportWhId] = useState<string>('');
+  const [importMode, setImportMode] = useState<'UPSERT' | 'CREATE_ONLY'>('UPSERT');
+  const [barcodeOpen, setBarcodeOpen] = useState(false);
   const [whModalOpen, setWhModalOpen] = useState(false);
   const [editingWh, setEditingWh] = useState<WarehouseOpt | null>(null);
   const [whSaving, setWhSaving] = useState(false);
@@ -311,6 +317,27 @@ const LocationMap: React.FC = () => {
                 <span>{tr('Manage Warehouses', '仓库管理')}</span>
               </button>
             )}
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportWhId(warehouseId || warehouses[0]?.id || '');
+                  setImportOpen(true);
+                }}
+                className="v4-btn-ghost"
+              >
+                <UploadOutlined />
+                <span>{tr('Import Locations CSV', '批量导入库位')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBarcodeOpen(true)}
+              className="v4-btn-ghost"
+            >
+              <PrinterOutlined />
+              <span>{tr('Print Bin Barcodes', '打印库位条码')}</span>
+            </button>
             {canWrite && (
               <button
                 type="button"
@@ -657,6 +684,71 @@ const LocationMap: React.FC = () => {
         open={configDrawerOpen}
         onClose={() => setConfigDrawerOpen(false)}
         warehouseId={warehouseId || undefined}
+      />
+
+      <CsvBulkImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title={tr('Bulk Import Warehouse Locations (CSV)', '批量导入仓库库位（CSV）')}
+        subtitle={tr(
+          'Import hundreds of bin locations in seconds with dry-run validation. Existing OCCUPIED bins will never be reset to EMPTY.',
+          '支持一键导入大批库位并提供 Dry-Run 校验预览与错误 CSV 下载；已占用库位不会被覆盖为空闲。',
+        )}
+        templateEndpoint="/locations/import-template"
+        importEndpoint="/locations/bulk-import"
+        extraPayload={{ warehouseId: importWhId || undefined, mode: importMode }}
+        validateBeforeSubmit={() =>
+          !importWhId ? tr('Please select a target warehouse', '请先选择目标仓库') : null
+        }
+        controls={
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div className="text-[12px] font-medium text-v4-muted mb-1">
+                {tr('Target Warehouse', '目标仓库')}
+              </div>
+              <Select
+                style={{ width: '100%' }}
+                value={importWhId || undefined}
+                onChange={(v) => setImportWhId(v)}
+                placeholder={tr('Select warehouse', '选择目标仓库')}
+                options={warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }))}
+              />
+            </div>
+            <div>
+              <div className="text-[12px] font-medium text-v4-muted mb-1">
+                {tr('Conflict Handling', '已存在库位处理方式')}
+              </div>
+              <Select
+                style={{ width: '100%' }}
+                value={importMode}
+                onChange={(v) => setImportMode(v)}
+                options={[
+                  { value: 'UPSERT', label: tr('Upsert (Create new & update metadata)', '新增并更新已有库位属性（UPSERT）') },
+                  { value: 'CREATE_ONLY', label: tr('Create Only (Reject duplicates)', '仅新增（已有库位报错拒绝）') },
+                ]}
+              />
+            </div>
+          </div>
+        }
+        onCommitted={() => void loadLocations()}
+      />
+
+      <BarcodeBatchModal
+        open={barcodeOpen}
+        onClose={() => setBarcodeOpen(false)}
+        targetType="LOCATION"
+        warehouseId={warehouseId || undefined}
+        scopeLabel={
+          warehouseId
+            ? tr(
+                `Target: active bins in selected warehouse (${locations.length} loaded)`,
+                `打印范围：当前筛选仓库的启用库位（当前已加载 ${locations.length} 个）`,
+              )
+            : tr(
+                `Target: all active bins across accessible warehouses (up to 250)`,
+                `打印范围：当前权限下所有启用库位（单批最多 250 个）`,
+              )
+        }
       />
     </div>
   );
