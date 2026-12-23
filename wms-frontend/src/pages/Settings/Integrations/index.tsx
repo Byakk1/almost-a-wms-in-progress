@@ -36,6 +36,7 @@ const IntegrationsPage: React.FC = () => {
   const [deliveries, setDeliveries] = useState<any[]>([]);
   const [jobsHealth, setJobsHealth] = useState<{ jobs: any[]; recentRuns: any[]; deliveryQueue?: any }>({ jobs: [], recentRuns: [] });
   const [erpApps, setErpApps] = useState<any[]>([]);
+  const [sdkCatalog, setSdkCatalog] = useState<{ sdkVersion?: string; channels?: any[]; carriers?: any[] } | null>(null);
   const [skuMappings, setSkuMappings] = useState<any[]>([]);
   const [wcsTasks, setWcsTasks] = useState<any[]>([]);
   const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
@@ -55,12 +56,13 @@ const IntegrationsPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [wh, ob, deliv, jobsRes, apps, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
+      const [wh, ob, deliv, jobsRes, apps, sdkCat, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
         request.get('/integrations/webhooks'),
         request.get('/integrations/outbox', { params: { pageSize: 50 } }),
         request.get('/integrations/deliveries', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
         request.get('/integrations/jobs').catch(() => ({ data: { jobs: [], recentRuns: [] } })),
         request.get('/erp-connectors/apps').catch(() => ({ data: [] })),
+        request.get('/erp-connectors/sdk/catalog').catch(() => ({ data: null })),
         request.get('/erp-connectors/sku-mappings').catch(() => ({ data: [] })),
         request.get('/wcs/tasks', { params: { pageSize: 50 } }),
         request.get('/integrations/reconcile'),
@@ -73,6 +75,7 @@ const IntegrationsPage: React.FC = () => {
       setDeliveries(Array.isArray(deliv?.data) ? deliv.data : []);
       setJobsHealth(jobsRes?.data ?? { jobs: [], recentRuns: [] });
       setErpApps(Array.isArray(apps?.data) ? apps.data : []);
+      setSdkCatalog(sdkCat?.data ?? null);
       setSkuMappings(Array.isArray(maps?.data) ? maps.data : []);
       setWcsTasks(wcs?.data ?? []);
       setReconcile(rec?.data ?? null);
@@ -178,15 +181,40 @@ const IntegrationsPage: React.FC = () => {
     await loadAll();
   };
 
+  const handleTestErpApp = async (app: any) => {
+    const res: any = await request.post(`/erp-connectors/apps/${app.id}/test-connection`);
+    const d = res?.data;
+    if (d?.ok) {
+      message.success(
+        tr(
+          `[${d.mode}] ${d.message} (${d.latencyMs ?? 0}ms)`,
+          `[${d.mode}] 连接校验通过：${d.message}（${d.latencyMs ?? 0}ms）`,
+        ),
+      );
+    } else {
+      message.error(tr('Connector check failed', '连接校验失败'));
+    }
+  };
+
   const handlePullShopifyOrders = async (app: any) => {
     const res: any = await request.post(`/erp-connectors/apps/${app.id}/pull-orders`);
     const d = res?.data;
-    message.success(
-      tr(
-        `Pulled ${d?.pulledCount ?? 0}: ${d?.createdCount ?? 0} created, ${d?.duplicateCount ?? 0} duplicates, ${d?.failedCount ?? 0} failed`,
-        `Shopify 拉单完成：共 ${d?.pulledCount ?? 0} 单，新建 ${d?.createdCount ?? 0}，去重 ${d?.duplicateCount ?? 0}，失败 ${d?.failedCount ?? 0}`,
-      ),
-    );
+    if (d?.channelId) {
+      const fbaCount = Array.isArray(d.fbaInboundPlans) ? d.fbaInboundPlans.length : 0;
+      message.success(
+        tr(
+          `SDK (${d.channelId}) synced ${d.pulledCount ?? 0} order(s)${fbaCount > 0 ? ` + ${fbaCount} FBA inbound plan(s)` : ''}`,
+          `SDK（${d.channelId}）同步完成：拉取 ${d.pulledCount ?? 0} 单${fbaCount > 0 ? `，FBA 头程计划 ${fbaCount} 份` : ''}`,
+        ),
+      );
+    } else {
+      message.success(
+        tr(
+          `Pulled ${d?.pulledCount ?? 0}: ${d?.createdCount ?? 0} created, ${d?.duplicateCount ?? 0} duplicates, ${d?.failedCount ?? 0} failed`,
+          `Shopify 拉单完成：共 ${d?.pulledCount ?? 0} 单，新建 ${d?.createdCount ?? 0}，去重 ${d?.duplicateCount ?? 0}，失败 ${d?.failedCount ?? 0}`,
+        ),
+      );
+    }
     await loadAll();
   };
 
@@ -674,6 +702,34 @@ const IntegrationsPage: React.FC = () => {
                 '通用海外仓 ERP 兼容网关：/api/v1/open/erp/{shipping-methods,skus,inventory,orders}（使用货主 ck_cust_* 密钥鉴权）；Shopify 支付回调地址：POST /api/v1/connectors/shopify/webhooks/orders-paid',
               )}
             />
+            {Array.isArray(sdkCatalog?.channels) && sdkCatalog.channels.length > 0 && (
+              <div className="rounded-xl border border-v4-border bg-v4-elevated p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="text-[12.5px] font-bold text-v4-heading">
+                    {tr(
+                      `Connector SDK v${sdkCatalog.sdkVersion ?? '0.1.0'} — Registered Channel Adapters`,
+                      `Connector SDK v${sdkCatalog.sdkVersion ?? '0.1.0'} — 已注册电商通道插件`,
+                    )}
+                  </span>
+                  <span className="text-[11.5px] text-v4-muted">
+                    {tr('Use credential "sandbox:demo" for offline simulation', '凭据填写 sandbox:demo 可开启离线沙箱联调')}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {sdkCatalog.channels.map((ch: any) => (
+                    <div key={ch.id} className="rounded-lg border border-v4-border bg-v4-surface p-2.5 text-[12px]">
+                      <div className="flex items-center justify-between gap-1 font-semibold text-v4-heading">
+                        <span>{tr(ch.name, ch.nameZh || ch.name)}</span>
+                        <V4StatusPill label={ch.region} tone="neutral" showDot={false} />
+                      </div>
+                      <div className="mt-1 text-[11px] v4-mono text-v4-muted">
+                        {(ch.capabilities ?? []).join(' · ')}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <V4DataTable<any>
               rowKey="id"
               loading={loading}
@@ -681,13 +737,22 @@ const IntegrationsPage: React.FC = () => {
               columns={erpAppColumns}
               pagination={false}
               rowActions={(r) => [
-                ...(r.platform === 'SHOPIFY'
+                {
+                  key: 'test',
+                  label: tr('Test Connection', '连接测试'),
+                  onClick: () => void handleTestErpApp(r),
+                },
+                ...(['SHOPIFY', 'AMAZON_SP_API', 'TIKTOK_SHOP', 'TEMU', 'TEMU_SEMI', 'WOOCOMMERCE'].includes(r.platform)
                   ? [
                       {
                         key: 'pull',
                         label: tr('Pull Orders', '立即拉单'),
                         onClick: () => void handlePullShopifyOrders(r),
                       },
+                    ]
+                  : []),
+                ...(r.platform === 'SHOPIFY'
+                  ? [
                       {
                         key: 'pushStock',
                         label: tr('Push Stock (Delta)', '增量推库存'),
@@ -801,10 +866,13 @@ const IntegrationsPage: React.FC = () => {
               <Select
                 options={[
                   { value: 'SHOPIFY', label: tr('Shopify Storefront', 'SHOPIFY 独立站') },
+                  { value: 'AMAZON_SP_API', label: tr('Amazon SP-API (FBM + FBA · SDK)', '亚马逊 SP-API（FBM + FBA · SDK）') },
+                  { value: 'TIKTOK_SHOP', label: tr('TikTok Shop (SDK)', 'TikTok Shop（SDK）') },
+                  { value: 'TEMU', label: tr('Temu Open API (SDK)', 'Temu 开放平台（SDK）') },
+                  { value: 'TEMU_SEMI', label: tr('Temu Semi-Managed (SDK)', 'Temu 半托管（SDK）') },
+                  { value: 'WOOCOMMERCE', label: tr('WooCommerce REST v3 (SDK)', 'WooCommerce 独立站（SDK）') },
                   { value: 'LINGXING', label: tr('Lingxing ERP (LINGXING)', '领星 ERP (LINGXING)') },
                   { value: 'DIANXIAOMI', label: tr('Dianxiaomi ERP (DIANXIAOMI)', '店小秘 (DIANXIAOMI)') },
-                  { value: 'TEMU_SEMI', label: tr('Temu Semi-Managed', 'Temu 半托管') },
-                  { value: 'TIKTOK_SHOP', label: 'TikTok Shop' },
                   { value: 'CUSTOM_ERP', label: tr('Custom OpenERP', '自定义 ERP') },
                 ]}
               />
@@ -854,7 +922,9 @@ const IntegrationsPage: React.FC = () => {
                   { value: 'ALL', label: tr('ALL (All Platforms)', 'ALL（全平台通用）') },
                   { value: 'SHOPIFY', label: 'SHOPIFY' },
                   { value: 'AMAZON', label: 'AMAZON' },
+                  { value: 'AMAZON_SP_API', label: 'AMAZON_SP_API' },
                   { value: 'TEMU', label: 'TEMU' },
+                  { value: 'WOOCOMMERCE', label: 'WOOCOMMERCE' },
                   { value: 'LINGXING', label: 'LINGXING' },
                   { value: 'DIANXIAOMI', label: 'DIANXIAOMI' },
                   { value: 'TIKTOK_SHOP', label: 'TIKTOK_SHOP' },

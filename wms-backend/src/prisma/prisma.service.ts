@@ -18,6 +18,10 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
         connectionTimeoutMillis: 15000,
         idleTimeoutMillis: 20000,
       }),
+      transactionOptions: {
+        maxWait: 10000,
+        timeout: 20000,
+      },
     });
   }
 

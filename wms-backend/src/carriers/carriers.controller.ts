@@ -19,6 +19,20 @@ import type { Actor } from '../users/users.service';
 export class CarriersController {
   constructor(private readonly svc: CarriersService) {}
 
+  // ─── PRD-313: Connector SDK Regional Carrier Catalog & Connection Test ─
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'FINANCE')
+  @Get('sdk/catalog')
+  async listSdkCatalog() {
+    return ok(this.svc.listSdkCarrierCatalog());
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Post('accounts/:id/test-connection')
+  async testAccountConnection(@Param('id') id: string) {
+    return ok(await this.svc.testAccountConnection(id));
+  }
+
   // ─── P0-2: CarrierAccount Pool Management ──────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'FINANCE')

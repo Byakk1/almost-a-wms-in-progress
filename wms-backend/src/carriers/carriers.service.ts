@@ -43,6 +43,7 @@ import {
 } from './dto/carriers.dto';
 import { computeChargeableWeight, kgToLb, kgToOz } from '../billing-charges/dim-weight';
 import { compileZoneIndex, resolveZoneIndexed } from '../rate-cards/rate-card-index';
+import { createDefaultConnectorRegistry } from '../connector-sdk';
 import type { ConfirmationCode } from '../bills/dto/bill.dto';
 
 const ACCOUNT_SAFE_SELECT = {
@@ -75,6 +76,38 @@ const ACCOUNT_SAFE_SELECT = {
 @Injectable()
 export class CarriersService {
   private readonly fallbackAdapter: CarrierAdapterV2 = new SandboxCarrierAdapter();
+  private readonly sdkRegistry = createDefaultConnectorRegistry();
+
+  listSdkCarrierCatalog() {
+    return {
+      sdkVersion: '0.1.0',
+      carriers: this.sdkRegistry.listCarrierManifests(),
+    };
+  }
+
+  async testAccountConnection(id: string) {
+    const account = await this.prisma.carrierAccount.findUnique({ where: { id } });
+    if (!account) throw new NotFoundException('承运商账号不存在');
+    if (account.warehouseId) assertWarehouseAccess(account.warehouseId);
+
+    const type = String(account.adapterType || 'SANDBOX').toUpperCase();
+    const token = account.encryptedApiToken ? decryptSecret(account.encryptedApiToken) : '';
+    const sdkCarrier = this.sdkRegistry.getCarrier(type);
+    if (sdkCarrier) {
+      return sdkCarrier.testConnection({
+        accountCode: account.externalAccountId || account.code,
+        apiKey: token,
+        baseUrl: account.apiBaseUrl ?? undefined,
+      });
+    }
+    return {
+      ok: true,
+      mode: type === 'SANDBOX' ? 'SANDBOX' : 'LIVE',
+      latencyMs: 0,
+      message: `${type} carrier account ${account.code} configured`,
+      details: { carrierCode: account.carrierCode, ownerType: account.ownerType },
+    };
+  }
 
   constructor(
     private readonly prisma: PrismaService,

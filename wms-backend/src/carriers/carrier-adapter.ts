@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
+import { createDefaultConnectorRegistry, type CarrierConnector } from '../connector-sdk';
 
-export type CarrierAdapterType = 'SANDBOX' | 'SHIPPO' | 'EASYPOST';
+export type CarrierAdapterType =
+  | 'SANDBOX'
+  | 'SHIPPO'
+  | 'EASYPOST'
+  | 'UNIUNI'
+  | 'GOFO'
+  | 'AUSTRALIA_POST'
+  | 'ROYAL_MAIL';
 export type CarrierLabelFormat = 'ZPL' | 'PDF';
 
 export interface CarrierAddress {
@@ -762,6 +770,84 @@ export class EasyPostCarrierAdapter implements CarrierAdapterV2 {
   }
 }
 
+const defaultSdkRegistry = createDefaultConnectorRegistry();
+
+class SdkCarrierAdapterBridge implements CarrierAdapterV2 {
+  readonly name: string;
+  readonly adapterType: CarrierAdapterType;
+
+  constructor(
+    private readonly connector: CarrierConnector,
+    private readonly cfg: CarrierAdapterConfig,
+  ) {
+    this.name = connector.manifest.id;
+    this.adapterType = connector.manifest.id as CarrierAdapterType;
+  }
+
+  private authConfig() {
+    return {
+      accountCode: this.cfg.externalAccountId || this.connector.manifest.id,
+      apiKey: this.cfg.apiToken ?? '',
+      baseUrl: this.cfg.apiBaseUrl ?? undefined,
+    };
+  }
+
+  async rateShop(req: RateShopRequest): Promise<CarrierRateQuote[]> {
+    const quotes = await this.connector.rateShop(this.authConfig(), {
+      orderNo: req.orderNo,
+      from: req.from,
+      to: req.to,
+      parcels: req.parcels,
+      carrierFilter: req.carrierFilter,
+    });
+    return quotes.map((q) => ({
+      rateId: q.rateId,
+      shipmentId: q.shipmentId,
+      carrier: q.carrier,
+      serviceLevel: q.serviceLevel,
+      serviceName: q.serviceName,
+      amount: q.amount,
+      currency: q.currency,
+      estimatedDays: q.estimatedDays,
+      adapter: q.adapter,
+    }));
+  }
+
+  async buyLabel(req: BuyLabelRequest): Promise<PurchasedLabelResult> {
+    const purchased = await this.connector.buyLabel(this.authConfig(), {
+      orderNo: req.orderNo,
+      from: req.from,
+      to: req.to,
+      parcels: req.parcels,
+      serviceLevel: req.serviceLevel,
+      rateId: req.rateId,
+      shipmentId: req.shipmentId,
+      labelFormat: req.labelFormat,
+    });
+    return {
+      carrier: purchased.carrier,
+      serviceLevel: purchased.serviceLevel,
+      trackingNo: purchased.trackingNo,
+      externalShipmentId: purchased.externalShipmentId,
+      externalRateId: purchased.externalRateId,
+      labelFormat: purchased.labelFormat,
+      labelPayloadBase64: purchased.labelPayloadBase64,
+      labelPayloadText: purchased.labelPayloadText,
+      carrierQuotedCost: purchased.carrierQuotedCost,
+      costCurrency: purchased.costCurrency,
+      adapter: purchased.adapter,
+    };
+  }
+
+  async voidLabel(req: VoidLabelRequest): Promise<VoidLabelResult> {
+    return this.connector.voidLabel(this.authConfig(), {
+      externalShipmentId: req.externalShipmentId,
+      trackingNo: req.trackingNo,
+      reason: req.reason,
+    });
+  }
+}
+
 export function createCarrierAdapter(cfg: CarrierAdapterConfig): CarrierAdapterV2 {
   const type = (cfg.adapterType || 'SANDBOX').toUpperCase() as CarrierAdapterType;
   if (type === 'SHIPPO') {
@@ -769,6 +855,10 @@ export function createCarrierAdapter(cfg: CarrierAdapterConfig): CarrierAdapterV
   }
   if (type === 'EASYPOST') {
     return new EasyPostCarrierAdapter(cfg.apiToken ?? '', cfg.apiBaseUrl, cfg.externalAccountId);
+  }
+  const sdkCarrier = defaultSdkRegistry.getCarrier(type);
+  if (sdkCarrier) {
+    return new SdkCarrierAdapterBridge(sdkCarrier, cfg);
   }
   return new SandboxCarrierAdapter();
 }

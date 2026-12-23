@@ -1,6 +1,10 @@
 import { Module } from '@nestjs/common';
 import { OutboundOrdersController } from './outbound-orders.controller';
 import { OutboundOrdersService } from './outbound-orders.service';
+import { OutboundPricingService } from './outbound-pricing.service';
+import { OutboundPackingService } from './outbound-packing.service';
+import { OutboundLabelsBatchesService } from './outbound-labels-batches.service';
+import { OutboundExceptionsService } from './outbound-exceptions.service';
 import { SerialsModule } from '../serials/serials.module';
 import { WarehouseConfigModule } from '../warehouse-config/warehouse-config.module';
 import { LogisticsModule } from '../logistics/logistics.module';
@@ -11,7 +15,14 @@ import { ShopifyFulfillmentService } from '../erp-connectors/shopify-fulfillment
 @Module({
   imports: [SerialsModule, WarehouseConfigModule, LogisticsModule, RateCardsModule, IntegrationsModule],
   controllers: [OutboundOrdersController],
-  providers: [OutboundOrdersService, ShopifyFulfillmentService],
+  providers: [
+    OutboundOrdersService,
+    OutboundPricingService,
+    OutboundPackingService,
+    OutboundLabelsBatchesService,
+    OutboundExceptionsService,
+    ShopifyFulfillmentService,
+  ],
   exports: [OutboundOrdersService],
 })
 export class OutboundOrdersModule {}

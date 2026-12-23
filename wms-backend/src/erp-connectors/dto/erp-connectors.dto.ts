@@ -17,10 +17,13 @@ import {
 
 export const ERP_PLATFORMS = [
   'SHOPIFY',
+  'AMAZON_SP_API',
+  'TIKTOK_SHOP',
+  'TEMU',
+  'TEMU_SEMI',
+  'WOOCOMMERCE',
   'LINGXING',
   'DIANXIAOMI',
-  'TEMU_SEMI',
-  'TIKTOK_SHOP',
   'CUSTOM_ERP',
 ] as const;
 
@@ -28,7 +31,9 @@ export const SKU_MAPPING_PLATFORMS = [
   'ALL',
   'SHOPIFY',
   'AMAZON',
+  'AMAZON_SP_API',
   'TEMU',
+  'WOOCOMMERCE',
   'LINGXING',
   'DIANXIAOMI',
   'TIKTOK_SHOP',

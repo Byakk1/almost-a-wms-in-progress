@@ -49,6 +49,9 @@ jobs:
           cache: npm
           cache-dependency-path: wms-backend/package-lock.json
       - run: npm ci
+      - name: Connector SDK Build & Tests
+        working-directory: .
+        run: ./wms-backend/node_modules/.bin/tsc -p packages/connector-sdk/tsconfig.json && node --test packages/connector-sdk/test/connector-sdk.test.mjs
       - name: Prisma Generate
         env:
           DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
@@ -61,6 +64,50 @@ jobs:
         run: npm test
       - name: Nest Build
         run: npm run build
+
+  pg-integration:
+    name: Real PostgreSQL Integration & Concurrency Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: cherry_wms_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wms-backend/package-lock.json
+      - name: Install Backend Dependencies
+        working-directory: wms-backend
+        run: npm ci
+      - name: Prisma Generate
+        working-directory: wms-backend
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+        run: npx prisma generate
+      - name: Bootstrap Clean PostgreSQL & Verify SQL Parity
+        env:
+          DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+        run: node scripts/bootstrap-clean-db.mjs
+      - name: Run Real PG Concurrency & Finance Integration Suite
+        working-directory: wms-backend
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+          DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+          ALLOW_SAME_TEST_DB: "1"
+        run: npm run test:integration
 
   frontend-build:
     name: Frontend Typecheck & Build

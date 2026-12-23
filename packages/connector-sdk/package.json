@@ -1,0 +1,21 @@
+{
+  "name": "@cherry-wms/connector-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency channel and regional carrier connector SDK for Cherry WMS (Amazon SP-API, TikTok Shop, Temu, WooCommerce, UniUni, GoFo, Australia Post, Royal Mail).",
+  "license": "AGPL-3.0-only",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/connector-sdk.test.mjs",
+    "sync:backend": "node scripts/sync-to-backend.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

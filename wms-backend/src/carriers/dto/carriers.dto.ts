@@ -14,7 +14,15 @@ import {
 } from 'class-validator';
 import { CONFIRMATION_CODES, type ConfirmationCode } from '../../bills/dto/bill.dto';
 
-export const CARRIER_ADAPTER_TYPES = ['SANDBOX', 'SHIPPO', 'EASYPOST'] as const;
+export const CARRIER_ADAPTER_TYPES = [
+  'SANDBOX',
+  'SHIPPO',
+  'EASYPOST',
+  'UNIUNI',
+  'GOFO',
+  'AUSTRALIA_POST',
+  'ROYAL_MAIL',
+] as const;
 export const CARRIER_OWNER_TYPES = ['WAREHOUSE', 'CUSTOMER'] as const;
 export const CARRIER_LABEL_FORMATS = ['ZPL', 'PDF'] as const;
 
@@ -29,7 +37,9 @@ export class CreateCarrierAccountDto {
   @MaxLength(100)
   name!: string;
 
-  @IsIn(CARRIER_ADAPTER_TYPES, { message: '适配器类型可选：SANDBOX / SHIPPO / EASYPOST' })
+  @IsIn(CARRIER_ADAPTER_TYPES, {
+    message: `适配器类型可选：${CARRIER_ADAPTER_TYPES.join(' / ')}`,
+  })
   adapterType!: (typeof CARRIER_ADAPTER_TYPES)[number];
 
   @IsOptional()

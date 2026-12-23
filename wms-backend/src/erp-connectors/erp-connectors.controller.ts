@@ -14,6 +14,26 @@ import {
 export class ErpConnectorsController {
   constructor(private readonly svc: ErpConnectorsService) {}
 
+  // ─── PRD-313: Connector SDK Catalog, Test Connection & Channel Sync ────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('sdk/catalog')
+  async listSdkCatalog() {
+    return ok(this.svc.listSdkCatalog());
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post('apps/:id/test-connection')
+  async testAppConnection(@Param('id') id: string) {
+    return ok(await this.svc.testSdkAppConnection(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('apps/:id/sync-channel')
+  async syncChannel(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.syncSdkChannelOrders(id, req.user));
+  }
+
   // ─── ErpIntegrationApp Management ──────────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
@@ -47,7 +67,7 @@ export class ErpConnectorsController {
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Post('apps/:id/pull-orders')
   async pullOrders(@Param('id') id: string, @Req() req: { user: Actor }) {
-    return ok(await this.svc.pullShopifyOrders(id, req.user));
+    return ok(await this.svc.pullOrdersForApp(id, req.user));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')

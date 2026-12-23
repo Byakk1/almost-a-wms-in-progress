@@ -10,7 +10,7 @@ interface CarrierAccountRow {
   id: string;
   code: string;
   name: string;
-  adapterType: 'SANDBOX' | 'SHIPPO' | 'EASYPOST';
+  adapterType: 'SANDBOX' | 'SHIPPO' | 'EASYPOST' | 'UNIUNI' | 'GOFO' | 'AUSTRALIA_POST' | 'ROYAL_MAIL';
   ownerType: 'WAREHOUSE' | 'CUSTOMER';
   warehouseId?: string | null;
   warehouseCode?: string | null;
@@ -163,6 +163,21 @@ const LogisticsCarriers: React.FC = () => {
       // handled by interceptor
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestAccount = async (r: CarrierAccountRow) => {
+    const res: any = await request.post(`/carriers/accounts/${r.id}/test-connection`);
+    const d = res?.data;
+    if (d?.ok) {
+      message.success(
+        tr(
+          `[${d.mode}] ${d.message} (${d.latencyMs ?? 0}ms)`,
+          `[${d.mode}] 承运商账号连通校验通过：${d.message}（${d.latencyMs ?? 0}ms）`,
+        ),
+      );
+    } else {
+      message.error(tr('Carrier account connection test failed', '承运商账号连通校验失败'));
     }
   };
 
@@ -399,6 +414,9 @@ const LogisticsCarriers: React.FC = () => {
                               title: tr('Action', '操作'),
                               render: (_: unknown, r: CarrierAccountRow) => (
                                 <Space size={4}>
+                                  <Button size="small" onClick={() => void handleTestAccount(r)}>
+                                    {tr('Test', '测试')}
+                                  </Button>
                                   <Button
                                     size="small"
                                     onClick={() => {
@@ -546,6 +564,10 @@ const LogisticsCarriers: React.FC = () => {
                   { value: 'SANDBOX', label: tr('SANDBOX (Offline Simulator)', 'SANDBOX (离线模拟)') },
                   { value: 'SHIPPO', label: 'SHIPPO (REST v1)' },
                   { value: 'EASYPOST', label: 'EASYPOST (REST v2)' },
+                  { value: 'UNIUNI', label: tr('UNIUNI (US/CA Last-Mile · SDK)', 'UNIUNI（美加区域尾程 · SDK）') },
+                  { value: 'GOFO', label: tr('GOFO Express (US Last-Mile · SDK)', 'GoFo Express（美国尾程 · SDK）') },
+                  { value: 'AUSTRALIA_POST', label: tr('Australia Post eParcel (AU · SDK)', '澳大利亚邮政 eParcel（AU · SDK）') },
+                  { value: 'ROYAL_MAIL', label: tr('Royal Mail Click & Drop (UK · SDK)', '英国皇家邮政 Royal Mail（UK · SDK）') },
                 ]}
               />
             </Form.Item>
@@ -591,15 +613,15 @@ const LogisticsCarriers: React.FC = () => {
             label={
               editingAcc
                 ? tr('API Token (leave blank to keep existing encrypted token)', 'API Token（留空保持原加密密钥不变）')
-                : tr('API Token (encrypted via AES-256-GCM; optional for SANDBOX)', 'API Token（AES-256-GCM 加密入库；SANDBOX 可留空）')
+                : tr('API Token (AES-256-GCM encrypted; use sandbox:demo for SDK simulation)', 'API Token（AES-256-GCM 加密入库；SDK 沙箱可填 sandbox:demo）')
             }
             rules={
               !editingAcc && accAdapterType && accAdapterType !== 'SANDBOX'
-                ? [{ required: true, message: tr('Live adapter requires API token', '实时平台必须填写 API Token') }]
+                ? [{ required: true, message: tr('Live or SDK adapter requires API token (or sandbox:demo)', '请填写 API Token（沙箱联调填 sandbox:demo）') }]
                 : []
             }
           >
-            <Input.Password placeholder="shippo_live_... / EZAK..." />
+            <Input.Password placeholder="shippo_live_... / EZAK... / sandbox:uni" />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="externalAccountId" label={tr('External Carrier Account ID (optional)', '聚合平台子账号 ID（可选）')}>

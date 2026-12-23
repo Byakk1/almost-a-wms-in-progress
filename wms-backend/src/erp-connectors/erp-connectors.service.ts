@@ -30,6 +30,7 @@ import {
   UpdateErpAppDto,
 } from './dto/erp-connectors.dto';
 import { ShopifyFulfillmentService } from './shopify-fulfillment.service';
+import { createDefaultConnectorRegistry } from '../connector-sdk';
 
 const SHOPIFY_API_VERSION = '2025-01';
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -1601,6 +1602,122 @@ export class ErpConnectorsService {
       failed,
       warnings,
     };
+  }
+
+  private readonly sdkRegistry = createDefaultConnectorRegistry();
+
+  private resolveSdkChannelId(platform: string): string {
+    const p = String(platform || '').trim().toUpperCase();
+    if (p === 'TEMU_SEMI') return 'TEMU';
+    return p;
+  }
+
+  listSdkCatalog() {
+    return {
+      sdkVersion: '0.1.0',
+      channels: this.sdkRegistry.listChannelManifests(),
+      carriers: this.sdkRegistry.listCarrierManifests(),
+    };
+  }
+
+  async testSdkAppConnection(appId: string) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
+    if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
+    const channelId = this.resolveSdkChannelId(app.platform);
+    const connector = this.sdkRegistry.getChannel(channelId);
+    const token = app.encryptedCredentials ? decryptSecret(app.encryptedCredentials) : '';
+    const webhookSecret = app.webhookSecretEncrypted ? decryptSecret(app.webhookSecretEncrypted) : undefined;
+    if (connector) {
+      return connector.testConnection({
+        shopDomainOrAppId: app.shopDomainOrAppId,
+        accessToken: token,
+        webhookSecret,
+      });
+    }
+    return {
+      ok: true,
+      mode: token ? 'LIVE' : 'SANDBOX',
+      latencyMs: 0,
+      message: `${app.platform} app ${app.shopDomainOrAppId} is registered`,
+    };
+  }
+
+  async syncSdkChannelOrders(appId: string, actor?: { sub?: string }) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({ where: { id: appId } });
+    if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
+    const channelId = this.resolveSdkChannelId(app.platform);
+    const connector = this.sdkRegistry.getChannel(channelId);
+    if (!connector) {
+      throw new BadRequestException(`平台 ${app.platform} 尚未接入 Connector SDK 通道`);
+    }
+    const token = app.encryptedCredentials ? decryptSecret(app.encryptedCredentials) : '';
+    const webhookSecret = app.webhookSecretEncrypted ? decryptSecret(app.webhookSecretEncrypted) : undefined;
+    const cfg = {
+      shopDomainOrAppId: app.shopDomainOrAppId,
+      accessToken: token,
+      webhookSecret,
+    };
+
+    try {
+      const orders = await connector.pullOrders(cfg, {
+        sinceIso: app.lastOrderSyncAt?.toISOString(),
+        limit: 50,
+      });
+      const fbaInboundPlans = connector.pullFbaInboundPlans
+        ? await connector.pullFbaInboundPlans(cfg)
+        : [];
+
+      await this.prisma.erpIntegrationApp.update({
+        where: { id: app.id },
+        data: { lastOrderSyncAt: new Date(), lastError: null },
+      });
+
+      await this.opLog.log({
+        entityType: 'ERP_INTEGRATION_APP',
+        entityId: app.id,
+        action: 'SDK_CHANNEL_SYNC',
+        afterData: {
+          platform: app.platform,
+          channelId,
+          pulledOrders: orders.length,
+          fbaInboundPlans: fbaInboundPlans.length,
+        },
+        description: `Connector SDK 同步 ${app.platform}（${app.shopDomainOrAppId}）：拉取 ${orders.length} 单，FBA 头程计划 ${fbaInboundPlans.length} 份`,
+        operatorId: actor?.sub,
+      });
+
+      return {
+        appId: app.id,
+        platform: app.platform,
+        channelId,
+        pulledCount: orders.length,
+        orders,
+        fbaInboundPlans,
+      };
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.prisma.erpIntegrationApp.update({
+        where: { id: app.id },
+        data: { lastError: msg.slice(0, 480) },
+      });
+      throw err;
+    }
+  }
+
+  async pullOrdersForApp(appId: string, actor?: { sub?: string }) {
+    const app = await this.prisma.erpIntegrationApp.findUnique({
+      where: { id: appId },
+      select: { id: true, platform: true },
+    });
+    if (!app) throw new NotFoundException('ERP/电商应用配置不存在');
+    if (app.platform === 'SHOPIFY') {
+      return this.pullShopifyOrders(appId, actor);
+    }
+    const channelId = this.resolveSdkChannelId(app.platform);
+    if (this.sdkRegistry.hasChannel(channelId)) {
+      return this.syncSdkChannelOrders(appId, actor);
+    }
+    throw new BadRequestException(`平台 ${app.platform} 暂不支持主动拉单，请通过 OpenERP 推送`);
   }
 
   async pullAllActiveShopifyApps() {

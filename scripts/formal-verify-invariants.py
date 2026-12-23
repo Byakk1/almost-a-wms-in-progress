@@ -688,7 +688,11 @@ def verify_i10_storage_div_zero() -> None:
     s_new.add(total >= 0, cbm_days >= 0, divisor == 0)
     res_new = s_new.check()
 
-    bills_src = read_text("wms-backend/src/bills/bills.service.ts")
+    bills_src = (
+        read_text("wms-backend/src/bills/bills.service.ts")
+        + "\n"
+        + read_text("wms-backend/src/bills/bills-charge-engine.service.ts")
+    )
     src_fixed = "cbmDays > 0 ? round4(b.total / cbmDays) : 0" in bills_src
 
     ok = res_old == z3.sat and res_new == z3.unsat and src_fixed
