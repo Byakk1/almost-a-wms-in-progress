@@ -111,7 +111,8 @@ const PnlLmsPanel: React.FC<Props> = ({ mode, warehouses }) => {
                     (summary.totalLaborCost ?? 0) +
                     (summary.totalClaimsCost ?? 0),
                 ).toFixed(2)}
-                label={tr('Direct Costs (Carrier + Pack + Labor)', '直接总成本（尾程+包材+人工+赔付）')}
+                label={tr('Direct Operating Costs', '直接总成本')}
+                subtext={tr('Carrier / Pack / Labor', '尾程 / 包材 / 人工')}
                 tone="amber"
               />
               <V4KpiCard

@@ -208,7 +208,7 @@ export const V4KpiCard: React.FC<V4KpiCardProps> = ({
     <Tag
       type={onClick ? 'button' : undefined}
       onClick={onClick}
-      className={`v4-card w-full text-left px-5 py-5 flex items-center gap-4 border-0 ${
+      className={`v4-card w-full text-left px-5 py-5 flex items-start gap-4 border-0 ${
         onClick ? 'cursor-pointer hover:-translate-y-0.5' : ''
       } ${className}`}
     >
