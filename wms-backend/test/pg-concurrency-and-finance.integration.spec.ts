@@ -173,6 +173,7 @@ describe('Real PostgreSQL Integration & Concurrency Invariants (PRD-313)', () =>
         name: `${runTag} Race Customer`,
         billingCurrency: 'USD',
         settlementType: 'POSTPAID',
+        enforcePrepaidHold: false,
         creditLimit: 5000,
       },
     });
@@ -214,7 +215,9 @@ describe('Real PostgreSQL Integration & Concurrency Invariants (PRD-313)', () =>
 
     // Fire all 5 allocations concurrently against real PostgreSQL!
     const settled = await Promise.allSettled(orders.map((o) => outboundSvc.allocate(o.id)));
-    const succeeded = settled.filter((r) => r.status === 'fulfilled');
+    const succeeded = settled.filter(
+      (r) => r.status === 'fulfilled' && (r.value as any)?.status === 'ALLOCATED',
+    );
     const failed = settled.filter((r) => r.status === 'rejected');
 
     // Under real PG concurrent CAS contention: 1..3 orders succeed, NEVER > 3 (zero oversell!),
