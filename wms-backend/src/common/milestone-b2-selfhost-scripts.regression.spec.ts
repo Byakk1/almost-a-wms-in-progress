@@ -226,6 +226,84 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       expect(dryRes.stdout).toContain('migrate-sql.mjs up --allow-prod');
       expect(dryRes.stdout).toContain('/api/v1/health?mode=live');
     });
+
+    it('[P1-1, P1-2, P2-1, P2-2] redacts DB URL passwords, uses --exit-on-error, respects LAN WMS_BIND_HOST, and round-trips escaped env values', () => {
+      const initEnvUrl = pathToFileURL(path.join(SCRIPTS_DIR, 'init-env.mjs')).href;
+      const envOut = path.join(tmpDir, 'escaped.env');
+      const res = runNodeEsm<{
+        redacted: string;
+        lanHealth: string;
+        wildcardHealth: string;
+        roundTrippedName: string;
+        roundTrippedPass: string;
+      }>(`
+        import fs from 'node:fs';
+        import { renderEnvFile } from ${JSON.stringify(initEnvUrl)};
+        import {
+          redactSensitiveText,
+          buildUpgradePlan,
+          parseUpgradeArgs,
+          parseSimpleEnvFile,
+        } from ${JSON.stringify(safeUpgradeUrl)};
+
+        const redacted = redactSensitiveText(
+          'migrate-sql.mjs up --url postgresql://cherry:SuperSecretPass99!@db.internal:5432/cherry_wms',
+        );
+
+        const baseOpts = parseUpgradeArgs(['node', 'safe-upgrade.mjs', 'upgrade']);
+        const lanPlan = buildUpgradePlan(baseOpts, { WMS_BIND_HOST: '192.168.1.50', WMS_HTTP_PORT: '9080' });
+        const wildPlan = buildUpgradePlan(baseOpts, { WMS_BIND_HOST: '0.0.0.0', WMS_HTTP_PORT: '9080' });
+
+        const rendered = renderEnvFile({
+          POSTGRES_USER: 'cherry',
+          POSTGRES_PASSWORD: 'abc',
+          POSTGRES_DB: 'cherry_wms',
+          DATABASE_URL: 'postgresql://cherry:abc@postgres:5432/cherry_wms',
+          JWT_SECRET: 'a'.repeat(64),
+          JWT_REFRESH_SECRET: 'b'.repeat(64),
+          CREDENTIALS_ENCRYPTION_KEY: 'c'.repeat(64),
+          BOOTSTRAP_ADMIN_EMAIL: 'ops@example.com',
+          BOOTSTRAP_ADMIN_PASSWORD: 'P@ss\\\\"word#1',
+          BOOTSTRAP_ADMIN_NAME: 'Ops "Lead" \\\\ Toronto',
+          BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD: 'true',
+          SKIP_SEED: 'true',
+          SNAPSHOT_JOB: 'on',
+          BILLING_TIMEZONE: 'UTC',
+          SNAPSHOT_TIMEZONE: 'UTC',
+          WMS_BIND_HOST: '127.0.0.1',
+          WMS_HTTP_PORT: '8080',
+          EXTRA_CORS_ORIGINS: '',
+          BACKUP_RETENTION_DAYS: '30',
+        });
+        fs.writeFileSync(${JSON.stringify(envOut)}, rendered, 'utf8');
+        const parsed = parseSimpleEnvFile(${JSON.stringify(envOut)});
+
+        console.log(JSON.stringify({
+          redacted,
+          lanHealth: lanPlan.healthUrl,
+          wildcardHealth: wildPlan.healthUrl,
+          roundTrippedName: parsed.BOOTSTRAP_ADMIN_NAME,
+          roundTrippedPass: parsed.BOOTSTRAP_ADMIN_PASSWORD,
+        }));
+      `);
+
+      // [P1-1] Password stripped from PostgreSQL URL in error logs
+      expect(res.redacted).not.toContain('SuperSecretPass99!');
+      expect(res.redacted).toContain('postgresql://cherry:***@db.internal:5432/cherry_wms');
+
+      // [P1-2] LAN bind host preserved for health probe, while 0.0.0.0 maps to 127.0.0.1
+      expect(res.lanHealth).toBe('http://192.168.1.50:9080/api/v1/health?mode=live');
+      expect(res.wildcardHealth).toBe('http://127.0.0.1:9080/api/v1/health?mode=live');
+
+      // [P1-2] Both direct and compose pg_restore invocations enforce --exit-on-error
+      const safeUpgradeSrc = fs.readFileSync(safeUpgradeScript, 'utf8');
+      const exitOnErrorMatches = safeUpgradeSrc.match(/--exit-on-error/g) ?? [];
+      expect(exitOnErrorMatches.length).toBeGreaterThanOrEqual(2);
+
+      // [P2-2] Double-quoted escaped quotes & backslashes round-trip losslessly
+      expect(res.roundTrippedName).toBe('Ops "Lead" \\ Toronto');
+      expect(res.roundTrippedPass).toBe('P@ss\\"word#1');
+    });
   });
 
   describe('docker-compose.selfhost.yml production hardening', () => {

@@ -100,6 +100,10 @@ export function validateDumpToc(tocText, requiredTables = CORE_TOC_TABLES) {
   return { ok: missing.length === 0, missing };
 }
 
+export function redactSensitiveText(input) {
+  return String(input ?? '').replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s]+)(@)/gi, '$1***$3');
+}
+
 export function parseSimpleEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const content = fs.readFileSync(filePath, 'utf8');
@@ -111,7 +115,9 @@ export function parseSimpleEnvFile(filePath) {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\(["\\])/g, '$1');
+    } else if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
       val = val.slice(1, -1);
     }
     out[key] = val;
@@ -194,7 +200,14 @@ export function buildUpgradePlan(opts, envVars = {}) {
   const pgUser = envVars.POSTGRES_USER || 'cherry';
   const pgDb = envVars.POSTGRES_DB || 'cherry_wms';
   const httpPort = envVars.WMS_HTTP_PORT || '8080';
-  const healthUrl = opts.healthUrl || `http://127.0.0.1:${httpPort}/api/v1/health?mode=live`;
+  const rawBindHost = String(envVars.WMS_BIND_HOST || '').trim();
+  const probeHost =
+    !rawBindHost || rawBindHost === '0.0.0.0' || rawBindHost === '::' || rawBindHost === '[::]'
+      ? '127.0.0.1'
+      : rawBindHost.includes(':') && !rawBindHost.startsWith('[')
+        ? `[${rawBindHost}]`
+        : rawBindHost;
+  const healthUrl = opts.healthUrl || `http://${probeHost}:${httpPort}/api/v1/health?mode=live`;
 
   const composeBase = ['compose', '--env-file', opts.envFile, '-f', opts.composeFile];
 
@@ -235,11 +248,15 @@ function runChecked(bin, args, options = {}) {
     env: options.env ?? process.env,
   });
   if (res.error) {
-    throw new Error(`Failed to execute ${bin}: ${res.error.message}`);
+    throw new Error(`Failed to execute ${bin}: ${redactSensitiveText(res.error.message)}`);
   }
   if (res.status !== 0) {
-    const stderr = typeof res.stderr === 'string' && res.stderr.trim() ? `\n${res.stderr.trim()}` : '';
-    throw new Error(`Command exited with code ${res.status}: ${bin} ${args.join(' ')}${stderr}`);
+    const safeArgs = args.map((a) => redactSensitiveText(a)).join(' ');
+    const stderr =
+      typeof res.stderr === 'string' && res.stderr.trim()
+        ? `\n${redactSensitiveText(res.stderr.trim())}`
+        : '';
+    throw new Error(`Command exited with code ${res.status}: ${bin} ${safeArgs}${stderr}`);
   }
   return res;
 }
@@ -388,9 +405,24 @@ async function runUpgrade(opts) {
   } else {
     streamBackupCompose(plan);
   }
-  const tocText = inspectDumpToc(opts, plan, plan.dumpPath);
+  let tocText;
+  try {
+    tocText = inspectDumpToc(opts, plan, plan.dumpPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(plan.dumpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
   const tocCheck = validateDumpToc(tocText);
   if (!tocCheck.ok) {
+    try {
+      fs.unlinkSync(plan.dumpPath);
+    } catch {
+      // ignore cleanup error
+    }
     throw new Error(
       `Pre-upgrade backup failed TOC verification (missing core tables: ${tocCheck.missing.join(', ')}). Aborting upgrade before touching DB.`,
     );
@@ -532,6 +564,7 @@ async function runRollback(opts) {
       'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;',
     ]);
     runChecked(pgRestoreBin, [
+      '--exit-on-error',
       '--schema=public',
       '--no-owner',
       '--no-privileges',
@@ -565,6 +598,7 @@ async function runRollback(opts) {
           '-T',
           'postgres',
           'pg_restore',
+          '--exit-on-error',
           '--schema=public',
           '--no-owner',
           '--no-privileges',
