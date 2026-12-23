@@ -4,7 +4,31 @@ All notable changes to **Cherry WMS** are documented in this file. This project 
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
+First production-ready open-source release of **Cherry WMS** covering both **Cross-Border 3PL** and **Self-Operated 1PL** warehouse operations, verified by 10 Z3 SMT formal invariants, 25 repository policy rules, 50 Jest unit/PBT suites, and real PostgreSQL concurrency integration CI.
+
 ### Added
+- **Progressive 3PL / 1PL Feature Switches (Milestone A.1):**
+  - Added database-persisted `SystemModuleConfig` with 3 module toggles (`billing`, `fbaTransit`, `returnsVas`), zero-row Approach A full-feature default, and `@RequireModule(...)` write guards across 19 controllers.
+  - Added first-login 2-choice setup card (**Cross-Border 3PL Full** vs. **Self-Operated 1PL Minimal**) and `/settings/modules` switchboard with 15 in-flight document blockers, automatic `SELF` internal owner binding, and `409 Conflict` delete/deactivate protection.
+- **Day-1 Onboarding Toolkit (Milestone A.2):**
+  - Added Locations CSV bulk import (dry-run preview, formula neutralization, partial-column conditional UPSERT, downloadable error CSV) and Opening Stock CSV bulk import (`Idempotency-Key` + `409` duplicate batch guard posting directly to the immutable `INBOUND` ledger).
+  - Added ISO-15417 Code128B vector barcode label generator (ZPL / 4×6 PDF / A4 PDF) and live 2-page Demo Test Barcode Sheet PDF.
+- **V4.6 High-Interaction Dual-Theme Dashboard:**
+  - Upgraded the Dashboard to live KPI hover scrubbing, magnetic Bar+Line throughput chart with mode-aware Top-4 breakdown (shippers in 3PL, carriers in 1PL), click-to-pin date cross-filtering, interactive 4×10 bin utilization waffle grid, and keyboard-navigable (`↑`/`↓`/`Enter`/`Esc`) lazy order preview while strictly preserving Cherry WMS dual-theme tokens (Light Deep Navy `#122E8A` / Dark Cherry Pink `#E6397C`).
+- **Bi-Directional Storefront & Signed Carrier Webhooks (Milestone B.1):**
+  - Implemented true idempotent order persistence for WooCommerce (`syncSdkChannelOrders`) with cursor-safety (`lastOrderSyncAt` advances only when `failedCount === 0`), HMAC-SHA256 inbound webhook (`POST /api/v1/connectors/woocommerce/webhooks/orders`), warehouse-isolated inventory pushback, and automatic tracking pushback on ship for both Shopify & WooCommerce.
+  - Implemented signed EasyPost tracking webhook (`POST /api/v1/connectors/easypost/webhooks/tracking`) and admin replay (`POST /api/v1/carriers/webhooks/easypost/replay`) with constant-time HMAC, mandatory ±15-minute timestamp window, deterministic SHA-256 fallback deduplication, `SIGNED`/`CANCELLED` terminal-state protection, and `SHIPPED → SIGNED` transition enforcement.
+- **NAS / Single-VPS Zero-Anxiety Self-Hosting (Milestone B.2):**
+  - Added `SKIP_SEED=true` / `--skip-seed` clean production bootstrap mode to `scripts/bootstrap-clean-db.mjs`.
+  - Added zero-dependency `scripts/init-env.mjs` generating `0600` `.env` files with 256-bit random `JWT_SECRET`, `JWT_REFRESH_SECRET`, `CREDENTIALS_ENCRYPTION_KEY`, DB password, and forced-change initial admin password without overwriting existing deployments.
+  - Added `scripts/safe-upgrade.mjs` providing streaming pre-upgrade `pg_dump`, TOC + SHA-256 verification, additive SQL migration execution, live health probe, password-redacted errors, and verified one-command `--exit-on-error` rollback (`rollback --backup ... --yes`).
+  - Added production-hardened `docker-compose.selfhost.yml` (bundled Postgres 16, fail-fast required secrets, persistent export & evidence volumes, `--profile backup` daily verified dumps) and `docs/runbooks/self-hosting-nas-vps.md`.
+- **Open-Source Public Launch Documentation & CI Drift Guards (Milestone C):**
+  - Added code-generated `docs/architecture/state-machines.md` (`scripts/gen-state-machines-doc.mjs`) covering the Order-Inventory-Billing architecture and all 31 Z3-verified state machines with CI `--check` drift guard.
+  - Added offline static OpenAPI 3.0 exporter (`wms-backend/scripts/export-openapi.ts`) producing deterministic `docs/api/openapi.json` and `docs/api/openapi.yaml` (457 endpoints) with CI `--check` drift guard.
+  - Overhauled `README.md` with real Light/Dark V4.6 Dashboard, S7 Hardware Packing Workbench, and 3PL Customer P&L screenshots, plus `docs/releases/v1.0.0.md` release notes.
 - **PRD-301 (Prepaid Pricing Hold & Strict FX Guard):**
   - Added `ON_HOLD_PRICING` to `OutboundOrderStatus` and `OUTBOUND_TRANSITIONS` (formally verified via Z3 SMT).
   - Refactored `estimateOrderFreeze()` to fail closed on missing weight, missing required rate cards, quote-on-request items, or missing cross-currency FX rates (eliminating silent 0-cost bypass and 1:1 FX passthrough).
@@ -42,6 +66,9 @@ All notable changes to **Cherry WMS** are documented in this file. This project 
   - Added browser-native WebSerial USB scale integration (`webSerialScale.ts`, supporting Toledo/Brecknell/Dymo/ASCII protocols with anti-cheat scale-weight locking) and WebRTC camera packing photo (WebP) / 10-second video clip (WebM) capture into S3 `EvidenceFile` (`PACK`), wired into both `PackPanel` and S7 `PackBySku` plus Customer Portal order packing evidence gallery.
 - **PRD-312 (LMS Lite & Customer Real Contribution P&L):**
   - Added `Warehouse.hourlyLaborRate` (default `22.00`), `GET /finance-ops/customer-pnl` (`Revenue - Carrier Cost - Packaging Cost - Labor Cost - Claims`, highlighting loss-making customers), and `GET /finance-ops/lms-leaderboard` (operator UPH / LPH productivity leaderboard) with Finance UI tabs.
+- **PRD-313 (Real PostgreSQL CI Integration, Connector SDK & Facade Decomposition):**
+  - Added real PostgreSQL `pg-integration` CI job testing schema parity, concurrent `allocate()` anti-oversell locks, and prepaid wallet balance conservation.
+  - Extracted `@cherry-wms/connector-sdk` (`packages/connector-sdk`) with SSRF-hardened HTTP client (`redirect: 'manual'`, private IPv4/IPv6 blocking) and built-in Shopify, WooCommerce, Amazon SP-API, TikTok Shop, Temu, Shippo, and EasyPost adapters.
 - **Open-Source Governance Kit:** Added `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CLA.md`, `CHANGELOG.md`, and GitHub Issue/PR templates.
 
 ## [0.2.0] - 2026-12-20

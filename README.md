@@ -1,38 +1,85 @@
 # Cherry WMS
 
-**Open-source Cross-Border 3PL Warehouse Management System with Multi-Tenant Customer Billing.**
+**Open-source Cross-Border 3PL & 1PL Warehouse Management System with an Auditable Inventory Ledger, Offline PWA PDA 2.0, Browser Hardware Workbench, and Multi-Tenant Customer Billing.**
 
-Cherry WMS is built for overseas fulfillment warehouses and third-party logistics (3PL) operators that manage multiple shipper clients, multi-warehouse inventory, end-to-end fulfillment, and rate-card-driven monthly billing (`wms-backend`: NestJS 11 + Prisma 7 + PostgreSQL; `wms-frontend`: React 19 + Vite 7 + Ant Design 5 + Tailwind 4).
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Stack](https://img.shields.io/badge/Stack-NestJS%2011%20%7C%20React%2019%20%7C%20PostgreSQL%2016-122E8A.svg)](#architecture--api-documentation)
+[![Formal Verification](https://img.shields.io/badge/Z3%20SMT-10%2F10%20Invariants%20%7C%2031%20State%20Machines-E6397C.svg)](docs/architecture/state-machines.md)
+[![OpenAPI 3.0](https://img.shields.io/badge/OpenAPI%203.0-457%20Endpoints-16A34A.svg)](docs/api/openapi.yaml)
 
----
-
-## Why Cherry WMS?
-
-Most open-source WMS projects stop at single-tenant stock tracking. Cherry WMS focuses on the **3PL operating loop**:
-
-- **Multi-Warehouse & Multi-Tenant (Shipper) Isolation**: Warehouse-scoped RBAC, tenant-isolated `ck_cust_*` OpenAPI keys & Outbox webhooks, immutable inventory transaction ledger, FIFO allocation with `FOR UPDATE` concurrency guards, and a self-service customer portal (orders, VAS requests, billing, payment notices).
-- **Full Fulfillment + Reverse Flow + VAS**: Receiving (with flexible over-receipt quarantine & auto-shortage claims) → Putaway → Wave / Offline PWA PDA 2.0 Picking (`IndexedDB` wave bundle cache, `Idempotency-Key` in-flight lock & FIFO outbox replay) → Multi-Parcel Packing → Order Interception (with best-effort carrier label void) → VAS Work Orders (FNSKU relabel, RMA refurbish, Kitting preserving `inboundDate` & `storageType`) → FBA LPN Pallets/Cartons (182.9 cm height check & daily rent snapshots) → RMA Returns with damaged photo evidence.
-- **Carrier & ERP Connectivity**: `CarrierAdapter` v2 with live REST adapters for **Shippo** & **EasyPost** (rate shopping, ZPL/PDF label purchase, BYOA freight exemption, void on intercept, AES-256-GCM encrypted tokens), standard Open ERP Gateway (`/api/v1/open/erp/*` + 1:N `ChannelSkuMapping` bundle explosion), and **Shopify** HMAC webhook ingest + automatic fulfillment tracking push on ship.
-- **Rate-Card-Driven 3PL Billing, Cost Reconciliation & Zone Skipping**: Tiered inbound/outbound handling (with `PER_KG`/`PER_ITEM` scaling & extra-pick), configurable DIM weight divisor & exemption ratio, `SELL`/`COST` dual-role rate cards, prepaid wallet hold gate (`ON_HOLD_FUNDS`), daily storage & LPN pallet snapshots, regional tax rules (CA GST/HST, AU/NZ GST, export 0%), **Carrier CSV Bill Auto-Reconciliation & Clawback Engine** (`/finance/carrier-reconcile`), and **Multi-Node Zone Skipping Simulator** (`/logistics/zone-simulator`).
+Cherry WMS runs both **multi-shipper cross-border 3PL fulfillment centers** (dual `SELL`/`COST` rate cards, prepaid wallet holds, daily storage snapshots, carrier bill clawback, and real customer P&L) and **lean self-operated 1PL warehouses** (progressive module switches that hide billing/FBA complexity with zero data loss).
 
 ---
 
-## 15-Minute Quick Start (Docker Compose)
+## Visual Tour
 
-> **Prerequisites**: Docker Engine & Docker Compose v2.
+### Dual-Theme Operations Dashboard (V4.6)
+
+Live KPI hover scrubbing, magnetic 7/30-day throughput combo chart with mode-aware Top-4 breakdown (by shipper in 3PL, by carrier in 1PL), click-to-pin date cross-filtering, interactive 4×10 bin occupancy waffle grid, and keyboard-navigable (`↑`/`↓`/`Enter`/`Esc`) order preview.
+
+| Light Mode (Deep Navy) | Dark Mode (Cherry Pink) |
+|---|---|
+| ![Cherry WMS Dashboard Light Mode](docs/assets/screenshots/dashboard-light.png) | ![Cherry WMS Dashboard Dark Mode](docs/assets/screenshots/dashboard-dark.png) |
+
+### Floor Hardware Workbench & 3PL Customer P&L
+
+| S7 Pack-by-SKU Station (WebSerial Scale + WebRTC Camera) | 3PL Customer Real Contribution P&L |
+|---|---|
+| ![Cherry WMS Pack by SKU Hardware Workbench](docs/assets/screenshots/fulfillment-packing.png) | ![Cherry WMS 3PL Customer Contribution P&L](docs/assets/screenshots/billing-pnl.png) |
+
+---
+
+## 3PL Full Suite vs. Lean 1PL Mode
+
+New deployments present a first-login setup card (and an admin switchboard at **Settings → Feature Modules**) backed by three database-persisted module toggles (`billing`, `fbaTransit`, `returnsVas`):
+
+| Mode | Active Modules | Best For |
+|---|---|---|
+| **Cross-Border 3PL (Default)** | Core WMS + **3PL Billing** + **FBA / Transit** + **Returns / VAS** | Overseas fulfillment warehouses managing multiple shipper clients, rate cards, prepaid wallets, and monthly billing. |
+| **Self-Operated 1PL** | Core WMS + **Returns / VAS** (`billing` & `fbaTransit` off) | D2C brands and single-owner warehouses wanting zero rate-card setup: automatically creates & binds an internal `SELF` owner, skips prepaid holds and storage billing jobs, and keeps all historical records read-only if toggled later. |
+
+Modules can only be disabled when zero in-flight documents exist in that domain, enforced server-side by `@RequireModule(...)`.
+
+---
+
+## Production Self-Hosting in 3 Commands (NAS / Single VPS)
+
+> **Prerequisites**: Docker Engine + Docker Compose v2, Node.js 20+ (for the zero-dependency setup & upgrade scripts), 2 vCPU / 4 GB RAM recommended.
 
 ```bash
 git clone https://github.com/Byakk1/almost-a-wms-in-progress.git cherry-wms
 cd cherry-wms
+
+# 1. Generate chmod-600 .env with random 256-bit JWT/AES keys, DB password,
+#    one-time initial SUPER_ADMIN password, and SKIP_SEED=true (clean production DB)
+node scripts/init-env.mjs --admin-email ops@yourwarehouse.com --timezone America/Toronto
+
+# 2. Launch bundled PostgreSQL 16, clean DB init, backend, frontend & daily pg_dump backups
+docker compose -f docker-compose.selfhost.yml --profile backup up -d --build
+
+# 3. Future upgrades: auto pre-upgrade pg_dump + TOC/SHA-256 check + SQL migrations + health probe
+git pull --ff-only && node scripts/safe-upgrade.mjs upgrade
+```
+
+If an upgrade ever fails, roll back to the exact verified pre-upgrade database state in one command:
+
+```bash
+node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/pre-upgrade-YYYYMMDD-HHMMSS.dump --yes
+```
+
+Full NAS / VPS reverse-proxy recipes (Caddy, Cloudflare Tunnel, Synology DSM): **[docs/runbooks/self-hosting-nas-vps.md](docs/runbooks/self-hosting-nas-vps.md)**.
+
+---
+
+## Local 15-Minute Evaluation (With Demo Data)
+
+Want to click through pre-seeded warehouses (`WH-CA-TOR`..`WH-NZ-AKL`), sample customers (`CUST001`, `CUST002`), bins (`A-01-01`..`B-01-02`), and synthetic demo rate cards on `localhost`?
+
+```bash
 docker compose up --build
 ```
 
-What this single command does automatically:
-1. Starts PostgreSQL 16 (`postgres`).
-2. Initializes the schema, baseline dictionaries, sample multi-region warehouses (`WH-CA-TOR`, `WH-CA-VAN`, `WH-AU-MEL`, `WH-AU-SYD`, `WH-NZ-AKL`), sample customers (`CUST001`, `CUST002`), SKUs (`SKU-ALPHA-001`, `SKU-BETA-001`), sample bins (`A-01-01`..`B-01-02`), and synthetic demo rate cards (`DemoExpress` + standard fulfillment/storage cards).
-3. Starts the NestJS API on `http://127.0.0.1:3001/api/v1` (Swagger at `http://127.0.0.1:3001/api/docs`) and the React web app on **`http://localhost:8080`**.
-
-### Local Demo Login
+Open **`http://localhost:8080`** (Swagger UI at `http://127.0.0.1:3001/api/docs`):
 
 | Field | Value |
 |---|---|
@@ -40,80 +87,92 @@ What this single command does automatically:
 | Email | `admin@cherry-wms.local` |
 | Password | `CherryDemo123!` |
 
-> **Security notice**: The default credentials and JWT secrets in `docker-compose.yml` are strictly for local evaluation on `127.0.0.1`. For production NAS / single-VPS self-hosting (with auto-generated 256-bit secrets, `SKIP_SEED=true` clean database, and one-command safe upgrades/rollback), use `docker-compose.selfhost.yml` and see [docs/runbooks/self-hosting-nas-vps.md](docs/runbooks/self-hosting-nas-vps.md). For external managed PostgreSQL, see `docker-compose.prod.yml` and [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md).
+> **Security notice**: The defaults in `docker-compose.yml` are strictly for loopback evaluation on `127.0.0.1`. For any persistent or internet-facing installation, use `docker-compose.selfhost.yml` (bundled Postgres) or `docker-compose.prod.yml` (external managed Postgres — see [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md)).
+
+### Day-1 Go-Live Walkthrough
+
+1. **Onboarding Toolkit**: Bulk-import real bins via **Locations CSV** (with Dry-Run preview & downloadable error CSV), load initial stock via **Opening Stock CSV** (idempotent `INBOUND` ledger postings), and print ISO-15417 **Code128B** bin/SKU labels (ZPL / 4×6 / A4 PDF) or the 2-page Demo Test Barcode Sheet.
+2. **Inbound → Putaway**: Create an ASN receiving order (supporting container devanning `20GP`/`40HQ`/`45HQ`, over-receipt quarantine, and discrepancy claims) → put away using zone/consolidate/direct-to-pick strategies.
+3. **Outbound → Hardware Pack → Ship**: Create or ingest an order → FIFO/FEFO `FOR UPDATE` allocation → Wave / Offline PWA PDA 2.0 picking → S7 Pack-by-SKU with WebSerial USB scale weight-lock, WebRTC photo/video evidence, and Auto-Print → Ship (automatic tracking pushback to Shopify/WooCommerce).
+4. **3PL Billing & P&L** *(3PL mode)*: Generate monthly bills in **Finance → Generate Bills** (Metric or Imperial `lb`/`oz`/`cuft`, tiered handling, freight, fuel/ODA surcharges, daily storage & LPN pallet rent, regional tax, EN/ZH commercial PDF & XLSX invoices) → reconcile carrier CSV invoices & inspect **Customer Real Contribution P&L**.
 
 ---
 
-## End-to-End Walkthrough (Receiving → Putaway → Outbound → Billing)
+## Core Capabilities
 
-Once logged in on `http://localhost:8080`, you can verify the complete 3PL cycle in ~5 minutes using the pre-seeded demo data:
+- **Immutable Multi-Warehouse Inventory Ledger**: Warehouse-scoped RBAC across 6 roles, scoped `(customerId, sku)` / `(warehouseId, code)` / `(customerId, productId, serialNo)` uniqueness, `FOR UPDATE` concurrent allocation guards, PostgreSQL `CHECK` constraints, append-only `InventoryTransaction` triggers, and **31 Z3-verified state machines**.
+- **Full Fulfillment, Reverse Flow & VAS**: ASN receiving & discrepancies, directed putaway, empty pick-bin replenishment with atomic `frozenQty` reservation, scheduled timezone-aware wave templates, order interception (with best-effort carrier label void), RMA returns with damage photo evidence, FBA LPN pallets/cartons, and VAS work orders (relabel, kit, refurbish).
+- **Offline PWA PDA 2.0 & Zero-Client Hardware Workbench**: IndexedDB wave cache & `Idempotency-Key` FIFO outbox supporting **offline wave picking, dock receiving, and blind cycle counts** (hiding book qty); browser-native **WebSerial USB scales** (Toledo/Brecknell/Dymo/ASCII + anti-cheat weight lock) and **WebRTC camera** packing photo/10s WebM evidence capture into S3/local storage.
+- **Storefront, ERP & Carrier Connectivity**:
+  - **Shopify & WooCommerce**: Bi-directional order persistence with cursor-safe incremental polling, HMAC-SHA256 inbound webhooks, 1:N bundle SKU explosion (`ChannelSkuMapping`), warehouse-isolated inventory push, and automatic fulfillment tracking push on ship.
+  - **OpenERP Gateway & Connector SDK**: Tenant-scoped `ck_cust_*` OpenAPI endpoints (`/api/v1/open/erp/*`, semi-managed platform labels) plus extensible `@cherry-wms/connector-sdk` (`packages/connector-sdk`).
+  - **Carriers**: Live **Shippo** & **EasyPost** adapters (AES-256-GCM encrypted tokens), **Multi-Account Auto Rate-Shopping** (hazmat/SLA filtering & margin ranking), BYOA freight exemption, **EasyPost signed tracking webhook** (replay window + deterministic dedup + terminal-state guard + `SHIPPED → SIGNED`), and **Multi-Node Zone Skipping Simulator**.
+- **Rate-Card-Driven 3PL Billing & Finance**: Dual `SELL`/`COST` rate cards, Metric & Imperial (`PER_LB`, `PER_OZ`, `PER_CUFT_DAY`) billing, prepaid wallet & strict pricing hold gates (`ON_HOLD_FUNDS`, `ON_HOLD_PRICING`), unpriced blocker & Finance-only waiver, daily storage snapshots with gap alerting, carrier CSV bill clawback reconciliation, **Customer Contribution P&L**, **LMS Lite** UPH/LPH leaderboard, and self-service **Customer Portal**.
 
-1. **Receiving**: Go to **Inbound & Stock → Receiving Orders** → create a receipt for warehouse `WH-CA-TOR`, customer `CUST001`, SKU `SKU-ALPHA-001`, qty `10` → scan/receive all 10 units and complete receiving.
-2. **Putaway**: Go to **Inbound & Stock → Putaway Orders** → put away the generated task to recommended bin `A-01-01` (or scan the task number in **Workspace → PDA Scan Center**). Verify stock appears in **Inventory Stock** and **Stock Ledger**.
-3. **Outbound Fulfillment**: Go to **Customers & Orders → Order Center** → create an outbound order for `WH-CA-TOR`, `CUST001`, SKU `SKU-ALPHA-001`, qty `2`, destination postcode `M5V 1E3`, carrier `DemoExpress`, tracking no `DEMO-TRK-001` → **Allocate** → **Start Picking / Pick / Complete Picking** → **Start Packing / Pack / Complete Packing** (enter actual weight e.g. `0.8` kg) → **Ship**.
-4. **3PL Billing**: Go to **Finance → Generate Bills** → select customer `CUST001` and the current month (`YYYY-MM`) → generate the bill. You will see itemized **Inbound Handling**, **Outbound Handling**, **DemoExpress Freight**, and **Tax** calculated from the synthetic demo rate cards.
+---
+
+## Architecture & API Documentation
+
+| Resource | Description |
+|---|---|
+| [Architecture & 31 State Machines](docs/architecture/state-machines.md) | Code-generated Order-Inventory-Billing Mermaid flowchart and all 31 Z3-verified `stateDiagram-v2` diagrams (CI drift-checked). |
+| [OpenAPI 3.0 Spec (JSON)](docs/api/openapi.json) / [YAML](docs/api/openapi.yaml) | Static OpenAPI 3.0 export covering all 457 live API endpoints (CI drift-checked). |
+| [NAS / Single-VPS Self-Hosting Guide](docs/runbooks/self-hosting-nas-vps.md) | 5-minute production setup, Caddy / Cloudflare Tunnel / Synology reverse proxy, and verified upgrade/rollback runbook. |
+| [Cloud Deployment Guide](docs/runbooks/cloud-deploy.md) | External managed PostgreSQL deployment using `docker-compose.prod.yml`. |
+| [Backup & Restore Runbook](docs/runbooks/backup-and-restore.md) | Logical `pg_dump` / `pg_restore`, TOC validation, and storage snapshot gap monitoring. |
+| [Warehouse Floor SOP](docs/operations/pilot-sop-and-ownership.md) | Role ownership and floor operating procedures template. |
 
 ---
 
 ## Local Development (Without Docker)
 
 ```bash
-# 1. Copy environment template and configure DATABASE_URL, JWT_SECRET, JWT_REFRESH_SECRET,
-#    CREDENTIALS_ENCRYPTION_KEY (required for live Shippo/EasyPost/Shopify credentials),
-#    BOOTSTRAP_ADMIN_EMAIL, and BOOTSTRAP_ADMIN_PASSWORD
+# 1. Configure backend environment (or generate via: node scripts/init-env.mjs --out wms-backend/.env --db-host 127.0.0.1)
 cp wms-backend/.env.example wms-backend/.env
 
-# 2. Install dependencies and generate Prisma client
+# 2. Install backend dependencies and generate Prisma client
 cd wms-backend && npm install && npx prisma generate
 
-# 3. Bootstrap an empty PostgreSQL database (add --with-demo for sample bins & demo rate cards)
+# 3. Bootstrap an empty PostgreSQL database (pass --skip-seed for clean prod, or --with-demo for sample data)
 cd ..
 node scripts/bootstrap-clean-db.mjs --url "$DATABASE_URL" --allow-prod --with-demo
 
-# 4. Run backend (http://127.0.0.1:3001/api/v1)
+# 4. Run backend (http://127.0.0.1:3001/api/v1) and frontend (http://127.0.0.1:5173)
 cd wms-backend && npm run start:dev
-
-# 5. Run frontend (http://127.0.0.1:5173)
 cd wms-frontend && npm install && npm run dev
 ```
 
 ---
 
-## Who This Is For / Not For
+## Who This Is For / Scope Boundaries
 
 **Good fit**
-- Small-to-midsize cross-border / overseas 3PL warehouses needing multi-shipper inventory + monthly billing in one self-hosted stack.
-- Engineering teams looking for an auditable TypeScript/NestJS/PostgreSQL WMS codebase with explicit state machines and inventory-ledger invariants.
+- Cross-border / overseas 3PL warehouses needing multi-shipper inventory control, rate-card billing, carrier reconciliation, and customer P&L in one auditable self-hosted stack.
+- Self-operated 1PL e-commerce warehouses (Shopify / WooCommerce) wanting a clean, zero-subscription NAS/VPS WMS with offline PWA PDA, USB scale, and packing camera support.
+- Engineering teams seeking a strictly typed TypeScript/NestJS/PostgreSQL codebase with formal Z3 invariants, additive SQL migration ledger, and real-Postgres CI concurrency tests.
 
-**Not a good fit (or out of scope)**
-- Hardware-coupled floor automation out of the box (USB/WebSerial scales, DWS dimensioning machines, real PLC/AGV fleets, CCTV packing video capture, or native Android RF APKs).
-- Turnkey marketplace/ERP partner certifications or pre-negotiated carrier discount accounts (Shippo, EasyPost, and Shopify REST adapters are bundled, but operators supply their own API keys, merchant tokens, and carrier contracts).
-
-## Known Limitations
-
-- **Schema evolution uses additive idempotent SQL** (`wms-backend/prisma/sql/`) rather than `prisma migrate dev` to protect self-hosted PostgreSQL deployments without managed PITR. Always run `scripts/bootstrap-clean-db.mjs` for clean installs, or replay `p0_1_*.sql` through `p2_2_*.sql` when upgrading existing databases.
-- **Storage billing** relies on daily snapshots (`scripts/take-storage-snapshot.ts` via cron/Task Scheduler, or `SNAPSHOT_JOB=on` in single-instance mode) for both piece-level `Inventory` and FBA `LpnContainer` pallets/cartons.
-- **Offline PWA PDA 2.0** currently covers wave-based picking offline replay (`IndexedDB` + `Idempotency-Key`); receiving, blind cycle count, and return QC remain online flows.
-- **External carrier/ERP sandboxes**: Shippo/EasyPost REST adapters and Shopify HMAC webhook/fulfillment sync are production-structured but require your own live/sandbox credentials (`CREDENTIALS_ENCRYPTION_KEY` must be ≥ 32 chars).
-- **WCS / Enterprise Licensing**: WCS remains an abstract `EquipmentTask` table; the repository ships under **AGPL-3.0-only** without commercial plugins or CLA dual-licensing.
+**Out of scope**
+- Physical PLC / sorter / AGV fleet control (WCS is exposed as an abstract `EquipmentTask` state machine for external integration).
+- Native Android/iOS RF scanner binaries (floor scanning is delivered as an offline-capable PWA in mobile/desktop browsers).
+- Pre-negotiated carrier discount accounts or turnkey marketplace partner certifications (operators supply their own Shippo/EasyPost/Shopify/WooCommerce API credentials).
 
 ---
 
 ## Verification & Quality Gates
 
+Every push to `main` is verified in GitHub Actions (`.github/workflows/ci.yml`):
+
 ```bash
-node scripts/check-repo-policy.mjs          # Architecture, security, RBAC & public-repo hygiene guards
-cd wms-backend && npx tsc --noEmit && npm test
-cd wms-frontend && npm run build
+node scripts/check-repo-policy.mjs                          # 25/25 architecture, RBAC, i18n & security guards
+node scripts/gen-state-machines-doc.mjs --check             # 31/31 state machine Mermaid doc sync guard
+python scripts/formal-verify-invariants.py                  # 10/10 Z3 SMT mathematical invariant proofs
+cd wms-backend && npm run docs:openapi:check                # 457-path OpenAPI 3.0 JSON/YAML sync guard
+cd wms-backend && npx tsc --noEmit && npm test              # 50 unit & regression suites + fast-check PBT
+cd wms-backend && npm run test:integration                  # Real PostgreSQL concurrency & billing ledger suite
+cd wms-frontend && npm run build                            # Production React 19 + Vite 7 bundle check
 ```
 
-## Operational Docs
+## Contributing & License
 
-- NAS / Single-VPS self-hosting & safe upgrades: [docs/runbooks/self-hosting-nas-vps.md](docs/runbooks/self-hosting-nas-vps.md)
-- Cloud deployment guide (external PostgreSQL): [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md)
-- Database backup & restore runbook: [docs/runbooks/backup-and-restore.md](docs/runbooks/backup-and-restore.md)
-- Warehouse floor SOP template: [docs/operations/pilot-sop-and-ownership.md](docs/operations/pilot-sop-and-ownership.md)
-
-## License
-
-Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)** — see [LICENSE](LICENSE).
+- Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
+- Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE).
