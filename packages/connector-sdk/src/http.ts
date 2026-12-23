@@ -19,17 +19,32 @@ function isPrivateIpv4(ip: string): boolean {
 
 function isPrivateIpv6(ip: string): boolean {
   const lower = ip.toLowerCase();
-  return (
+  if (
     lower === '::1' ||
     lower === '::' ||
     lower.startsWith('fc') ||
     lower.startsWith('fd') ||
-    lower.startsWith('fe80') ||
-    lower.startsWith('::ffff:127.') ||
-    lower.startsWith('::ffff:10.') ||
-    lower.startsWith('::ffff:192.168.') ||
-    lower.startsWith('::ffff:169.254.')
-  );
+    /^fe[89ab][0-9a-f]:/.test(lower)
+  ) {
+    return true;
+  }
+  // IPv4-mapped IPv6 in dotted form (e.g. ::ffff:172.16.0.1)
+  if (lower.startsWith('::ffff:')) {
+    const tail = lower.slice('::ffff:'.length);
+    if (net.isIP(tail) === 4) {
+      return isPrivateIpv4(tail);
+    }
+    // IPv4-mapped IPv6 in hex form (e.g. ::ffff:ac10:0001 -> 172.16.0.1)
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIpv4(dotted);
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -106,8 +121,13 @@ export async function fetchJsonWithTimeout<T = any>(
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
   const res = await fetch(safe.toString(), {
     ...init,
+    // Disallow automatic redirect following so a malicious 302 Location cannot bypass SSRF checks.
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
+  }
   const text = await res.text();
   let data: any = null;
   try {

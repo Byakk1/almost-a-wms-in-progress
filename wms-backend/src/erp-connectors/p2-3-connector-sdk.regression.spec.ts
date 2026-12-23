@@ -1,11 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Test } from '@nestjs/testing';
 import { createCarrierAdapter } from '../carriers/carrier-adapter';
 import { CarriersService } from '../carriers/carriers.service';
-import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
+import { ErpConnectorsService } from './erp-connectors.service';
 import { encryptSecret } from '../common/crypto-box';
+import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
+import { OutboundPricingService } from '../outbound-orders/outbound-pricing.service';
+import { OutboundPackingService } from '../outbound-orders/outbound-packing.service';
+import { OutboundLabelsBatchesService } from '../outbound-orders/outbound-labels-batches.service';
+import { OutboundExceptionsService } from '../outbound-orders/outbound-exceptions.service';
+import { BillsService } from '../bills/bills.service';
+import { BillsQuoteHelper } from '../bills/bills-quote.helper';
+import { BillsChargeEngineService } from '../bills/bills-charge-engine.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { OperationLogService } from '../common/operation-log.service';
+import { InventoryTransactionService } from '../common/inventory-transaction.service';
+import { RateCardsService } from '../rate-cards/rate-cards.service';
 
-describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', () => {
+describe('PRD-313: Standard Connector SDK, SSRF Guards & Facade DI Regressions', () => {
   const prevKey = process.env.CREDENTIALS_ENCRYPTION_KEY;
   beforeAll(() => {
     process.env.CREDENTIALS_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -15,29 +28,29 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
     else process.env.CREDENTIALS_ENCRYPTION_KEY = prevKey;
   });
 
-  it('maintains 100% file-for-file parity between packages/connector-sdk/src and wms-backend/src/connector-sdk', () => {
+  it('maintains 100% file-for-file parity between packages/connector-sdk/src and wms-backend/src/connector-sdk with zero stray files', () => {
     const pkgSrc = path.resolve(__dirname, '../../../packages/connector-sdk/src');
-    const backendSrc = path.resolve(__dirname, '.');
+    const backendSrc = path.resolve(__dirname, '../connector-sdk');
     if (!fs.existsSync(pkgSrc)) {
       // Skip only when running outside monorepo root (e.g. isolated Docker image build)
       return;
     }
 
-    const walkTs = (dir: string, rel = ''): string[] => {
+    const walkFiles = (dir: string, rel = ''): string[] => {
       const files: string[] = [];
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
-          files.push(...walkTs(path.join(dir, entry.name), nextRel));
-        } else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) {
+          files.push(...walkFiles(path.join(dir, entry.name), nextRel));
+        } else {
           files.push(nextRel);
         }
       }
       return files.sort();
     };
 
-    const pkgFiles = walkTs(pkgSrc);
-    const backendFiles = walkTs(backendSrc);
+    const pkgFiles = walkFiles(pkgSrc);
+    const backendFiles = walkFiles(backendSrc);
     expect(backendFiles).toEqual(pkgFiles);
 
     for (const rel of pkgFiles) {
@@ -45,6 +58,35 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
       const b = fs.readFileSync(path.join(backendSrc, rel), 'utf8').replace(/\r\n/g, '\n');
       expect(b).toBe(a);
     }
+  });
+
+  it('assembles OutboundOrdersService and BillsService facade sub-service graphs cleanly via NestJS DI', async () => {
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        { provide: PrismaService, useValue: {} },
+        { provide: OperationLogService, useValue: { log: jest.fn() } },
+        { provide: InventoryTransactionService, useValue: { record: jest.fn() } },
+        { provide: RateCardsService, useValue: { quote: jest.fn() } },
+        OutboundPricingService,
+        OutboundPackingService,
+        OutboundLabelsBatchesService,
+        OutboundExceptionsService,
+        OutboundOrdersService,
+        BillsQuoteHelper,
+        BillsChargeEngineService,
+        BillsService,
+      ],
+    }).compile();
+
+    expect(moduleRef.get(OutboundOrdersService)).toBeInstanceOf(OutboundOrdersService);
+    expect(moduleRef.get(OutboundPricingService)).toBeInstanceOf(OutboundPricingService);
+    expect(moduleRef.get(OutboundPackingService)).toBeInstanceOf(OutboundPackingService);
+    expect(moduleRef.get(OutboundLabelsBatchesService)).toBeInstanceOf(OutboundLabelsBatchesService);
+    expect(moduleRef.get(OutboundExceptionsService)).toBeInstanceOf(OutboundExceptionsService);
+    expect(moduleRef.get(BillsService)).toBeInstanceOf(BillsService);
+    expect(moduleRef.get(BillsQuoteHelper)).toBeInstanceOf(BillsQuoteHelper);
+    expect(moduleRef.get(BillsChargeEngineService)).toBeInstanceOf(BillsChargeEngineService);
+    await moduleRef.close();
   });
 
   it('dispatches UNIUNI, GOFO, AUSTRALIA_POST, and ROYAL_MAIL through createCarrierAdapter() and multi-currency autoRateShop()', async () => {
@@ -66,7 +108,6 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
       expect(voided.refunded).toBe(true);
     }
 
-    // Verify CarriersService.listSdkCarrierCatalog & multi-currency autoRateShop across UniUni (USD) + Royal Mail (GBP)
     const prisma: any = {
       outboundOrder: {
         findUnique: jest.fn(async () => ({
@@ -134,18 +175,19 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
     );
 
     const catalog = carriersSvc.listSdkCarrierCatalog();
-    expect(catalog.carriers.map((c) => c.id)).toEqual(expect.arrayContaining(['UNIUNI', 'GOFO', 'AUSTRALIA_POST', 'ROYAL_MAIL']));
+    expect(catalog.carriers.map((c) => c.id)).toEqual(
+      expect.arrayContaining(['UNIUNI', 'GOFO', 'AUSTRALIA_POST', 'ROYAL_MAIL']),
+    );
 
     const shop = await carriersSvc.autoRateShop('ord-sdk-1', {});
     expect(shop.eligibleQuotes.some((q) => q.adapter === 'UNIUNI')).toBe(true);
     expect(shop.eligibleQuotes.some((q) => q.adapter === 'ROYAL_MAIL')).toBe(true);
-    // Strict ascending order by FX-normalized USD cost
     for (let i = 1; i < shop.eligibleQuotes.length; i += 1) {
       expect(shop.eligibleQuotes[i].normalizedCost).toBeGreaterThanOrEqual(shop.eligibleQuotes[i - 1].normalizedCost);
     }
   });
 
-  it('exposes SDK channel catalog, connection test, and order + FBA inbound sync in ErpConnectorsService', async () => {
+  it('pulls SDK channel orders in previewOnly mode without advancing lastOrderSyncAt cursor', async () => {
     const apps: Record<string, any> = {
       'app-amz': {
         id: 'app-amz',
@@ -165,10 +207,11 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
       },
     };
 
+    const appUpdate = jest.fn(async ({ where, data }: any) => ({ ...apps[where.id], ...data }));
     const prisma: any = {
       erpIntegrationApp: {
         findUnique: jest.fn(async ({ where }: any) => apps[where.id] ?? null),
-        update: jest.fn(async ({ where, data }: any) => ({ ...apps[where.id], ...data })),
+        update: appUpdate,
       },
     };
     const opLog: any = { log: jest.fn(async () => undefined) };
@@ -185,11 +228,20 @@ describe('PRD-313: Standard Connector SDK & Backend Integration Regressions', ()
 
     const amzSync: any = await svc.pullOrdersForApp('app-amz', { sub: 'admin-1' });
     expect(amzSync.channelId).toBe('AMAZON_SP_API');
+    expect(amzSync.previewOnly).toBe(true);
+    expect(amzSync.cursorAdvanced).toBe(false);
     expect(amzSync.pulledCount).toBeGreaterThanOrEqual(1);
     expect(amzSync.fbaInboundPlans.length).toBeGreaterThanOrEqual(1);
+    // Crucial P1 guard: lastOrderSyncAt MUST NOT be written during preview-only sync
+    expect(appUpdate).toHaveBeenCalledWith({
+      where: { id: 'app-amz' },
+      data: { lastError: null },
+    });
 
     const temuSync: any = await svc.pullOrdersForApp('app-temu', { sub: 'admin-1' });
     expect(temuSync.channelId).toBe('TEMU');
+    expect(temuSync.previewOnly).toBe(true);
+    expect(temuSync.cursorAdvanced).toBe(false);
     expect(temuSync.pulledCount).toBeGreaterThanOrEqual(1);
   });
 });

@@ -4,6 +4,7 @@ import { createHmac } from 'node:crypto';
 import {
   assertSafeExternalUrl,
   createDefaultConnectorRegistry,
+  fetchJsonWithTimeout,
 } from '../dist/index.js';
 
 const registry = createDefaultConnectorRegistry();
@@ -15,14 +16,38 @@ test('registry exposes 4 channel connectors and 4 regional carrier connectors', 
   assert.deepEqual(carriers, ['AUSTRALIA_POST', 'GOFO', 'ROYAL_MAIL', 'UNIUNI']);
 });
 
-test('assertSafeExternalUrl blocks http, localhost, metadata IP, RFC1918, and disallowed domains', () => {
+test('assertSafeExternalUrl blocks http, localhost, metadata IP, RFC1918, IPv6-mapped RFC1918, and disallowed domains', () => {
   assert.throws(() => assertSafeExternalUrl('http://api.uniuni.com/v1'), /https/i);
   assert.throws(() => assertSafeExternalUrl('https://localhost:3001/admin'), /blocked/i);
   assert.throws(() => assertSafeExternalUrl('https://169.254.169.254/latest/meta-data'), /private IPv4/i);
   assert.throws(() => assertSafeExternalUrl('https://10.0.0.5/internal'), /private IPv4/i);
+  assert.throws(() => assertSafeExternalUrl('https://[::ffff:172.16.0.1]/internal'), /private IPv6/i);
+  assert.throws(() => assertSafeExternalUrl('https://[::ffff:172.31.255.254]/internal'), /private IPv6/i);
+  assert.throws(() => assertSafeExternalUrl('https://[::ffff:169.254.169.254]/latest'), /private IPv6/i);
   assert.throws(() => assertSafeExternalUrl('https://evil.example.com/steal', ['uniuni.com']), /allowed domains/i);
   const ok = assertSafeExternalUrl('https://api.uniuni.com/v1/rates', ['uniuni.com']);
   assert.equal(ok.hostname, 'api.uniuni.com');
+});
+
+test('fetchJsonWithTimeout enforces redirect: manual and rejects 3xx SSRF redirects', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedInit = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedInit = init;
+    return new Response('', {
+      status: 302,
+      headers: { Location: 'http://169.254.169.254/latest/meta-data/' },
+    });
+  };
+  try {
+    await assert.rejects(
+      () => fetchJsonWithTimeout('https://api.uniuni.com/v1/rates', { method: 'GET' }, 5000, ['uniuni.com']),
+      /redirect blocked/i,
+    );
+    assert.equal(capturedInit?.redirect, 'manual');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('all channel connectors run testConnection, pullOrders, pushFulfillment, pushInventory in sandbox mode', async () => {

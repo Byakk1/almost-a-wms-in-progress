@@ -201,10 +201,12 @@ const IntegrationsPage: React.FC = () => {
     const d = res?.data;
     if (d?.channelId) {
       const fbaCount = Array.isArray(d.fbaInboundPlans) ? d.fbaInboundPlans.length : 0;
+      const previewNoteEn = d.previewOnly ? ' (preview only — cursor unchanged)' : '';
+      const previewNoteZh = d.previewOnly ? '（预览拉取，游标未推进）' : '';
       message.success(
         tr(
-          `SDK (${d.channelId}) synced ${d.pulledCount ?? 0} order(s)${fbaCount > 0 ? ` + ${fbaCount} FBA inbound plan(s)` : ''}`,
-          `SDK（${d.channelId}）同步完成：拉取 ${d.pulledCount ?? 0} 单${fbaCount > 0 ? `，FBA 头程计划 ${fbaCount} 份` : ''}`,
+          `SDK (${d.channelId}) fetched ${d.pulledCount ?? 0} order(s)${fbaCount > 0 ? ` + ${fbaCount} FBA inbound plan(s)` : ''}${previewNoteEn}`,
+          `SDK（${d.channelId}）拉取 ${d.pulledCount ?? 0} 单${fbaCount > 0 ? `，FBA 头程计划 ${fbaCount} 份` : ''}${previewNoteZh}`,
         ),
       );
     } else {

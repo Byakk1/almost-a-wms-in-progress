@@ -1667,22 +1667,27 @@ export class ErpConnectorsService {
         ? await connector.pullFbaInboundPlans(cfg)
         : [];
 
+      // Do NOT advance lastOrderSyncAt here because SDK preview pulls do not yet persist
+      // OutboundOrder / ReceivingOrder rows — advancing the cursor would skip unpersisted orders
+      // on the next incremental pull. Only clear lastError after a healthy fetch.
       await this.prisma.erpIntegrationApp.update({
         where: { id: app.id },
-        data: { lastOrderSyncAt: new Date(), lastError: null },
+        data: { lastError: null },
       });
 
       await this.opLog.log({
         entityType: 'ERP_INTEGRATION_APP',
         entityId: app.id,
-        action: 'SDK_CHANNEL_SYNC',
+        action: 'SDK_CHANNEL_SYNC_PREVIEW',
         afterData: {
           platform: app.platform,
           channelId,
           pulledOrders: orders.length,
           fbaInboundPlans: fbaInboundPlans.length,
+          previewOnly: true,
+          cursorAdvanced: false,
         },
-        description: `Connector SDK 同步 ${app.platform}（${app.shopDomainOrAppId}）：拉取 ${orders.length} 单，FBA 头程计划 ${fbaInboundPlans.length} 份`,
+        description: `Connector SDK 预览拉取 ${app.platform}（${app.shopDomainOrAppId}）：拉取 ${orders.length} 单，FBA 头程计划 ${fbaInboundPlans.length} 份（未落库，游标未推进）`,
         operatorId: actor?.sub,
       });
 
@@ -1690,6 +1695,8 @@ export class ErpConnectorsService {
         appId: app.id,
         platform: app.platform,
         channelId,
+        previewOnly: true,
+        cursorAdvanced: false,
         pulledCount: orders.length,
         orders,
         fbaInboundPlans,
