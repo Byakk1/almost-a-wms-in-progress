@@ -1701,6 +1701,11 @@ const OutboundList: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <Tag color="geekblue">{tr('Multi-Account Auto Rate-Shop', '多账号+底价卡智能比价')}</Tag>
                 <span>{tr('Accounts Queried', '并发询价账号')}: {rateShopResult.accountsQueried}</span>
+                {rateShopResult.comparisonCurrency && (
+                  <Tag color="cyan" className="v4-mono">
+                    {tr('Ranked in', '折算比价币种')}: {rateShopResult.comparisonCurrency}
+                  </Tag>
+                )}
                 {rateShopResult.hasBatteryOrHazmat && (
                   <Tag color="red">{tr('Battery / Hazmat — Air Filtered', '含电池/敏感品 · 已自动过滤空运')}</Tag>
                 )}
@@ -1750,6 +1755,11 @@ const OutboundList: React.FC = () => {
                   render: (_: unknown, q: any) => (
                     <div className="v4-mono text-[12px]">
                       <div className="font-semibold">{Number(q.landedCost).toFixed(2)} {q.currency}</div>
+                      {q.comparisonCurrency && q.currency !== q.comparisonCurrency && q.normalizedCost != null && (
+                        <div className="text-[11px] text-v4-primary">
+                          ≈ {Number(q.normalizedCost).toFixed(2)} {q.comparisonCurrency}
+                        </div>
+                      )}
                       <div className="text-[11px] text-v4-muted">
                         {q.ownerType === 'CUSTOMER'
                           ? tr('BYOA ($0 freight)', '自有账号(免运费)')
@@ -1777,6 +1787,12 @@ const OutboundList: React.FC = () => {
                 },
               ]}
             />
+            {(rateShopResult.fxWarnings ?? []).length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800">
+                {tr('FX Notice: ', '汇率提示：')}
+                {rateShopResult.fxWarnings.join(' · ')}
+              </div>
+            )}
             {(rateShopResult.excludedQuotes ?? []).length > 0 && (
               <div className="rounded-lg border border-v4-border bg-v4-elevated px-3 py-2 text-[11.5px] text-v4-muted">
                 {tr(

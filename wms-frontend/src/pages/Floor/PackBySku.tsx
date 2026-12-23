@@ -164,8 +164,13 @@ const PackBySkuStation: React.FC = () => {
         ...(weightOverride && weightOverride > 0 ? { weightKg: weightOverride } : {}),
       });
       const data = res?.data;
+      const packedWarehouseId = data?.warehouseId ?? data?.order?.warehouseId ?? (queue[0] as any)?.warehouseId ?? null;
       playScanTone('ok');
-      await hwRef.current?.capturePhotoIfReady();
+      await hwRef.current?.capturePhotoIfReady({
+        warehouseId: packedWarehouseId,
+        orderId: data.orderId,
+        orderNo: data.orderNo,
+      });
       let printInfo: { printStatus?: string; zplPayload?: string } = {};
       if (autoPrint && data?.orderId) {
         printInfo = await triggerLabelPrint(data.orderId, data.orderNo, false);
@@ -173,7 +178,7 @@ const PackBySkuStation: React.FC = () => {
       setLastPacked({
         orderId: data.orderId,
         orderNo: data.orderNo,
-        warehouseId: data.warehouseId ?? (queue[0] as any)?.warehouseId ?? null,
+        warehouseId: packedWarehouseId,
         sku: data.sku,
         qty: data.packedQty,
         ...printInfo,

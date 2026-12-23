@@ -42,6 +42,7 @@ import {
   VoidLabelDto,
 } from './dto/carriers.dto';
 import { computeChargeableWeight, kgToLb, kgToOz } from '../billing-charges/dim-weight';
+import { compileZoneIndex, resolveZoneIndexed } from '../rate-cards/rate-card-index';
 import type { ConfirmationCode } from '../bills/dto/bill.dto';
 
 const ACCOUNT_SAFE_SELECT = {
@@ -551,6 +552,48 @@ export class CarriersService {
       }
     }
 
+    // Load active FX rates & customer billing currency for accurate cross-currency ranking
+    const [currencyRows, customerMeta] = await Promise.all([
+      typeof (this.prisma as any).currency?.findMany === 'function'
+        ? this.prisma.currency.findMany({
+            where: { isActive: true },
+            select: { code: true, exchangeRateToBase: true, isBase: true },
+          })
+        : Promise.resolve([]),
+      typeof (this.prisma as any).customer?.findUnique === 'function'
+        ? this.prisma.customer.findUnique({
+            where: { id: order.customerId },
+            select: { billingCurrency: true },
+          })
+        : Promise.resolve(null),
+    ]);
+    const fxRateByCode = new Map<string, number>();
+    let baseCurrency = 'USD';
+    for (const c of currencyRows as Array<{ code: string; exchangeRateToBase: unknown; isBase?: boolean }>) {
+      const code = c.code.trim().toUpperCase();
+      const rate = Number(c.exchangeRateToBase);
+      if (Number.isFinite(rate) && rate > 0) fxRateByCode.set(code, rate);
+      if (c.isBase) baseCurrency = code;
+    }
+    const comparisonCurrency = (customerMeta?.billingCurrency || baseCurrency || 'USD').trim().toUpperCase();
+    const fxWarnings = new Set<string>();
+    const normalizeCost = (amount: number, sourceCurrency?: string | null): { normalizedCost: number; fxMissing: boolean } => {
+      const src = (sourceCurrency || comparisonCurrency).trim().toUpperCase();
+      if (src === comparisonCurrency) {
+        return { normalizedCost: Math.round((amount + Number.EPSILON) * 100) / 100, fxMissing: false };
+      }
+      const fromRate = fxRateByCode.get(src);
+      const toRate = fxRateByCode.get(comparisonCurrency);
+      if (!fromRate || !toRate) {
+        fxWarnings.add(`FX_MISSING (${src} -> ${comparisonCurrency})`);
+        return { normalizedCost: Math.round((amount + Number.EPSILON) * 100) / 100, fxMissing: true };
+      }
+      return {
+        normalizedCost: Math.round((amount * (fromRate / toRate) + Number.EPSILON) * 100) / 100,
+        fxMissing: false,
+      };
+    };
+
     // 1. Discover all active eligible CarrierAccounts for this warehouse & customer
     const accounts = await this.prisma.carrierAccount.findMany({
       where: {
@@ -579,6 +622,9 @@ export class CarriersService {
       shipmentId: string | null;
       landedCost: number;
       currency: string;
+      normalizedCost: number;
+      comparisonCurrency: string;
+      fxMissing: boolean;
       estimatedDays: number | null;
       estimatedSellPrice: number;
       estimatedMargin: number;
@@ -617,6 +663,7 @@ export class CarriersService {
           ownerType === 'CUSTOMER'
             ? 0
             : Math.round((cost * (1 + markupPct / 100) + Number.EPSILON) * 100) / 100;
+        const fx = normalizeCost(cost, q.currency);
         rawQuotes.push({
           source: 'CARRIER_API',
           carrierAccountId: acc?.id ?? null,
@@ -630,6 +677,9 @@ export class CarriersService {
           shipmentId: q.shipmentId ?? null,
           landedCost: cost,
           currency: q.currency,
+          normalizedCost: fx.normalizedCost,
+          comparisonCurrency,
+          fxMissing: fx.fxMissing,
           estimatedDays: q.estimatedDays ?? null,
           estimatedSellPrice: sell,
           estimatedMargin: ownerType === 'CUSTOMER' ? 0 : Math.round((sell - cost + Number.EPSILON) * 100) / 100,
@@ -637,11 +687,15 @@ export class CarriersService {
       }
     }
 
-    // 3. Optional local COST SHIPPING RateCards comparison
+    // 3. Optional local COST SHIPPING RateCards comparison (with ShippingZone & half-open [start, end) tier bounds)
     if (dto.includeLocalCostCards !== false && typeof this.prisma.rateCard?.findMany === 'function') {
       const reqSample = this.buildRateShopRequest(order);
       const totalActualKg = reqSample.parcels.reduce((s, p) => s + p.weightKg, 0);
       const totalVolCm3 = reqSample.parcels.reduce((s, p) => s + p.lengthCm * p.widthCm * p.heightCm, 0);
+      const destLookup =
+        (order.recipientZip || order.recipientProvince || order.recipientCountry || '').trim();
+      const originCode = (order.warehouse?.code || '').trim();
+
       const costCards = await this.prisma.rateCard.findMany({
         where: {
           type: 'SHIPPING',
@@ -652,7 +706,7 @@ export class CarriersService {
             { isDefault: true },
           ],
         },
-        include: { items: true },
+        include: { items: true, zones: true },
       });
 
       for (const card of costCards) {
@@ -663,9 +717,24 @@ export class CarriersService {
           unitSystem,
           dimDivisor: card.dimDivisor ? Number(card.dimDivisor) : null,
         });
-        const shippingItems = (card.items ?? []).filter(
-          (it) => !it.quoteOnRequest && (it.itemCode === 'SHIPPING' || it.itemCode === 'FREIGHT_FEE'),
-        );
+
+        const cardZones = (card as any).zones ?? [];
+        const matchedZone =
+          cardZones.length > 0 && destLookup
+            ? resolveZoneIndexed(compileZoneIndex(cardZones), destLookup, originCode)
+            : null;
+
+        const shippingItems = (card.items ?? []).filter((it) => {
+          if (it.quoteOnRequest) return false;
+          if (it.itemCode !== 'SHIPPING' && it.itemCode !== 'FREIGHT_FEE') return false;
+          const itemZone = (it as any).zone?.trim() || null;
+          if (cardZones.length > 0) {
+            if (matchedZone) return itemZone === matchedZone || itemZone === null;
+            return itemZone === null;
+          }
+          return itemZone === null;
+        });
+
         for (const it of shippingItems) {
           const basisVal =
             it.tierBasis === 'WEIGHT_LB'
@@ -675,7 +744,8 @@ export class CarriersService {
                 : dim.chargeableWeightKg;
           const start = it.rangeStart !== null && it.rangeStart !== undefined ? Number(it.rangeStart) : 0;
           const end = it.rangeEnd !== null && it.rangeEnd !== undefined ? Number(it.rangeEnd) : Infinity;
-          if (it.tierBasis !== 'NONE' && (basisVal < start || basisVal > end)) continue;
+          // Strict left-closed, right-open [rangeStart, rangeEnd) matching schema.prisma & rate-card-index.ts
+          if (it.tierBasis !== 'NONE' && (basisVal < start || basisVal >= end)) continue;
 
           const unitPrice = Number(it.unitPrice ?? 0);
           const qtyScale =
@@ -689,6 +759,8 @@ export class CarriersService {
           const rawCost = Math.max(Number(it.minFee ?? 0), unitPrice * qtyScale);
           const cost = Math.round((rawCost + Number.EPSILON) * 100) / 100;
           const sell = Math.round((cost * (1 + markupPct / 100) + Number.EPSILON) * 100) / 100;
+          const cardCurrency = card.currency || 'USD';
+          const fx = normalizeCost(cost, cardCurrency);
           rawQuotes.push({
             source: 'LOCAL_COST_CARD',
             carrierAccountId: null,
@@ -697,11 +769,16 @@ export class CarriersService {
             adapter: 'LOCAL_COST_CARD',
             carrier: card.name,
             serviceLevel: it.itemCode ?? 'SHIPPING',
-            serviceName: it.itemName || `${card.name} (${it.chargeUnit})`,
+            serviceName:
+              (it.itemName || `${card.name} (${it.chargeUnit})`) +
+              (matchedZone ? ` [Zone ${matchedZone}]` : ''),
             rateId: `card:${card.id}:${it.id}`,
             shipmentId: null,
             landedCost: cost,
-            currency: card.currency || 'USD',
+            currency: cardCurrency,
+            normalizedCost: fx.normalizedCost,
+            comparisonCurrency,
+            fxMissing: fx.fxMissing,
             estimatedDays: 4,
             estimatedSellPrice: sell,
             estimatedMargin: Math.round((sell - cost + Number.EPSILON) * 100) / 100,
@@ -726,8 +803,9 @@ export class CarriersService {
       eligibleQuotes.push(q);
     }
 
+    // Rank by FX-normalized cost in comparisonCurrency so CAD vs USD quotes compare apples-to-apples
     eligibleQuotes.sort((a, b) => {
-      if (a.landedCost !== b.landedCost) return a.landedCost - b.landedCost;
+      if (a.normalizedCost !== b.normalizedCost) return a.normalizedCost - b.normalizedCost;
       const dA = a.estimatedDays ?? 99;
       const dB = b.estimatedDays ?? 99;
       if (dA !== dB) return dA - dB;
@@ -759,6 +837,8 @@ export class CarriersService {
     return {
       orderId: order.id,
       orderNo: order.orderNo,
+      comparisonCurrency,
+      fxWarnings: [...fxWarnings],
       hasBatteryOrHazmat,
       effectiveMaxTransitDays,
       markupPct,

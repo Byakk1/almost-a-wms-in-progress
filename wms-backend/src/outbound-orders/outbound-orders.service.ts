@@ -3185,6 +3185,7 @@ export class OutboundOrdersService {
       return {
         orderId: o.id,
         orderNo: o.orderNo,
+        warehouseId: o.warehouseId,
         status: o.status,
         customerName: o.customer?.name ?? '',
         carrier: o.carrier,
@@ -3368,6 +3369,7 @@ export class OutboundOrdersService {
     return {
       orderId: target.orderId,
       orderNo: target.orderNo,
+      warehouseId: completed?.warehouseId ?? target.warehouseId ?? null,
       sku: target.sku,
       packedQty: target.requiredQty,
       remainingInQueue: queue.length - 1,

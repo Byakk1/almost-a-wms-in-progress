@@ -17,8 +17,14 @@ import {
   type ScaleReading,
 } from '../../utils/webSerialScale';
 
+export interface CaptureOrderOverride {
+  warehouseId?: string | null;
+  orderId?: string | null;
+  orderNo?: string | null;
+}
+
 export interface PackingHardwareBarHandle {
-  capturePhotoIfReady: () => Promise<boolean>;
+  capturePhotoIfReady: (overrideOrder?: CaptureOrderOverride) => Promise<boolean>;
 }
 
 interface PackingHardwareBarProps {
@@ -48,6 +54,12 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
     const [baudRate, setBaudRate] = useState<number>(9600);
     const [lastReading, setLastReading] = useState<ScaleReading | null>(null);
     const [lockWeight, setLockWeight] = useState<boolean>(false);
+    const lockWeightRef = useRef<boolean>(false);
+    const onWeightReadingRef = useRef(onWeightReading);
+    const onScaleLockChangeRef = useRef(onScaleLockChange);
+    lockWeightRef.current = lockWeight;
+    onWeightReadingRef.current = onWeightReading;
+    onScaleLockChangeRef.current = onScaleLockChange;
 
     // WebRTC Camera state
     const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -102,9 +114,9 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
           baudRate,
           (reading) => {
             setLastReading(reading);
-            onWeightReading(reading.weightKg, reading);
-            if (lockWeight) {
-              onScaleLockChange?.(true, reading.weightKg);
+            onWeightReadingRef.current(reading.weightKg, reading);
+            if (lockWeightRef.current) {
+              onScaleLockChangeRef.current?.(true, reading.weightKg);
             }
           },
           () => {
@@ -132,20 +144,29 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
         timestamp: Date.now(),
       };
       setLastReading(reading);
-      onWeightReading(reading.weightKg, reading);
-      if (lockWeight) {
-        onScaleLockChange?.(true, reading.weightKg);
+      onWeightReadingRef.current(reading.weightKg, reading);
+      if (lockWeightRef.current) {
+        onScaleLockChangeRef.current?.(true, reading.weightKg);
       }
     };
 
     const handleToggleLock = (checked: boolean) => {
+      lockWeightRef.current = checked;
       setLockWeight(checked);
-      onScaleLockChange?.(checked, lastReading?.weightKg ?? null);
+      onScaleLockChangeRef.current?.(checked, lastReading?.weightKg ?? null);
     };
 
     const uploadEvidenceBlob = useCallback(
-      async (blob: Blob, mediaType: 'image/webp' | 'image/jpeg' | 'video/webm', ext: string) => {
-        if (!warehouseId || !orderId) {
+      async (
+        blob: Blob,
+        mediaType: 'image/webp' | 'image/jpeg' | 'video/webm',
+        ext: string,
+        overrideOrder?: CaptureOrderOverride,
+      ) => {
+        const targetWarehouseId = overrideOrder?.warehouseId ?? warehouseId;
+        const targetOrderId = overrideOrder?.orderId ?? orderId;
+        const targetOrderNo = overrideOrder?.orderNo ?? orderNo;
+        if (!targetWarehouseId || !targetOrderId) {
           message.warning(
             tr('Select or scan an order first before attaching packing evidence', '请先选中或扫描出库单再上传装箱留证'),
           );
@@ -154,11 +175,11 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
         setUploadingEvidence(true);
         try {
           const sha256 = await sha256Hex(blob);
-          const fileName = `${(orderNo || orderId).replace(/[^a-zA-Z0-9._-]/g, '_')}-pack-${Date.now()}.${ext}`;
+          const fileName = `${(targetOrderNo || targetOrderId).replace(/[^a-zA-Z0-9._-]/g, '_')}-pack-${Date.now()}.${ext}`;
           const presignRes: any = await request.post('/evidence/presign', {
-            warehouseId,
+            warehouseId: targetWarehouseId,
             entityType: 'PACK',
-            entityId: orderId,
+            entityId: targetOrderId,
             mediaType,
             sizeBytes: blob.size,
             fileName,
@@ -181,9 +202,9 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
           }
 
           const commitRes: any = await request.post('/evidence/commit', {
-            warehouseId,
+            warehouseId: targetWarehouseId,
             entityType: 'PACK',
-            entityId: orderId,
+            entityId: targetOrderId,
             objectKey: presigned.objectKey,
             sha256,
             mediaType,
@@ -236,31 +257,35 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
       }
     };
 
-    const handleSnapPhoto = useCallback(async (): Promise<boolean> => {
-      const video = videoRef.current;
-      if (!video || !cameraOn || video.videoWidth === 0) return false;
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return false;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const handleSnapPhoto = useCallback(
+      async (overrideOrder?: CaptureOrderOverride): Promise<boolean> => {
+        const video = videoRef.current;
+        if (!video || !cameraOn || video.videoWidth === 0) return false;
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return false;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-      // Stamp order number + UTC timestamp watermark onto evidence photo
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-      ctx.fillRect(12, canvas.height - 42, Math.min(canvas.width - 24, 480), 30);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 16px monospace';
-      ctx.fillText(
-        `${orderNo || orderId || 'PACK'} · ${new Date().toISOString().replace('T', ' ').slice(0, 19)}Z`,
-        20,
-        canvas.height - 21,
-      );
+        const watermarkLabel = overrideOrder?.orderNo || overrideOrder?.orderId || orderNo || orderId || 'PACK';
+        // Stamp order number + UTC timestamp watermark onto evidence photo
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.fillRect(12, canvas.height - 42, Math.min(canvas.width - 24, 480), 30);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 16px monospace';
+        ctx.fillText(
+          `${watermarkLabel} · ${new Date().toISOString().replace('T', ' ').slice(0, 19)}Z`,
+          20,
+          canvas.height - 21,
+        );
 
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.86));
-      if (!blob) return false;
-      return uploadEvidenceBlob(blob, 'image/webp', 'webp');
-    }, [cameraOn, orderId, orderNo, uploadEvidenceBlob]);
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.86));
+        if (!blob) return false;
+        return uploadEvidenceBlob(blob, 'image/webp', 'webp', overrideOrder);
+      },
+      [cameraOn, orderId, orderNo, uploadEvidenceBlob],
+    );
 
     const handleRecord10sClip = async () => {
       if (!streamRef.current || !cameraOn) return;
@@ -303,9 +328,9 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
     useImperativeHandle(
       ref,
       () => ({
-        capturePhotoIfReady: async () => {
+        capturePhotoIfReady: async (overrideOrder?: CaptureOrderOverride) => {
           if (!cameraOn || !autoSnapOnPack) return false;
-          return handleSnapPhoto();
+          return handleSnapPhoto(overrideOrder);
         },
       }),
       [cameraOn, autoSnapOnPack, handleSnapPhoto],

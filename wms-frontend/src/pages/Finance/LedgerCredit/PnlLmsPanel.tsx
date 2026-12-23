@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Input, Select, Space, Table, Tag } from 'antd';
+import { Alert, Button, Input, Select, Space, Table, Tag } from 'antd';
 import { DollarOutlined, FallOutlined, RiseOutlined, WarningOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { useI18n } from '../../../i18n';
@@ -85,6 +85,16 @@ const PnlLmsPanel: React.FC<Props> = ({ mode, warehouses }) => {
 
       {mode === 'pnl' ? (
         <>
+          {Array.isArray(summary?.warnings) && summary.warnings.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={tr(
+                `Accounting notices (${summary.warnings.length}): ${summary.warnings.slice(0, 3).join('; ')}`,
+                `核算口径提示（${summary.warnings.length} 项）：${summary.warnings.slice(0, 3).join('；')}`,
+              )}
+            />
+          )}
           {summary && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <V4KpiCard
@@ -195,7 +205,16 @@ const PnlLmsPanel: React.FC<Props> = ({ mode, warehouses }) => {
           />
         </>
       ) : (
-        <Table<any>
+        <div className="space-y-3">
+          <Alert
+            type="info"
+            showIcon
+            message={tr(
+              'LMS Lite Estimate: Active hours are inferred from distinct clock-hour scan buckets plus VAS minutes and serve as a directional operational benchmark rather than payroll clock-in time.',
+              'LMS Lite 估算参考口径：有效工时按“操作日志活跃小时桶 + VAS 分钟数”估算，仅用于班组人效横向对标参考，不直接作为考勤计薪依据。',
+            )}
+          />
+          <Table<any>
           rowKey="operatorId"
           size="small"
           loading={loading}
@@ -245,6 +264,7 @@ const PnlLmsPanel: React.FC<Props> = ({ mode, warehouses }) => {
             },
           ]}
         />
+        </div>
       )}
     </div>
   );
