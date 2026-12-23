@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import request from '../../utils/request';
 
-/** Each widget can fail or retry without discarding the other widgets' data. */
-export function useDashboardResource<T>(url: string) {
+/** Each widget can fail or retry without discarding the other widgets' data. Passing null skips fetching until enabled. */
+export function useDashboardResource<T>(url: string | null) {
   const [revision, setRevision] = useState(0);
   const [state, setState] = useState<{
     data: T | null;
     loading: boolean;
     error: boolean;
     updatedAt: Date | null;
-  }>({ data: null, loading: true, error: false, updatedAt: null });
+  }>({ data: null, loading: Boolean(url), error: false, updatedAt: null });
 
   useEffect(() => {
+    if (!url) {
+      setState((previous) => ({ ...previous, loading: false }));
+      return;
+    }
     let active = true;
     const load = async () => {
       setState((previous) => ({ ...previous, loading: true, error: false }));
