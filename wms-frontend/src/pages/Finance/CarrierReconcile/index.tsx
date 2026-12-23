@@ -152,9 +152,13 @@ type ColumnMapping = {
   carrierSurchargeCodes?: string;
 };
 
-const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof ColumnMapping, string[]> }> = {
+const CARRIER_PRESETS: Record<
+  string,
+  { labelEn: string; labelZh: string; hints: Record<keyof ColumnMapping, string[]> }
+> = {
   UPS: {
-    label: 'UPS Billing Center CSV',
+    labelEn: 'UPS Billing Center CSV',
+    labelZh: 'UPS 账单中心 CSV',
     hints: {
       trackingNo: ['tracking number', 'tracking_no', 'tracking', 'lead shipment number'],
       carrierTotalCost: ['net amount', 'billed charge', 'total charge', 'total_cost', 'total'],
@@ -167,7 +171,8 @@ const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof Colum
     },
   },
   FEDEX: {
-    label: 'FedEx Billing Online CSV',
+    labelEn: 'FedEx Billing Online CSV',
+    labelZh: 'FedEx 在线账单 CSV',
     hints: {
       trackingNo: ['express or ground tracking id', 'tracking id', 'tracking_no', 'tracking'],
       carrierTotalCost: ['net charge amount', 'total_cost', 'net charge', 'total'],
@@ -180,7 +185,8 @@ const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof Colum
     },
   },
   PUROLATOR: {
-    label: 'Purolator E-Billing CSV',
+    labelEn: 'Purolator E-Billing CSV',
+    labelZh: 'Purolator 电子账单 CSV',
     hints: {
       trackingNo: ['pin', 'tracking_no', 'tracking number', 'tracking'],
       carrierTotalCost: ['total', 'net total', 'total_cost', 'amount'],
@@ -193,7 +199,8 @@ const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof Colum
     },
   },
   CANADA_POST: {
-    label: 'Canada Post EST Invoice CSV',
+    labelEn: 'Canada Post EST Invoice CSV',
+    labelZh: 'Canada Post EST 账单 CSV',
     hints: {
       trackingNo: ['tracking pin', 'tracking_no', 'tracking number', 'pin'],
       carrierTotalCost: ['total charges', 'total_cost', 'total'],
@@ -206,7 +213,8 @@ const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof Colum
     },
   },
   USPS: {
-    label: 'USPS / Shippo / EasyPost Export CSV',
+    labelEn: 'USPS / Shippo / EasyPost Export CSV',
+    labelZh: 'USPS / Shippo / EasyPost 导出 CSV',
     hints: {
       trackingNo: ['tracking_number', 'tracking_no', 'tracking', 'usps tracking'],
       carrierTotalCost: ['total_cost', 'amount', 'postage_total', 'total'],
@@ -219,7 +227,8 @@ const CARRIER_PRESETS: Record<string, { label: string; hints: Record<keyof Colum
     },
   },
   OTHER: {
-    label: 'Generic Standard CSV',
+    labelEn: 'Generic Standard CSV',
+    labelZh: '通用标准账单 CSV',
     hints: {
       trackingNo: ['tracking_no', 'trackingno', 'tracking', 'waybill', '运单号'],
       carrierTotalCost: ['total_cost', 'total', 'amount', '实扣总额', '总金额'],
@@ -756,39 +765,97 @@ const CarrierReconcilePage: React.FC = () => {
       <V4PageHeader
         title={tr('Carrier Cost Reconciliation & Clawback', '尾程承运商账单核销与差价追补')}
         subtitle={tr(
-          'Reconcile UPS/FedEx/Purolator/Canada Post CSV bills against COST & SELL rate cards, catch DIM jumps & ghost labels, and claw back margin into ManualCharge',
-          '自动碰撞承运商月结 CSV 账单、底价卡 (COST) 与货主报价卡 (SELL)，拦截重测跳档/隐形附加费/幽灵面单，一键生成货主追补单',
+          'Reconcile UPS/FedEx/Purolator/Canada Post CSV bills against COST & SELL rate cards, catch DIM jumps & ghost labels, and claw back margin into ManualCharge.',
+          '自动碰撞承运商月结 CSV 账单、底价卡 (COST) 与货主报价卡 (SELL)，拦截重测跳档、隐形附加费与幽灵面单，一键生成货主追补单。',
         )}
         extra={
-          <Space wrap>
+          <Button
+            type="primary"
+            icon={<UploadOutlined />}
+            onClick={() => {
+              setCsvHeaders([]);
+              setCsvRows([]);
+              setImpFileName('');
+              setImportOpen(true);
+            }}
+          >
+            {tr('Import Carrier CSV', '导入承运商账单 CSV')}
+          </Button>
+        }
+      />
+
+      <V4Card>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="overflow-x-auto">
             <V4Segmented
               value={activeTab}
               onChange={(v) => setActiveTab(v as 'batches' | 'audit' | 'margin')}
               options={[
-                { value: 'batches', label: tr('Import Batches', '核销批次台账') },
+                { value: 'batches', label: `${tr('Import Batches', '核销批次台账')} (${batches.length})` },
                 { value: 'audit', label: tr('Discrepancy Audit', '四象限审计追差') },
                 { value: 'margin', label: tr('Margin P&L', '真实毛利看板') },
               ]}
             />
-            <button
-              type="button"
-              onClick={() => {
-                setCsvHeaders([]);
-                setCsvRows([]);
-                setImpFileName('');
-                setImportOpen(true);
-              }}
-              className="v4-btn-primary"
-            >
-              <UploadOutlined />
-              <span>{tr('Import Carrier CSV', '导入承运商账单 CSV')}</span>
-            </button>
-          </Space>
-        }
-      />
+          </div>
+          {activeTab === 'audit' && (
+            <Space wrap>
+              <Select
+                style={{ width: 290 }}
+                value={selectedBatchId ?? undefined}
+                onChange={(v) => setSelectedBatchId(v)}
+                placeholder={tr('Select batch', '选择核销批次')}
+                options={batches.map((b) => ({
+                  value: b.id,
+                  label: `${b.importNo} · ${b.carrier} ${b.billingPeriod} (${tr(`${b.discrepancyCount} diff`, `${b.discrepancyCount} 差异`)})`,
+                }))}
+              />
+              {detailBatch && (
+                <V4StatusPill
+                  label={detailBatch.status === 'CLOSED' ? tr('Closed', '已关账') : tr('Open for Clawback', '可追补')}
+                  tone={detailBatch.status === 'CLOSED' ? 'neutral' : 'green'}
+                />
+              )}
+              <Checkbox checked={unclawedOnly} onChange={(e) => setUnclawedOnly(e.target.checked)}>
+                {tr('Unclawed Only', '仅看未追补')}
+              </Checkbox>
+              <Button
+                type="primary"
+                icon={<DollarOutlined />}
+                disabled={eligibleSelectedLines.length === 0 || detailBatch?.status === 'CLOSED'}
+                onClick={() => setClawbackModalOpen(true)}
+              >
+                {tr(
+                  `Generate Clawback (${eligibleSelectedLines.length})`,
+                  `一键生成货主追补单 (${eligibleSelectedLines.length})`,
+                )}
+              </Button>
+            </Space>
+          )}
+          {activeTab === 'margin' && (
+            <Space wrap>
+              <Input
+                placeholder="YYYY-MM"
+                value={marginPeriod}
+                onChange={(e) => setMarginPeriod(e.target.value)}
+                style={{ width: 130 }}
+                className="v4-mono"
+              />
+              <Select
+                allowClear
+                placeholder={tr('All Carriers', '全部承运商')}
+                value={marginCarrier || undefined}
+                onChange={(v) => setMarginCarrier(v ?? '')}
+                style={{ width: 150 }}
+                options={Object.keys(CARRIER_PRESETS).map((k) => ({ value: k, label: k }))}
+              />
+              <Button type="primary" onClick={() => void fetchMargin()} loading={loadingMargin}>
+                {tr('Refresh', '查询')}
+              </Button>
+            </Space>
+          )}
+        </div>
 
-      {activeTab === 'batches' && (
-        <V4Card title={tr('Carrier Bill Reconciliation Batches', '承运商账单核销记录')}>
+        {activeTab === 'batches' && (
           <V4DataTable
             rowKey="id"
             columns={batchColumns}
@@ -796,53 +863,11 @@ const CarrierReconcilePage: React.FC = () => {
             loading={loadingBatches}
             emptyText={tr('No carrier bills imported yet — click Import Carrier CSV to begin', '尚未导入任何承运商月结账单，点击右上角导入 CSV 开始核销')}
           />
-        </V4Card>
-      )}
+        )}
 
-      {activeTab === 'audit' && (
-        <div className="space-y-4">
-          <V4Card
-            title={
-              <Space wrap>
-                <span>{tr('Audit Batch', '当前核销批次')}</span>
-                <Select
-                  style={{ width: 290 }}
-                  value={selectedBatchId ?? undefined}
-                  onChange={(v) => setSelectedBatchId(v)}
-                  placeholder={tr('Select batch', '选择核销批次')}
-                  options={batches.map((b) => ({
-                    value: b.id,
-                    label: `${b.importNo} · ${b.carrier} ${b.billingPeriod} (${b.discrepancyCount} diff)`,
-                  }))}
-                />
-                {detailBatch && (
-                  <V4StatusPill
-                    label={detailBatch.status === 'CLOSED' ? tr('Closed', '已关账') : tr('Open for Clawback', '可追补')}
-                    tone={detailBatch.status === 'CLOSED' ? 'neutral' : 'green'}
-                  />
-                )}
-              </Space>
-            }
-            extra={
-              <Space wrap>
-                <Checkbox checked={unclawedOnly} onChange={(e) => setUnclawedOnly(e.target.checked)}>
-                  {tr('Unclawed Only', '仅看未追补')}
-                </Checkbox>
-                <Button
-                  type="primary"
-                  icon={<DollarOutlined />}
-                  disabled={eligibleSelectedLines.length === 0 || detailBatch?.status === 'CLOSED'}
-                  onClick={() => setClawbackModalOpen(true)}
-                >
-                  {tr(
-                    `Generate Clawback (${eligibleSelectedLines.length})`,
-                    `一键生成货主追补单 (${eligibleSelectedLines.length})`,
-                  )}
-                </Button>
-              </Space>
-            }
-          >
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        {activeTab === 'audit' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <V4Segmented
                 value={flagFilter}
                 onChange={setFlagFilter}
@@ -854,7 +879,7 @@ const CarrierReconcilePage: React.FC = () => {
                   { value: 'NEGATIVE_MARGIN', label: tr('Neg Margin', '运费倒挂') },
                   { value: 'CARRIER_OVERBILL', label: tr('Overbill', '承运商超扣') },
                   { value: 'GHOST_TRACKING', label: tr('Ghost', '幽灵面单') },
-                  { value: 'BYOA_SKIP', label: 'BYOA' },
+                  { value: 'BYOA_SKIP', label: tr('BYOA Exempt', '自备账号') },
                 ]}
               />
               <V4FilterBar
@@ -1049,37 +1074,11 @@ const CarrierReconcilePage: React.FC = () => {
                 },
               ]}
             />
-          </V4Card>
-        </div>
-      )}
+          </div>
+        )}
 
-      {activeTab === 'margin' && (
-        <div className="space-y-4">
-          <V4Card
-            title={tr('Real Freight Margin P&L Filter', '真实尾程毛利筛选')}
-            extra={
-              <Space wrap>
-                <Input
-                  placeholder="YYYY-MM"
-                  value={marginPeriod}
-                  onChange={(e) => setMarginPeriod(e.target.value)}
-                  style={{ width: 130 }}
-                  className="v4-mono"
-                />
-                <Select
-                  allowClear
-                  placeholder={tr('All Carriers', '全部承运商')}
-                  value={marginCarrier || undefined}
-                  onChange={(v) => setMarginCarrier(v ?? '')}
-                  style={{ width: 150 }}
-                  options={Object.keys(CARRIER_PRESETS).map((k) => ({ value: k, label: k }))}
-                />
-                <Button type="primary" onClick={() => void fetchMargin()} loading={loadingMargin}>
-                  {tr('Refresh', '查询')}
-                </Button>
-              </Space>
-            }
-          >
+        {activeTab === 'margin' && (
+          <div className="space-y-4">
             <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
               <div className="rounded-[14px] bg-v4-elevated border border-v4-border p-3">
                 <div className="text-[11px] text-v4-muted">{tr('Total AR (Freight)', '运费应收 AR')}</div>
@@ -1126,62 +1125,68 @@ const CarrierReconcilePage: React.FC = () => {
                 </div>
               </div>
             </div>
-          </V4Card>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <V4Card title={tr('Freight Margin by Customer (Worst First)', '分货主真实运费毛利排行（亏本优先预警）')}>
-              <Table
-                rowKey="customerId"
-                size="small"
-                loading={loadingMargin}
-                pagination={{ pageSize: 10 }}
-                dataSource={marginData?.byCustomer ?? []}
-                columns={[
-                  { title: tr('Customer', '货主'), dataIndex: 'customerName' },
-                  { title: tr('Parcels', '票数'), dataIndex: 'shipments', align: 'right' as const },
-                  { title: 'AR', dataIndex: 'revenue', align: 'right' as const, render: (v: number) => v.toFixed(2) },
-                  { title: 'AP', dataIndex: 'carrierCost', align: 'right' as const, render: (v: number) => v.toFixed(2) },
-                  {
-                    title: tr('Margin', '净毛利'),
-                    dataIndex: 'adjustedMargin',
-                    align: 'right' as const,
-                    render: (v: number) => (
-                      <span className={v < 0 ? 'text-red-500 font-semibold' : 'text-emerald-600 font-semibold'}>
-                        {v.toFixed(2)}
-                      </span>
-                    ),
-                  },
-                  {
-                    title: tr('Clawback', '已追补'),
-                    dataIndex: 'clawbackRecovered',
-                    align: 'right' as const,
-                    render: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : '—'),
-                  },
-                ]}
-              />
-            </V4Card>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="rounded-[16px] border border-[var(--border-subtle)] bg-v4-card p-4">
+                <h3 className="m-0 mb-3 text-[14px] font-semibold text-v4-heading">
+                  {tr('Freight Margin by Customer (Worst First)', '分货主真实运费毛利排行（亏本优先预警）')}
+                </h3>
+                <Table
+                  rowKey="customerId"
+                  size="small"
+                  loading={loadingMargin}
+                  pagination={{ pageSize: 10 }}
+                  dataSource={marginData?.byCustomer ?? []}
+                  columns={[
+                    { title: tr('Customer', '货主'), dataIndex: 'customerName' },
+                    { title: tr('Parcels', '票数'), dataIndex: 'shipments', align: 'right' as const },
+                    { title: tr('AR', '应收 AR'), dataIndex: 'revenue', align: 'right' as const, render: (v: number) => v.toFixed(2) },
+                    { title: tr('AP', '实扣 AP'), dataIndex: 'carrierCost', align: 'right' as const, render: (v: number) => v.toFixed(2) },
+                    {
+                      title: tr('Margin', '净毛利'),
+                      dataIndex: 'adjustedMargin',
+                      align: 'right' as const,
+                      render: (v: number) => (
+                        <span className={v < 0 ? 'text-red-500 font-semibold' : 'text-emerald-600 font-semibold'}>
+                          {v.toFixed(2)}
+                        </span>
+                      ),
+                    },
+                    {
+                      title: tr('Clawback', '已追补'),
+                      dataIndex: 'clawbackRecovered',
+                      align: 'right' as const,
+                      render: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : '—'),
+                    },
+                  ]}
+                />
+              </div>
 
-            <V4Card title={tr('Carrier Audit Scorecard', '分承运商账单质量与毛利审计')}>
-              <Table
-                rowKey="carrier"
-                size="small"
-                loading={loadingMargin}
-                pagination={false}
-                dataSource={marginData?.byCarrier ?? []}
-                columns={[
-                  { title: tr('Carrier', '承运商'), dataIndex: 'carrier', render: (v: string) => <Tag color="blue">{v}</Tag> },
-                  { title: tr('Parcels', '票数'), dataIndex: 'shipments', align: 'right' as const },
-                  { title: 'AP', dataIndex: 'carrierCost', align: 'right' as const, render: (v: number) => v.toFixed(2) },
-                  { title: tr('DIM Jump', '跳档'), dataIndex: 'dimJumpCount', align: 'right' as const },
-                  { title: tr('Surcharge', '附加费'), dataIndex: 'surchargeCount', align: 'right' as const },
-                  { title: tr('Overbill', '超底价'), dataIndex: 'overbillCount', align: 'right' as const },
-                  { title: tr('Ghost', '幽灵'), dataIndex: 'ghostCount', align: 'right' as const },
-                ]}
-              />
-            </V4Card>
+              <div className="rounded-[16px] border border-[var(--border-subtle)] bg-v4-card p-4">
+                <h3 className="m-0 mb-3 text-[14px] font-semibold text-v4-heading">
+                  {tr('Carrier Audit Scorecard', '分承运商账单质量与毛利审计')}
+                </h3>
+                <Table
+                  rowKey="carrier"
+                  size="small"
+                  loading={loadingMargin}
+                  pagination={false}
+                  dataSource={marginData?.byCarrier ?? []}
+                  columns={[
+                    { title: tr('Carrier', '承运商'), dataIndex: 'carrier', render: (v: string) => <Tag color="blue">{v}</Tag> },
+                    { title: tr('Parcels', '票数'), dataIndex: 'shipments', align: 'right' as const },
+                    { title: tr('AP', '实扣 AP'), dataIndex: 'carrierCost', align: 'right' as const, render: (v: number) => v.toFixed(2) },
+                    { title: tr('DIM Jump', '跳档'), dataIndex: 'dimJumpCount', align: 'right' as const },
+                    { title: tr('Surcharge', '附加费'), dataIndex: 'surchargeCount', align: 'right' as const },
+                    { title: tr('Overbill', '超底价'), dataIndex: 'overbillCount', align: 'right' as const },
+                    { title: tr('Ghost', '幽灵'), dataIndex: 'ghostCount', align: 'right' as const },
+                  ]}
+                />
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </V4Card>
 
       {/* Interactive CSV Import & Column Mapper Modal */}
       <Modal
@@ -1205,7 +1210,10 @@ const CarrierReconcilePage: React.FC = () => {
                   setImpCarrier(v);
                   if (csvHeaders.length > 0) setColMap(autoMatchColumns(csvHeaders, v));
                 }}
-                options={Object.entries(CARRIER_PRESETS).map(([k, v]) => ({ value: k, label: v.label }))}
+                options={Object.entries(CARRIER_PRESETS).map(([k, v]) => ({
+                  value: k,
+                  label: tr(v.labelEn, v.labelZh),
+                }))}
               />
             </div>
             <div>
@@ -1257,7 +1265,11 @@ const CarrierReconcilePage: React.FC = () => {
               <Button type="link" onClick={handleLoadSampleCsv}>
                 {tr('Load Sample CSV', '加载测试样本 CSV')}
               </Button>
-              {impFileName && <Tag color="blue">{impFileName} ({csvRows.length} rows)</Tag>}
+              {impFileName && (
+                <Tag color="blue">
+                  {impFileName} ({tr(`${csvRows.length} rows`, `${csvRows.length} 行`)})
+                </Tag>
+              )}
             </div>
           </div>
 
@@ -1361,7 +1373,10 @@ const CarrierReconcilePage: React.FC = () => {
               {
                 title: tr('Audit', '差异类型'),
                 dataIndex: 'auditFlag',
-                render: (f: AuditFlag) => AUDIT_FLAG_META[f]?.labelZh ?? f,
+                render: (f: AuditFlag) => {
+                  const meta = AUDIT_FLAG_META[f];
+                  return meta ? tr(meta.labelEn, meta.labelZh) : f;
+                },
               },
               {
                 title: tr('Final Clawback', '最终追补额'),

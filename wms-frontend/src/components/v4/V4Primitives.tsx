@@ -160,7 +160,7 @@ export const V4PageHeader: React.FC<V4PageHeaderProps> = ({
   className = '',
 }) => (
   <div className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
-    <div className="min-w-0">
+    <div className="min-w-[260px] flex-1">
       <div className="flex flex-wrap items-center gap-2.5">
         <h1 className="m-0 text-[22px] font-bold tracking-tight text-v4-heading">
           {title}
@@ -171,7 +171,7 @@ export const V4PageHeader: React.FC<V4PageHeaderProps> = ({
         <p className="m-0 mt-1 text-[12.5px] text-v4-muted">{subtitle}</p>
       )}
     </div>
-    {extra && <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">{extra}</div>}
+    {extra && <div className="flex flex-wrap items-center gap-2.5 shrink-0 max-w-full">{extra}</div>}
   </div>
 );
 
