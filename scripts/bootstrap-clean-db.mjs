@@ -11,6 +11,9 @@
  *   node scripts/bootstrap-clean-db.mjs                     # uses DATABASE_URL_TEST (safe default)
  *   node scripts/bootstrap-clean-db.mjs --url <pg_url>      # explicit target DB (must differ from DATABASE_URL unless --allow-prod)
  *   node scripts/bootstrap-clean-db.mjs --allow-prod        # explicitly permit bootstrapping DATABASE_URL
+ *   node scripts/bootstrap-clean-db.mjs --allow-prod --skip-seed
+ *                                                           # clean production DB (schema + SQL ledger + dictionaries only; NO sample customers/warehouses/demo rows)
+ *                                                           # also controlled by env SKIP_SEED=true|1 (takes precedence over --with-demo)
  */
 
 import crypto from 'node:crypto';
@@ -34,23 +37,38 @@ const { Client } = backendRequire('pg');
 // Load .env without overwriting explicitly provided process.env variables.
 dotenv.config({ path: path.join(BACKEND_DIR, '.env') });
 
-function parseArgs(argv) {
+function isTruthyEnv(val) {
+  const s = String(val ?? '').trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+}
+
+export function parseBootstrapArgs(argv = process.argv, env = process.env) {
   let explicitUrl = '';
   let allowProd = false;
   let withDemo = false;
+  let skipSeed = isTruthyEnv(env.SKIP_SEED);
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--allow-prod') {
       allowProd = true;
     } else if (a === '--with-demo') {
       withDemo = true;
+    } else if (a === '--skip-seed') {
+      skipSeed = true;
+    } else if (a === '--no-skip-seed') {
+      skipSeed = false;
     } else if (a === '--url' && argv[i + 1]) {
       explicitUrl = argv[++i];
     } else if (a.startsWith('--url=')) {
       explicitUrl = a.slice('--url='.length);
     }
   }
-  return { explicitUrl: explicitUrl.trim(), allowProd, withDemo };
+  // Safety invariant: SKIP_SEED always suppresses demo fixtures so production
+  // deployments can never accidentally ingest fake customers/warehouses/rate cards.
+  if (skipSeed) {
+    withDemo = false;
+  }
+  return { explicitUrl: explicitUrl.trim(), allowProd, withDemo, skipSeed };
 }
 
 function redactUrl(raw) {
@@ -86,7 +104,7 @@ async function runSqlFile(client, filePath, label) {
 }
 
 async function main() {
-  const { explicitUrl, allowProd, withDemo } = parseArgs(process.argv);
+  const { explicitUrl, allowProd, withDemo, skipSeed } = parseBootstrapArgs(process.argv, process.env);
   const prodUrl = process.env.DATABASE_URL?.trim() || '';
   const testUrl = process.env.DATABASE_URL_TEST?.trim() || '';
   const targetUrl = explicitUrl || (allowProd ? prodUrl : testUrl);
@@ -101,7 +119,8 @@ async function main() {
   }
 
   console.log(`=== Cherry WMS Clean-DB Bootstrap ===`);
-  console.log(`Target: ${redactUrl(targetUrl)}`);
+  console.log(`Target:    ${redactUrl(targetUrl)}`);
+  console.log(`Seed mode: ${skipSeed ? 'SKIP_SEED (clean production — zero sample customers/warehouses)' : withDemo ? 'SAMPLE + DEMO' : 'SAMPLE BASELINE'}`);
 
   const prismaCli = backendRequire.resolve('prisma/build/index.js');
   const tsNodeBin = backendRequire.resolve('ts-node/dist/bin.js');
@@ -136,16 +155,20 @@ async function main() {
       console.log(`\n[1/6] Schema already initialized (${existingTables} base tables) -> skipping empty-DB DDL.`);
     }
 
-    // Step 2: Core baseline seeds (must precede additive SQL so step7 opening_balance matches CUST001/CUST002)
-    console.log('\n[2/6] Applying core seed.sql...');
-    await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed.sql'), 'prisma/seed.sql');
+    // Step 2 & 3: Baseline sample customers/products/warehouses (skipped in SKIP_SEED clean production mode)
+    if (skipSeed) {
+      console.log('\n[2/6] SKIP_SEED=true -> skipping sample customers & products (prisma/seed.sql).');
+      console.log('[3/6] SKIP_SEED=true -> skipping sample warehouses & demo fixtures (seed-warehouses.sql / seed-demo.sql).');
+    } else {
+      console.log('\n[2/6] Applying core seed.sql...');
+      await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed.sql'), 'prisma/seed.sql');
 
-    // Step 3: Baseline sample warehouses (+ optional local demo bins & synthetic rate cards)
-    console.log('\n[3/6] Applying baseline sample warehouses (seed-warehouses.sql)...');
-    await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-warehouses.sql'), 'prisma/seed-warehouses.sql');
-    if (withDemo) {
-      console.log('  [+] Applying local demo dataset (seed-demo.sql)...');
-      await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-demo.sql'), 'prisma/seed-demo.sql');
+      console.log('\n[3/6] Applying baseline sample warehouses (seed-warehouses.sql)...');
+      await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-warehouses.sql'), 'prisma/seed-warehouses.sql');
+      if (withDemo) {
+        console.log('  [+] Applying local demo dataset (seed-demo.sql)...');
+        await runSqlFile(client, path.join(BACKEND_DIR, 'prisma', 'seed-demo.sql'), 'prisma/seed-demo.sql');
+      }
     }
 
     // Step 4: Replay all additive SQL files in deterministic alphabetical order & record in _cherry_sql_migrations
@@ -204,7 +227,9 @@ async function main() {
   console.log('\nBOOTSTRAP COMPLETE: clean DB initialized, seeded, and verified with zero drift.');
 }
 
-main().catch((err) => {
-  console.error('\nBOOTSTRAP FAILED:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error('\nBOOTSTRAP FAILED:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

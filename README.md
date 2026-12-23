@@ -40,7 +40,7 @@ What this single command does automatically:
 | Email | `admin@cherry-wms.local` |
 | Password | `CherryDemo123!` |
 
-> **Security notice**: The default credentials and JWT secrets in `docker-compose.yml` are strictly for local evaluation on `127.0.0.1`. For production deployments, use `docker-compose.prod.yml` with freshly generated secrets and see [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md).
+> **Security notice**: The default credentials and JWT secrets in `docker-compose.yml` are strictly for local evaluation on `127.0.0.1`. For production NAS / single-VPS self-hosting (with auto-generated 256-bit secrets, `SKIP_SEED=true` clean database, and one-command safe upgrades/rollback), use `docker-compose.selfhost.yml` and see [docs/runbooks/self-hosting-nas-vps.md](docs/runbooks/self-hosting-nas-vps.md). For external managed PostgreSQL, see `docker-compose.prod.yml` and [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md).
 
 ---
 
@@ -109,7 +109,8 @@ cd wms-frontend && npm run build
 
 ## Operational Docs
 
-- Cloud deployment guide: [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md)
+- NAS / Single-VPS self-hosting & safe upgrades: [docs/runbooks/self-hosting-nas-vps.md](docs/runbooks/self-hosting-nas-vps.md)
+- Cloud deployment guide (external PostgreSQL): [docs/runbooks/cloud-deploy.md](docs/runbooks/cloud-deploy.md)
 - Database backup & restore runbook: [docs/runbooks/backup-and-restore.md](docs/runbooks/backup-and-restore.md)
 - Warehouse floor SOP template: [docs/operations/pilot-sop-and-ownership.md](docs/operations/pilot-sop-and-ownership.md)
 

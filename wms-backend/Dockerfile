@@ -34,9 +34,10 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=3001
 ENV EXPORT_STORAGE_DIR=/app/data/exports
+ENV EVIDENCE_STORAGE_DIR=/app/data/evidence
 
 RUN apk add --no-cache font-noto-cjk \
-  && mkdir -p /app/data/exports \
+  && mkdir -p /app/data/exports /app/data/evidence \
   && chown -R node:node /app/data
 
 COPY --from=builder --chown=node:node /app/package.json ./package.json

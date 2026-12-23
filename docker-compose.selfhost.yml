@@ -1,0 +1,181 @@
+# Cherry WMS — Hardened Single-Host Self-Hosting Stack (NAS / VPS)
+#
+# Zero-anxiety production deployment with bundled PostgreSQL 16, clean-DB bootstrap
+# (SKIP_SEED=true by default — no fake demo customers or warehouses), fail-fast
+# required secrets (no hardcoded defaults), persistent evidence/export volumes,
+# and optional daily verified pg_dump backups.
+#
+# Quick Start (3 commands):
+#   1. Generate strong random secrets & .env (chmod 600):
+#        node scripts/init-env.mjs --admin-email ops@yourdomain.com --timezone America/Toronto
+#   2. Start stack (add `--profile backup` for automated daily pg_dump + sha256):
+#        docker compose -f docker-compose.selfhost.yml --profile backup up -d --build
+#   3. Safe future upgrades (auto backup + SHA-256 + migrate + health check + rollback):
+#        git pull && node scripts/safe-upgrade.mjs upgrade
+#
+# Full guide: docs/runbooks/self-hosting-nas-vps.md
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cherry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first to generate POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-cherry_wms}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-cherry} -d $${POSTGRES_DB:-cherry_wms}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  init-db:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+      target: bootstrap
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WMS_BACKEND_DIR: /app
+      SKIP_SEED: ${SKIP_SEED:-true}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+      DATABASE_URL_TEST: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+    volumes:
+      - ./scripts:/workspace-scripts:ro
+    command: ["node", "/workspace-scripts/bootstrap-clean-db.mjs", "--allow-prod"]
+    restart: "no"
+
+  backend:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+      target: runner
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-db:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
+      BILLING_TIMEZONE: ${BILLING_TIMEZONE:-UTC}
+      SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-UTC}
+      BILLING_TAX_REG_NO: ${BILLING_TAX_REG_NO:-}
+      EXTRA_CORS_ORIGINS: ${EXTRA_CORS_ORIGINS:-}
+      OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
+      EASYPOST_WEBHOOK_SECRET: ${EASYPOST_WEBHOOK_SECRET:-}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+      JWT_SECRET: ${JWT_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_REFRESH_SECRET}
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?Run "node scripts/init-env.mjs" first to generate CREDENTIALS_ENCRYPTION_KEY}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Set BOOTSTRAP_ADMIN_EMAIL in .env}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD in .env}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Warehouse Admin}
+      BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD: ${BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD:-true}
+      EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
+    volumes:
+      - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
+    expose:
+      - "3001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  frontend:
+    build:
+      context: ./wms-frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      # Safe loopback default for Caddy / Nginx / Cloudflare Tunnel.
+      # For trusted warehouse LAN access on a NAS, set WMS_BIND_HOST=0.0.0.0 in .env.
+      - "${WMS_BIND_HOST:-127.0.0.1}:${WMS_HTTP_PORT:-8080}:80"
+
+  # Scheduled daily logical backup (custom format + SHA-256 sidecar + TOC check).
+  # Stored on host at ./backups/scheduled so Synology Hyper Backup / rclone / rsync can copy off-host.
+  db-backup:
+    image: postgres:16-alpine
+    profiles: ["backup"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-db:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-cherry}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}
+      PGDATABASE: ${POSTGRES_DB:-cherry_wms}
+      BACKUP_INTERVAL_SEC: ${BACKUP_INTERVAL_SEC:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+    volumes:
+      - ./backups/scheduled:/backups
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        while true; do
+          TS=$$(date -u +%Y%m%d-%H%M%S)
+          OUT="/backups/wms-$${TS}.dump"
+          echo "[db-backup] Starting pg_dump -> $${OUT}"
+          if pg_dump --format=custom --compress=6 --no-owner --no-privileges -f "$${OUT}"; then
+            if pg_restore --list "$${OUT}" | grep -Eq 'TABLE DATA public ("User"|User)([[:space:]]|$)'; then
+              (cd /backups && sha256sum "$$(basename "$${OUT}")" > "$$(basename "$${OUT}").sha256")
+              find /backups -name "wms-*.dump*" -mtime +"$${BACKUP_RETENTION_DAYS:-30}" -delete || true
+              echo "[db-backup] OK $${OUT}"
+            else
+              echo "[db-backup] FAILED TOC check $${OUT}" >&2
+              rm -f "$${OUT}"
+            fi
+          else
+            echo "[db-backup] FAILED pg_dump $${OUT}" >&2
+            rm -f "$${OUT}"
+          fi
+          sleep "$${BACKUP_INTERVAL_SEC:-86400}"
+        done
+
+  # Optional local S3-compatible object storage (evidence photos & platform shipping labels).
+  minio:
+    image: minio/minio:latest
+    profiles: ["storage"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY in .env before enabling storage profile}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?Set S3_SECRET_KEY in .env before enabling storage profile}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  pg_data:
+  export_data:
+  evidence_data:
+  minio_data:

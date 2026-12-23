@@ -39,6 +39,7 @@ services:
         condition: service_healthy
     environment:
       WMS_BACKEND_DIR: /app
+      SKIP_SEED: ${SKIP_SEED:-false}
       DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
       DATABASE_URL_TEST: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
     volumes:

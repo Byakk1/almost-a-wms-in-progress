@@ -1,0 +1,245 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const SCRIPTS_DIR = path.join(REPO_ROOT, 'scripts');
+
+function runNodeEsm<T = unknown>(code: string, envOverrides?: Record<string, string>): T {
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    env: { ...process.env, ...envOverrides },
+  });
+  if (res.status !== 0) {
+    throw new Error(`ESM eval failed (exit ${res.status}):\n${res.stderr}\n${res.stdout}`);
+  }
+  const lines = res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return JSON.parse(lines[lines.length - 1] ?? '') as T;
+}
+
+describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, init-env, safe-upgrade)', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cherry-wms-selfhost-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('scripts/bootstrap-clean-db.mjs SKIP_SEED mode', () => {
+    const bootstrapUrl = pathToFileURL(path.join(SCRIPTS_DIR, 'bootstrap-clean-db.mjs')).href;
+
+    it('honors SKIP_SEED=true env var and suppresses --with-demo so production DB stays clean', () => {
+      const parsed = runNodeEsm<{ skipSeed: boolean; withDemo: boolean; allowProd: boolean }>(`
+        import { parseBootstrapArgs } from ${JSON.stringify(bootstrapUrl)};
+        const out = parseBootstrapArgs(['node', 'bootstrap-clean-db.mjs', '--allow-prod', '--with-demo'], { SKIP_SEED: 'true' });
+        console.log(JSON.stringify(out));
+      `);
+      expect(parsed.allowProd).toBe(true);
+      expect(parsed.skipSeed).toBe(true);
+      expect(parsed.withDemo).toBe(false);
+    });
+
+    it('honors --skip-seed CLI flag and defaults to false when unset', () => {
+      const withFlag = runNodeEsm<{ skipSeed: boolean; withDemo: boolean }>(`
+        import { parseBootstrapArgs } from ${JSON.stringify(bootstrapUrl)};
+        const out = parseBootstrapArgs(['node', 'bootstrap-clean-db.mjs', '--skip-seed', '--with-demo'], {});
+        console.log(JSON.stringify(out));
+      `);
+      expect(withFlag.skipSeed).toBe(true);
+      expect(withFlag.withDemo).toBe(false);
+
+      const defaultOff = runNodeEsm<{ skipSeed: boolean; withDemo: boolean }>(`
+        import { parseBootstrapArgs } from ${JSON.stringify(bootstrapUrl)};
+        const out = parseBootstrapArgs(['node', 'bootstrap-clean-db.mjs', '--with-demo'], {});
+        console.log(JSON.stringify(out));
+      `);
+      expect(defaultOff.skipSeed).toBe(false);
+      expect(defaultOff.withDemo).toBe(true);
+    });
+  });
+
+  describe('scripts/init-env.mjs strong secret generator', () => {
+    const initEnvScript = path.join(SCRIPTS_DIR, 'init-env.mjs');
+
+    it('generates distinct 64-hex secrets, strong admin password, SKIP_SEED=true, and never prints secrets to stdout', () => {
+      const envOut = path.join(tmpDir, '.env');
+      const res = spawnSync(
+        process.execPath,
+        [
+          initEnvScript,
+          '--out',
+          envOut,
+          '--admin-email',
+          'ops@warehouse.example',
+          '--timezone',
+          'America/Toronto',
+          '--port',
+          '9080',
+        ],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+
+      expect(res.status).toBe(0);
+      expect(fs.existsSync(envOut)).toBe(true);
+
+      const raw = fs.readFileSync(envOut, 'utf8');
+      const map = Object.fromEntries(
+        raw
+          .split(/\r?\n/)
+          .filter((l) => l && !l.startsWith('#') && l.includes('='))
+          .map((l) => {
+            const idx = l.indexOf('=');
+            return [l.slice(0, idx), l.slice(idx + 1).replace(/^"|"$/g, '')];
+          }),
+      );
+
+      expect(map.JWT_SECRET).toMatch(/^[a-f0-9]{64}$/);
+      expect(map.JWT_REFRESH_SECRET).toMatch(/^[a-f0-9]{64}$/);
+      expect(map.CREDENTIALS_ENCRYPTION_KEY).toMatch(/^[a-f0-9]{64}$/);
+      expect(map.POSTGRES_PASSWORD).toMatch(/^[a-f0-9]{32}$/);
+      expect(map.JWT_SECRET).not.toBe(map.JWT_REFRESH_SECRET);
+      expect(map.JWT_SECRET).not.toBe(map.CREDENTIALS_ENCRYPTION_KEY);
+      expect(map.BOOTSTRAP_ADMIN_EMAIL).toBe('ops@warehouse.example');
+      expect(map.BOOTSTRAP_ADMIN_PASSWORD.length).toBeGreaterThanOrEqual(16);
+      expect(map.BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD).toBe('true');
+      expect(map.SKIP_SEED).toBe('true');
+      expect(map.BILLING_TIMEZONE).toBe('America/Toronto');
+      expect(map.WMS_HTTP_PORT).toBe('9080');
+      expect(map.DATABASE_URL).toContain(`:${map.POSTGRES_PASSWORD}@postgres:5432/cherry_wms`);
+
+      // Security invariant: raw secrets must never leak to stdout
+      expect(res.stdout).not.toContain(map.JWT_SECRET);
+      expect(res.stdout).not.toContain(map.JWT_REFRESH_SECRET);
+      expect(res.stdout).not.toContain(map.CREDENTIALS_ENCRYPTION_KEY);
+      expect(res.stdout).not.toContain(map.POSTGRES_PASSWORD);
+
+      // Refuses to overwrite existing .env without --force
+      const second = spawnSync(process.execPath, [initEnvScript, '--out', envOut], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      expect(second.status).not.toBe(0);
+      expect(second.stderr).toContain('Refusing to overwrite existing file');
+
+      // Allows overwrite when --force is explicitly passed
+      const forced = spawnSync(process.execPath, [initEnvScript, '--out', envOut, '--force', '--with-demo'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      expect(forced.status).toBe(0);
+      expect(fs.readFileSync(envOut, 'utf8')).toContain('SKIP_SEED=false');
+    });
+  });
+
+  describe('scripts/safe-upgrade.mjs SHA-256 verification, TOC guard & dry-run plan', () => {
+    const safeUpgradeScript = path.join(SCRIPTS_DIR, 'safe-upgrade.mjs');
+    const safeUpgradeUrl = pathToFileURL(safeUpgradeScript).href;
+
+    it('writes & verifies .sha256 sidecars, rejects tampered dumps and missing sidecars', () => {
+      const dumpFile = path.join(tmpDir, 'pre-upgrade-test.dump');
+      fs.writeFileSync(dumpFile, Buffer.from('PGDMP-synthetic-backup-payload-v1'));
+
+      const written = runNodeEsm<{ sidecarPath: string; digest: string }>(`
+        import { writeSha256Sidecar, verifySha256Sidecar } from ${JSON.stringify(safeUpgradeUrl)};
+        const w = writeSha256Sidecar(${JSON.stringify(dumpFile)});
+        const v = verifySha256Sidecar(${JSON.stringify(dumpFile)});
+        if (!v.ok || v.digest !== w.digest) throw new Error('verify failed');
+        console.log(JSON.stringify(w));
+      `);
+      expect(written.digest).toMatch(/^[a-f0-9]{64}$/);
+      expect(fs.existsSync(written.sidecarPath)).toBe(true);
+
+      // CLI verify-backup succeeds
+      const okCli = spawnSync(
+        process.execPath,
+        [safeUpgradeScript, 'verify-backup', '--backup', dumpFile],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(okCli.status).toBe(0);
+      expect(okCli.stdout).toContain('BACKUP OK');
+
+      // Tampering a single byte causes CLI verify-backup AND rollback to fail-closed
+      fs.appendFileSync(dumpFile, 'X');
+      const badCli = spawnSync(
+        process.execPath,
+        [safeUpgradeScript, 'verify-backup', '--backup', dumpFile],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(badCli.status).not.toBe(0);
+      expect(badCli.stderr).toContain('SHA-256 checksum mismatch');
+
+      // Rollback without --yes is blocked immediately
+      const noYes = spawnSync(
+        process.execPath,
+        [safeUpgradeScript, '--rollback', dumpFile],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(noYes.status).not.toBe(0);
+      expect(noYes.stderr).toContain('Refusing destructive rollback without --yes');
+
+      // Rollback with --yes STILL fails-closed on checksum mismatch before touching DB
+      const badRollback = spawnSync(
+        process.execPath,
+        [safeUpgradeScript, '--rollback', dumpFile, '--yes', '--direct', '--url', 'postgresql://u:p@127.0.0.1:5432/db'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(badRollback.status).not.toBe(0);
+      expect(badRollback.stderr).toContain('SHA-256 checksum mismatch');
+    });
+
+    it('validates pg_restore TOC for core Cherry WMS tables and prints dry-run upgrade plan', () => {
+      const tocRes = runNodeEsm<{ good: { ok: boolean }; bad: { ok: boolean; missing: string[] } }>(`
+        import { validateDumpToc } from ${JSON.stringify(safeUpgradeUrl)};
+        const good = validateDumpToc([
+          '3001; 0 1234 TABLE DATA public "User" cherry',
+          '3002; 0 1235 TABLE DATA public "Warehouse" cherry',
+          '3003; 0 1236 TABLE DATA public OutboundOrder cherry',
+          '3004; 0 1237 TABLE DATA public Inventory cherry',
+        ].join('\\n'));
+        const bad = validateDumpToc('3001; 0 1234 TABLE DATA public "User" cherry');
+        console.log(JSON.stringify({ good, bad }));
+      `);
+      expect(tocRes.good.ok).toBe(true);
+      expect(tocRes.bad.ok).toBe(false);
+      expect(tocRes.bad.missing).toEqual(['Warehouse', 'OutboundOrder', 'Inventory']);
+
+      // Dry-run prints all planned upgrade steps without mutating anything
+      const envFile = path.join(tmpDir, '.env');
+      fs.writeFileSync(envFile, 'POSTGRES_USER=cherry\nPOSTGRES_DB=cherry_wms\nWMS_HTTP_PORT=8080\n', 'utf8');
+      const dryRes = spawnSync(
+        process.execPath,
+        [safeUpgradeScript, 'upgrade', '--dry-run', '--env-file', envFile, '--backup-dir', path.join(tmpDir, 'bk')],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(dryRes.status).toBe(0);
+      expect(dryRes.stdout).toContain('[DRY-RUN]');
+      expect(dryRes.stdout).toContain('pg_dump');
+      expect(dryRes.stdout).toContain('migrate-sql.mjs up --allow-prod');
+      expect(dryRes.stdout).toContain('/api/v1/health?mode=live');
+    });
+  });
+
+  describe('docker-compose.selfhost.yml production hardening', () => {
+    it('enforces SKIP_SEED=true default, fail-fast required secrets, and mounts evidence + export volumes', () => {
+      const compose = fs.readFileSync(path.join(REPO_ROOT, 'docker-compose.selfhost.yml'), 'utf8');
+      expect(compose).toContain('SKIP_SEED: ${SKIP_SEED:-true}');
+      expect(compose).toContain('${POSTGRES_PASSWORD:?');
+      expect(compose).toContain('${JWT_SECRET:?');
+      expect(compose).toContain('${JWT_REFRESH_SECRET:?');
+      expect(compose).toContain('${CREDENTIALS_ENCRYPTION_KEY:?');
+      expect(compose).toContain('export_data:/app/data/exports');
+      expect(compose).toContain('evidence_data:/app/data/evidence');
+      expect(compose).not.toContain('cherry_local_dev');
+      expect(compose).not.toContain('minioadmin');
+    });
+  });
+});

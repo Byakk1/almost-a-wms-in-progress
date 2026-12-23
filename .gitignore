@@ -59,6 +59,7 @@
 *.sql.gz
 *.backup
 /wms-backups/
+/backups/
 
 # ── Dependencies & build output ──
 node_modules/
