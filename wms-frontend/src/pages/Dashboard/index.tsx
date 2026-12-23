@@ -576,18 +576,18 @@ const Dashboard: React.FC = () => {
           const isSelected = selectedOrder?.id === r.id;
           return (
             <div
-              className="flex items-center gap-2 pl-2 -ml-2 transition-all duration-120"
+              className="flex items-center gap-2 pl-2.5 -ml-2.5 transition-all duration-120"
               style={{
                 borderLeft: isSelected
-                  ? '3px solid var(--text-heading)'
+                  ? '3px solid var(--primary)'
                   : '3px solid transparent',
               }}
             >
               <span
-                className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
+                className="inline-block h-2 w-2 rounded-full shrink-0"
                 style={{
                   backgroundColor:
-                    r.sourceType === 'receiving' ? 'var(--status-green)' : 'var(--text-heading)',
+                    r.sourceType === 'receiving' ? 'var(--chart-2)' : 'var(--chart-1)',
                 }}
               />
               <span className="font-semibold text-v4-heading">{r.orderNo}</span>
@@ -740,8 +740,7 @@ const Dashboard: React.FC = () => {
           <button
             type="button"
             onClick={() => setQuickOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-opacity hover:opacity-90 cursor-pointer border-0"
-            style={{ backgroundColor: 'var(--text-heading)', color: 'var(--bg-card)' }}
+            className="v4-btn-primary h-8 px-4 text-[12px]"
           >
             <span>{tr('Quick Action', '快捷作业')}</span>
             <ArrowUpRightIcon size={13} />
@@ -779,9 +778,9 @@ const Dashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Row 1: Priority Actions Today (Card Body = In-Place Filter, ↗ Button = Direct Jump) */}
+      {/* Row 1: Priority Actions Today (V4 22px floating cards: body = in-place filter, ↗ = direct jump) */}
       <div>
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2.5 flex items-center justify-between">
           <span className="text-[12px] font-semibold uppercase tracking-wider text-v4-muted">
             {tr('Priority Actions Today', '今日优先处理')}
           </span>
@@ -789,7 +788,7 @@ const Dashboard: React.FC = () => {
             {tr('Click card to filter in place · Click ↗ to open full page', '点卡片原地聚焦筛选 · 点右上角 ↗ 直达完整页面')}
           </span>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {priorityActions.map((card) => (
             <div
               key={card.key}
@@ -802,16 +801,12 @@ const Dashboard: React.FC = () => {
                   card.onCardClick();
                 }
               }}
-              className="group flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-card)',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="v4-card group flex flex-col justify-between p-4 text-left transition-all duration-150 hover:-translate-y-0.5 cursor-pointer"
             >
               <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <span
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[12px]"
                     style={{
                       backgroundColor:
                         card.tone === 'red'
@@ -820,7 +815,7 @@ const Dashboard: React.FC = () => {
                             ? 'var(--status-amber-bg)'
                             : card.tone === 'green'
                               ? 'var(--status-green-bg)'
-                              : 'var(--bg-elevated)',
+                              : 'var(--primary-tint)',
                       color:
                         card.tone === 'red'
                           ? 'var(--status-red)'
@@ -828,12 +823,12 @@ const Dashboard: React.FC = () => {
                             ? 'var(--status-amber)'
                             : card.tone === 'green'
                               ? 'var(--status-green)'
-                              : 'var(--text-heading)',
+                              : 'var(--primary)',
                     }}
                   >
                     {card.icon}
                   </span>
-                  <span className="text-[13px] font-semibold text-v4-heading truncate">
+                  <span className="text-[13px] font-bold text-v4-heading truncate">
                     {card.title}
                   </span>
                 </div>
@@ -846,7 +841,7 @@ const Dashboard: React.FC = () => {
                       e.stopPropagation();
                       card.onJumpClick();
                     }}
-                    className="flex h-6 w-6 items-center justify-center rounded-md border-0 bg-transparent text-v4-muted hover:bg-v4-elevated hover:text-v4-heading cursor-pointer transition-colors duration-120"
+                    className="flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-v4-muted hover:text-v4-primary cursor-pointer transition-colors duration-120"
                   >
                     <ArrowUpRightIcon
                       size={14}
@@ -855,7 +850,7 @@ const Dashboard: React.FC = () => {
                   </button>
                 </span>
               </div>
-              <p className="mt-2 mb-0 text-[11.5px] leading-relaxed text-v4-muted line-clamp-2">
+              <p className="mt-2.5 mb-0 text-[11.5px] leading-relaxed text-v4-muted line-clamp-2">
                 {card.summary}
               </p>
             </div>
@@ -863,17 +858,16 @@ const Dashboard: React.FC = () => {
         </div>
       </div>
 
-      {/* Row 2: 4 Live-Scrubbing Monochrome KPI Cards with Interactive SVG Micro-Charts */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+      {/* Row 2: 4 V4 Floating KPI Cards with Live-Scrubbing Micro-Charts (--chart-1..3 / --primary) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {/* Card 1: Today's Outbound + Interactive 7d Sparkline */}
         <div
           onClick={() => openPage('/outbound/picking', 'Outbound Shipping')}
           onMouseLeave={() => setHoverOutIdx(null)}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          className="v4-card p-5 cursor-pointer transition-transform duration-150 hover:-translate-y-0.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-v4-muted">
+            <span className="text-[12px] font-semibold text-v4-muted">
               {outScrubbing
                 ? tr(`Outbound · ${labels7[hoverOutIdx!] ?? ''}`, `出库量 · ${labels7[hoverOutIdx!] ?? ''}`)
                 : tr("Today's Outbound", '今日出库件数')}
@@ -884,7 +878,7 @@ const Dashboard: React.FC = () => {
             <AnimatedNumber
               value={outDisplayVal}
               instant={outScrubbing}
-              className="text-[24px] font-bold tracking-tight text-v4-heading"
+              className="text-[26px] font-extrabold tracking-tight text-v4-heading"
             />
             <span className="text-[12px] text-v4-muted tabular-nums">{outSubLabel}</span>
           </div>
@@ -893,7 +887,7 @@ const Dashboard: React.FC = () => {
               values={out7Series}
               hoveredIdx={hoverOutIdx}
               onHoverIdx={setHoverOutIdx}
-              strokeColor="var(--text-heading)"
+              strokeColor="var(--chart-1)"
               height={40}
             />
           </div>
@@ -903,11 +897,10 @@ const Dashboard: React.FC = () => {
         <div
           onClick={() => openPage('/inbound/receiving', 'Inbound Receiving')}
           onMouseLeave={() => setHoverInIdx(null)}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          className="v4-card p-5 cursor-pointer transition-transform duration-150 hover:-translate-y-0.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-v4-muted">
+            <span className="text-[12px] font-semibold text-v4-muted">
               {inScrubbing
                 ? tr(`Inbound · ${labels7[hoverInIdx!] ?? ''}`, `入库量 · ${labels7[hoverInIdx!] ?? ''}`)
                 : tr("Today's Inbound", '今日入库件数')}
@@ -918,7 +911,7 @@ const Dashboard: React.FC = () => {
             <AnimatedNumber
               value={inDisplayVal}
               instant={inScrubbing}
-              className="text-[24px] font-bold tracking-tight text-v4-heading"
+              className="text-[26px] font-extrabold tracking-tight text-v4-heading"
             />
             <span className="text-[12px] text-v4-muted tabular-nums">{inSubLabel}</span>
           </div>
@@ -935,23 +928,25 @@ const Dashboard: React.FC = () => {
         {/* Card 3: Bin Utilization + Interactive 4x10 Waffle Dot Matrix */}
         <div
           onClick={() => openPage('/warehouse/location', 'Bin Location Map')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          className="v4-card p-5 cursor-pointer transition-transform duration-150 hover:-translate-y-0.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-v4-muted">
+            <span className="text-[12px] font-semibold text-v4-muted">
               {hoveredZone
                 ? tr(`Zone ${hoveredZone}`, `库区 ${hoveredZone}`)
                 : tr('Bin Utilization', '库位占用率')}
             </span>
-            <span className="text-[11.5px] font-semibold tabular-nums text-v4-heading">
+            <span
+              className="rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums"
+              style={{ backgroundColor: 'var(--primary-tint)', color: 'var(--primary)' }}
+            >
               {capData ? `${capData.utilizationRate}%` : '—'}
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-1.5">
             <AnimatedNumber
               value={capData ? capUsed : null}
-              className="text-[24px] font-bold tracking-tight text-v4-heading"
+              className="text-[26px] font-extrabold tracking-tight text-v4-heading"
             />
             <span className="text-[12px] text-v4-muted tabular-nums">
               / {capData ? capData.total.toLocaleString() : '—'} {tr('bins', '库位')}
@@ -972,11 +967,10 @@ const Dashboard: React.FC = () => {
         {/* Card 4: Active SKUs & Handover Queue + Interactive Segmented Bar */}
         <div
           onClick={() => openPage('/warehouse/inventory', 'Inventory Stock')}
-          className="rounded-xl border p-4 cursor-pointer transition-all duration-150 hover:-translate-y-[1px] hover:shadow-sm"
-          style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          className="v4-card p-5 cursor-pointer transition-transform duration-150 hover:-translate-y-0.5"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-medium text-v4-muted">
+            <span className="text-[12px] font-semibold text-v4-muted">
               {tr('In-Stock SKUs', '在库活跃 SKU')}
             </span>
             <span className="text-[11.5px] text-v4-muted tabular-nums">
@@ -986,7 +980,7 @@ const Dashboard: React.FC = () => {
           <div className="mt-2 flex items-baseline gap-1.5">
             <AnimatedNumber
               value={stats.data?.totalSkus}
-              className="text-[24px] font-bold tracking-tight text-v4-heading"
+              className="text-[26px] font-extrabold tracking-tight text-v4-heading"
             />
             <span className="text-[12px] text-v4-muted tabular-nums">
               / {todoMap.inventory ?? 0} {tr('low stock', '低库存')}
@@ -999,13 +993,13 @@ const Dashboard: React.FC = () => {
                   key: 'healthy',
                   label: tr('Healthy SKUs', '库存健康'),
                   value: Math.max(0, (stats.data?.totalSkus ?? 0) - (todoMap.inventory ?? 0)),
-                  color: 'var(--text-heading)',
+                  color: 'var(--chart-1)',
                 },
                 {
                   key: 'low',
                   label: tr('Low Stock', '低库存预警'),
                   value: todoMap.inventory ?? 0,
-                  color: 'var(--status-amber)',
+                  color: 'var(--chart-2)',
                 },
                 {
                   key: 'exc',
@@ -1073,17 +1067,17 @@ const Dashboard: React.FC = () => {
                 {
                   label: tr(`Stored ${storedPct}%`, `已占用 ${storedPct}%`),
                   value: capData?.occupied ?? 0,
-                  color: 'var(--text-heading)',
+                  color: 'var(--chart-1)',
                 },
                 {
                   label: tr(`Reserved ${reservedPct}%`, `预留 ${reservedPct}%`),
                   value: capData?.reserved ?? 0,
-                  color: 'var(--status-amber)',
+                  color: 'var(--chart-2)',
                 },
                 {
                   label: tr(`Available ${emptyPct}%`, `空闲 ${emptyPct}%`),
                   value: capData?.empty ?? 1,
-                  color: 'var(--border-subtle)',
+                  color: 'var(--chart-3)',
                 },
               ]}
             />
@@ -1115,12 +1109,12 @@ const Dashboard: React.FC = () => {
                           'Bin Location Map',
                         )
                       }
-                      className="w-full rounded-lg border-0 bg-transparent px-1.5 py-1 text-left cursor-pointer transition-colors duration-120 hover:bg-v4-elevated"
+                      className="w-full rounded-xl border-0 bg-transparent px-2 py-1.5 text-left cursor-pointer transition-colors duration-120 hover:bg-v4-elevated"
                     >
                       <div className="flex items-center justify-between text-[11.5px] tabular-nums">
-                        <span className="font-medium text-v4-heading truncate flex items-center gap-1">
+                        <span className="font-semibold text-v4-heading truncate flex items-center gap-1">
                           <span>{z.zone}</span>
-                          {isHov && <ArrowUpRightIcon size={11} className="text-v4-muted" />}
+                          {isHov && <ArrowUpRightIcon size={11} className="text-v4-primary" />}
                         </span>
                         <span className="text-v4-muted">
                           {z.occupied + z.reserved}/{z.total} ({pct}%)
@@ -1128,7 +1122,7 @@ const Dashboard: React.FC = () => {
                       </div>
                       <div
                         className="mt-1 h-[5px] w-full overflow-hidden rounded-full"
-                        style={{ backgroundColor: 'var(--bg-elevated)' }}
+                        style={{ backgroundColor: 'var(--chart-track)' }}
                       >
                         <div
                           className="h-full rounded-full"
@@ -1139,7 +1133,7 @@ const Dashboard: React.FC = () => {
                                 ? 'var(--status-red)'
                                 : pct >= 75
                                   ? 'var(--status-amber)'
-                                  : 'var(--text-heading)',
+                                  : 'var(--chart-1)',
                             transition: 'width 180ms cubic-bezier(0.22, 1, 0.36, 1)',
                           }}
                         />
@@ -1225,9 +1219,9 @@ const Dashboard: React.FC = () => {
                   onClick={() => setPinnedDateLabel(null)}
                   className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
                   style={{
-                    borderColor: 'var(--text-heading)',
-                    backgroundColor: 'var(--bg-elevated)',
-                    color: 'var(--text-heading)',
+                    borderColor: 'var(--primary)',
+                    backgroundColor: 'var(--primary-tint)',
+                    color: 'var(--primary)',
                   }}
                 >
                   <span>{tr(`Filtered: ${pinnedDateLabel}`, `已筛选：${pinnedDateLabel}`)}</span>

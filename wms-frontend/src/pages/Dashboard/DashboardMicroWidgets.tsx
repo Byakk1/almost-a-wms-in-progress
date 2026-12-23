@@ -56,7 +56,6 @@ export const AnimatedNumber: React.FC<{
 
     const tick = (now: number) => {
       const t = Math.min(1, (now - startTs) / duration);
-      // cubic ease-out (0.22, 1, 0.36, 1 approximation)
       const eased = 1 - Math.pow(1 - t, 3);
       const next = Math.round(startVal + diff * eased);
       setDisplay(next);
@@ -82,7 +81,7 @@ export const AnimatedNumber: React.FC<{
   );
 };
 
-/** Sliding-pill segmented control with 160ms spring-like ease indicator. */
+/** V4 pill-shaped sliding segmented control with 160ms spring-like ease indicator. */
 export interface SlidingSegmentedOption<T extends string> {
   readonly value: T;
   readonly label: string;
@@ -132,12 +131,12 @@ export function SlidingSegmented<T extends string>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
-  const padCls = size === 'sm' ? 'h-7 px-2.5 text-[11.5px]' : 'h-8 px-3 text-[12px]';
+  const padCls = size === 'sm' ? 'h-7 px-3 text-[11.5px]' : 'h-8 px-3.5 text-[12px]';
 
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex items-center rounded-lg p-[3px] border select-none"
+      className="relative inline-flex items-center rounded-full p-[3px] border select-none"
       style={{
         backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-subtle)',
@@ -146,14 +145,16 @@ export function SlidingSegmented<T extends string>({
       {pill.ready && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-[3px] bottom-[3px] rounded-[6px] shadow-xs"
+          className="pointer-events-none absolute top-[3px] bottom-[3px] rounded-full"
           style={{
             left: 0,
             width: pill.width,
             transform: `translate3d(${pill.left}px, 0, 0)`,
             backgroundColor: 'var(--bg-card)',
-            border: '1px solid var(--border-subtle)',
-            transition: 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1)',
+            border: '1px solid var(--card-border)',
+            boxShadow: 'var(--row-shadow)',
+            transition:
+              'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
         />
       )}
@@ -167,16 +168,16 @@ export function SlidingSegmented<T extends string>({
             }}
             type="button"
             onClick={() => onChange(opt.value)}
-            className={`relative z-10 inline-flex items-center gap-1.5 rounded-[6px] border-0 bg-transparent font-medium cursor-pointer transition-colors duration-120 ${padCls}`}
+            className={`relative z-10 inline-flex items-center gap-1.5 rounded-full border-0 bg-transparent font-semibold cursor-pointer transition-colors duration-120 ${padCls}`}
             style={{
-              color: active ? 'var(--text-heading)' : 'var(--text-secondary)',
+              color: active ? 'var(--primary)' : 'var(--text-secondary)',
             }}
           >
             <span>{opt.label}</span>
             {opt.count !== undefined && (
               <span
-                className="tabular-nums text-[10.5px] font-semibold"
-                style={{ opacity: active ? 0.85 : 0.6 }}
+                className="tabular-nums text-[10.5px] font-bold"
+                style={{ opacity: active ? 0.9 : 0.6 }}
               >
                 {opt.count}
               </span>
@@ -239,14 +240,14 @@ export const DeltaPill: React.FC<{ current: number; previous: number }> = ({
   );
 };
 
-/** Interactive SVG sparkline that scrubs the parent KPI card headline on hover. */
+/** Interactive V4 SVG sparkline using --chart-1 / --primary-glow that scrubs parent KPI on hover. */
 export const MiniSparkline: React.FC<{
   values: readonly number[];
   hoveredIdx: number | null;
   onHoverIdx: (idx: number | null) => void;
   strokeColor?: string;
   height?: number;
-}> = ({ values, hoveredIdx, onHoverIdx, strokeColor = 'var(--text-heading)', height = 42 }) => {
+}> = ({ values, hoveredIdx, onHoverIdx, strokeColor = 'var(--chart-1)', height = 42 }) => {
   const safe = values.length > 1 ? values : [0, values[0] ?? 0];
   const W = 180;
   const H = height;
@@ -280,17 +281,17 @@ export const MiniSparkline: React.FC<{
       aria-label="7-day trend sparkline"
     >
       <defs>
-        <linearGradient id="dashMiniSparkFillV46" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.16" />
+        <linearGradient id="dashMiniSparkFillV47" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.24" />
           <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path d={area} fill="url(#dashMiniSparkFillV46)" />
+      <path d={area} fill="url(#dashMiniSparkFillV47)" />
       <path
         d={line}
         fill="none"
         stroke={strokeColor}
-        strokeWidth="1.9"
+        strokeWidth="2.1"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -300,19 +301,22 @@ export const MiniSparkline: React.FC<{
           y1={2}
           x2={focusPt.x}
           y2={H}
-          stroke="var(--border-strong, var(--border-subtle))"
-          strokeWidth="1"
+          stroke="var(--chart-2)"
+          strokeWidth="1.1"
           strokeDasharray="2 2"
         />
       )}
       <circle
         cx={focusPt.x}
         cy={focusPt.y}
-        r={hoveredIdx !== null ? 4 : 3}
+        r={hoveredIdx !== null ? 4.4 : 3.2}
         fill="var(--bg-card)"
         stroke={strokeColor}
-        strokeWidth="2.2"
-        style={{ transition: 'cx 120ms ease, cy 120ms ease, r 120ms ease' }}
+        strokeWidth="2.4"
+        style={{
+          filter: hoveredIdx !== null ? 'drop-shadow(0 0 6px var(--primary-glow))' : undefined,
+          transition: 'cx 120ms ease, cy 120ms ease, r 120ms ease',
+        }}
       />
       {pts.map((p, idx) => (
         <rect
@@ -330,7 +334,7 @@ export const MiniSparkline: React.FC<{
   );
 };
 
-/** Interactive 7-bar monochrome vertical mini bar chart that scrubs parent KPI card on hover. */
+/** Interactive 7-bar V4 mini bar chart using --chart-1 (active) & --chart-3 (inactive). */
 export const MiniBarSpark: React.FC<{
   values: readonly number[];
   hoveredIdx: number | null;
@@ -371,10 +375,13 @@ export const MiniBarSpark: React.FC<{
               y={y}
               width={barW}
               height={barH}
-              rx="3"
-              fill={isFocus ? 'var(--text-heading)' : 'var(--border-strong, var(--border-subtle))'}
-              opacity={isFocus ? 0.95 : hoveredIdx !== null ? 0.42 : 0.7}
-              style={{ transition: 'fill 120ms ease, opacity 120ms ease, height 150ms ease, y 150ms ease' }}
+              rx="3.5"
+              fill={isFocus ? 'var(--chart-1)' : 'var(--chart-3)'}
+              opacity={isFocus ? 1 : hoveredIdx !== null ? 0.5 : 0.85}
+              style={{
+                filter: isFocus && hoveredIdx !== null ? 'drop-shadow(0 0 6px var(--primary-glow))' : undefined,
+                transition: 'fill 120ms ease, opacity 120ms ease, height 150ms ease, y 150ms ease',
+              }}
             />
           </g>
         );
@@ -385,7 +392,7 @@ export const MiniBarSpark: React.FC<{
 
 export type CapacityBucket = 'occupied' | 'reserved' | 'empty';
 
-/** Interactive 4x10 dot-matrix waffle grid with bucket hover highlight & mini tooltip pill. */
+/** Interactive 4x10 V4 waffle grid (--chart-1 occupied / --chart-2 reserved / --chart-track empty). */
 export const MiniWaffleGrid: React.FC<{
   occupied: number;
   reserved: number;
@@ -424,11 +431,11 @@ export const MiniWaffleGrid: React.FC<{
     <div className="relative" onMouseLeave={() => onHoverBucket(null)}>
       {activeBucket && (
         <div
-          className="pointer-events-none absolute -top-7 right-0 z-20 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shadow-sm whitespace-nowrap"
+          className="pointer-events-none absolute -top-8 right-0 z-20 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold tabular-nums whitespace-nowrap"
           style={{
-            backgroundColor: 'var(--bg-card)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-heading)',
+            backgroundColor: 'var(--tooltip-bg)',
+            color: 'var(--tooltip-text)',
+            boxShadow: 'var(--popover-shadow)',
           }}
         >
           {bucketInfo[activeBucket].label}: {bucketInfo[activeBucket].count} ({bucketInfo[activeBucket].pct}%)
@@ -443,26 +450,26 @@ export const MiniWaffleGrid: React.FC<{
             idx < occCells ? 'occupied' : idx < occCells + resCells ? 'reserved' : 'empty';
           const bg =
             bucket === 'occupied'
-              ? 'var(--text-heading)'
+              ? 'var(--chart-1)'
               : bucket === 'reserved'
-                ? 'var(--status-amber)'
-                : 'var(--border-subtle)';
+                ? 'var(--chart-2)'
+                : 'var(--chart-track)';
           const highlighted = activeBucket === null || activeBucket === bucket;
-          const opacity = highlighted
-            ? bucket === 'empty'
-              ? 0.65
-              : 0.92
-            : 0.22;
+          const opacity = highlighted ? 1 : 0.25;
 
           return (
             <span
               key={idx}
               onMouseEnter={() => onHoverBucket(bucket)}
-              className="block h-[8px] rounded-[2px] cursor-crosshair"
+              className="block h-[8px] rounded-[2.5px] cursor-crosshair"
               style={{
                 backgroundColor: bg,
                 opacity,
-                transform: activeBucket === bucket ? 'scale(1.08)' : 'scale(1)',
+                transform: activeBucket === bucket ? 'scale(1.09)' : 'scale(1)',
+                boxShadow:
+                  activeBucket === bucket && bucket === 'occupied'
+                    ? '0 0 6px var(--primary-glow)'
+                    : undefined,
                 transition: 'opacity 120ms ease, transform 120ms ease',
               }}
             />
@@ -473,7 +480,7 @@ export const MiniWaffleGrid: React.FC<{
   );
 };
 
-/** Interactive segmented bar with subtle hover readout. */
+/** Interactive V4 segmented bar with dark tooltip bubble on hover. */
 export const MiniSegmentedBar: React.FC<{
   segments: ReadonlyArray<{ key: string; label: string; value: number; color: string }>;
 }> = ({ segments }) => {
@@ -488,11 +495,11 @@ export const MiniSegmentedBar: React.FC<{
     <div className="relative" onMouseLeave={() => setHoveredKey(null)}>
       {activeSeg && (
         <div
-          className="pointer-events-none absolute -top-7 right-0 z-20 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums shadow-sm whitespace-nowrap"
+          className="pointer-events-none absolute -top-8 right-0 z-20 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold tabular-nums whitespace-nowrap"
           style={{
-            backgroundColor: 'var(--bg-card)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-heading)',
+            backgroundColor: 'var(--tooltip-bg)',
+            color: 'var(--tooltip-text)',
+            boxShadow: 'var(--popover-shadow)',
           }}
         >
           {activeSeg.label}: {activeSeg.value.toLocaleString()} ({Math.round((activeSeg.value / total) * 100)}%)
@@ -500,7 +507,7 @@ export const MiniSegmentedBar: React.FC<{
       )}
       <div
         className="flex h-[9px] w-full overflow-hidden rounded-full gap-[2px]"
-        style={{ backgroundColor: 'var(--bg-elevated)' }}
+        style={{ backgroundColor: 'var(--chart-track)' }}
       >
         {segments.map((seg) => {
           const pct = (Math.max(0, seg.value) / total) * 100;
@@ -514,7 +521,7 @@ export const MiniSegmentedBar: React.FC<{
               style={{
                 width: `${pct}%`,
                 backgroundColor: seg.color,
-                opacity: dimmed ? 0.35 : 0.95,
+                opacity: dimmed ? 0.35 : 0.96,
                 transition: 'width 180ms ease, opacity 120ms ease',
               }}
             />
@@ -539,12 +546,11 @@ export interface ComboDayPoint {
 }
 
 /**
- * V4.6 Magnetic Bar + Line Combo Chart:
- * - Tooltip hidden until hover or click-pin (zero default occlusion).
- * - Vertical crosshair & rich popover glide smoothly with 120ms cubic-bezier(0.22, 1, 0.36, 1).
- * - Clickable legend isolates Outbound or Inbound series.
- * - Click any bar to pin/unpin date and cross-filter the Recent Operations Orders table below.
- * - Rich Top-4 Customer (3PL) / Carrier (1PL) animated breakdown bars inside popover.
+ * V4.6 Magnetic Bar + Line Combo Chart strictly aligned with Cherry WMS V4 Dual Theme:
+ * - Light: Deep Navy #122E8A (--chart-1) / Medium Indigo #5C73C4 (--chart-2) / Soft Slate #B7C2E6 (--chart-3)
+ * - Dark:  Cherry Pink #E6397C (--chart-1) / Rose #F08AB0 (--chart-2) / Plum #6B2A44 (--chart-3)
+ * - Tooltip hidden until hover or click-pin, styled with --tooltip-bg / --tooltip-text / --popover-shadow.
+ * - 120ms cubic-bezier(0.22, 1, 0.36, 1) magnetic crosshair & popover glide + Top-4 breakdown bars.
  */
 export const ThroughputComboChart: React.FC<{
   points: readonly ComboDayPoint[];
@@ -644,9 +650,8 @@ export const ThroughputComboChart: React.FC<{
   const breakdown = sel.breakdown ?? [];
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
-  const tipWidth = 236;
+  const tipWidth = 240;
   const selPxX = (sel.cx / W) * wrapWidth;
-  // Flip smoothly to left of bar when near right edge so popover never clips
   const rawTipLeft =
     selPxX + 18 + tipWidth > wrapWidth
       ? Math.max(8, selPxX - tipWidth - 18)
@@ -664,40 +669,48 @@ export const ThroughputComboChart: React.FC<{
           <button
             type="button"
             onClick={() => toggleSeries('outbound')}
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer transition-all duration-120"
+            className="inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer transition-all duration-120"
             style={{
               borderColor:
-                seriesMode === 'outbound' ? 'var(--text-heading)' : 'var(--border-subtle)',
+                seriesMode === 'outbound' ? 'var(--primary)' : 'var(--border-subtle)',
               backgroundColor:
-                seriesMode === 'outbound' ? 'var(--bg-elevated)' : 'transparent',
+                seriesMode === 'outbound' ? 'var(--primary-tint)' : 'transparent',
               color:
-                seriesMode === 'inbound' ? 'var(--text-secondary)' : 'var(--text-heading)',
-              opacity: seriesMode === 'inbound' ? 0.45 : 1,
+                seriesMode === 'outbound'
+                  ? 'var(--primary)'
+                  : seriesMode === 'inbound'
+                    ? 'var(--text-secondary)'
+                    : 'var(--text-primary)',
+              opacity: seriesMode === 'inbound' ? 0.48 : 1,
             }}
           >
             <span
               className="inline-block h-2.5 w-2.5 rounded-[3px]"
-              style={{ backgroundColor: 'var(--text-heading)' }}
+              style={{ backgroundColor: 'var(--chart-1)' }}
             />
             <span>{outboundLabel}</span>
           </button>
           <button
             type="button"
             onClick={() => toggleSeries('inbound')}
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer transition-all duration-120"
+            className="inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer transition-all duration-120"
             style={{
               borderColor:
-                seriesMode === 'inbound' ? 'var(--status-green)' : 'var(--border-subtle)',
+                seriesMode === 'inbound' ? 'var(--chart-2)' : 'var(--border-subtle)',
               backgroundColor:
-                seriesMode === 'inbound' ? 'var(--status-green-bg)' : 'transparent',
+                seriesMode === 'inbound' ? 'var(--primary-tint-soft)' : 'transparent',
               color:
-                seriesMode === 'outbound' ? 'var(--text-secondary)' : 'var(--text-heading)',
-              opacity: seriesMode === 'outbound' ? 0.45 : 1,
+                seriesMode === 'inbound'
+                  ? 'var(--primary)'
+                  : seriesMode === 'outbound'
+                    ? 'var(--text-secondary)'
+                    : 'var(--text-primary)',
+              opacity: seriesMode === 'outbound' ? 0.48 : 1,
             }}
           >
             <span
               className="inline-block h-[2.5px] w-3.5 rounded-full"
-              style={{ backgroundColor: 'var(--status-green)' }}
+              style={{ backgroundColor: 'var(--chart-2)' }}
             />
             <span>{inboundLabel}</span>
           </button>
@@ -707,18 +720,23 @@ export const ThroughputComboChart: React.FC<{
             <button
               type="button"
               onClick={() => onTogglePinDate(null)}
-              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
               style={{
-                borderColor: 'var(--text-heading)',
-                backgroundColor: 'var(--bg-elevated)',
-                color: 'var(--text-heading)',
+                borderColor: 'var(--primary)',
+                backgroundColor: 'var(--primary-tint)',
+                color: 'var(--primary)',
               }}
             >
               <span>{tr(`Pinned: ${pinnedDateLabel}`, `已钉选：${pinnedDateLabel}`)}</span>
               <span>×</span>
             </button>
           ) : (
-            <span>{tr('Hover to inspect · Click bar to pin & filter orders', '悬停查看下钻 · 单击立柱钉选并联动筛选下方单据')}</span>
+            <span>
+              {tr(
+                'Hover to inspect breakdown · Click bar to pin & filter orders',
+                '悬停查看 Top 占比 · 单击立柱钉选并联动筛选下方单据',
+              )}
+            </span>
           )}
         </div>
       </div>
@@ -780,14 +798,14 @@ export const ThroughputComboChart: React.FC<{
               y1={padT}
               x2={0}
               y2={padT + plotH}
-              stroke="var(--text-heading)"
-              strokeWidth="1"
+              stroke="var(--chart-1)"
+              strokeWidth="1.2"
               strokeDasharray="3 3"
-              opacity="0.45"
+              opacity="0.55"
             />
           </g>
 
-          {/* Outbound bars */}
+          {/* Outbound bars (--chart-1 active / --chart-3 resting) */}
           {coords.map((c, idx) => {
             const isHovered = hoveredIdx === idx;
             const isPinned = pinnedIdx === idx;
@@ -816,22 +834,19 @@ export const ThroughputComboChart: React.FC<{
                   y={y}
                   width={barW}
                   height={h}
-                  rx="4"
-                  fill={
-                    isFocused
-                      ? 'var(--text-heading)'
-                      : 'var(--border-strong, var(--border-subtle))'
-                  }
+                  rx="5"
+                  fill={isFocused ? 'var(--chart-1)' : 'var(--chart-3)'}
                   opacity={
                     !showBar
                       ? 0
                       : isFocused
-                        ? 0.96
+                        ? 1
                         : showOverlay
-                          ? 0.42
-                          : 0.68
+                          ? 0.48
+                          : 0.85
                   }
                   style={{
+                    filter: isFocused ? 'drop-shadow(0 0 8px var(--primary-glow))' : undefined,
                     transition:
                       'height 150ms ease, y 150ms ease, fill 150ms ease, opacity 140ms ease',
                   }}
@@ -840,21 +855,21 @@ export const ThroughputComboChart: React.FC<{
                   <circle
                     cx={c.cx}
                     cy={Math.max(padT + 4, y - 7)}
-                    r="3.5"
-                    fill="var(--text-heading)"
+                    r="3.8"
+                    fill="var(--chart-1)"
                   />
                 )}
               </g>
             );
           })}
 
-          {/* Inbound smooth line */}
+          {/* Inbound smooth line (--chart-2) */}
           {inboundPath && seriesMode !== 'outbound' && (
             <path
               d={inboundPath}
               fill="none"
-              stroke="var(--status-green)"
-              strokeWidth={seriesMode === 'inbound' ? '2.6' : '2.1'}
+              stroke="var(--chart-2)"
+              strokeWidth={seriesMode === 'inbound' ? '2.8' : '2.2'}
               strokeLinecap="round"
               strokeLinejoin="round"
               style={{ transition: 'opacity 140ms ease', pointerEvents: 'none' }}
@@ -871,10 +886,10 @@ export const ThroughputComboChart: React.FC<{
                   key={`in-${idx}`}
                   cx={c.cx}
                   cy={c.inY}
-                  r={isFocus ? 4.8 : 2.6}
+                  r={isFocus ? 4.8 : 2.8}
                   fill="var(--bg-card)"
-                  stroke="var(--status-green)"
-                  strokeWidth={isFocus ? 2.5 : 1.7}
+                  stroke="var(--chart-2)"
+                  strokeWidth={isFocus ? 2.6 : 1.8}
                   style={{ transition: 'r 120ms ease', pointerEvents: 'none' }}
                 />
               );
@@ -891,7 +906,7 @@ export const ThroughputComboChart: React.FC<{
                 x={c.cx}
                 y={H - 8}
                 textAnchor="middle"
-                fill={isFocus ? 'var(--text-heading)' : 'var(--text-secondary)'}
+                fill={isFocus ? 'var(--primary)' : 'var(--text-secondary)'}
                 fontSize="10.5"
                 fontWeight={isFocus ? '700' : '500'}
               >
@@ -901,41 +916,52 @@ export const ThroughputComboChart: React.FC<{
           })}
         </svg>
 
-        {/* Magnetic Floating Rich Tooltip (only visible on hover or pin) */}
+        {/* V4 Magnetic Floating Rich Tooltip (--tooltip-bg / --tooltip-text / --popover-shadow) */}
         <div
-          className="pointer-events-none absolute top-2 left-0 z-20 rounded-xl border p-3 shadow-lg"
+          className="pointer-events-none absolute top-2 left-0 z-20 rounded-2xl p-3.5"
           style={{
             width: tipWidth,
             transform: `translate3d(${rawTipLeft}px, 0, 0)`,
             opacity: showOverlay ? 1 : 0,
             visibility: showOverlay ? 'visible' : 'hidden',
-            backgroundColor: 'var(--bg-card)',
-            borderColor: 'var(--border-subtle)',
+            backgroundColor: 'var(--tooltip-bg)',
+            color: 'var(--tooltip-text)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+            boxShadow: 'var(--popover-shadow)',
             transition:
               'transform 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease',
           }}
         >
-          <div className="flex items-center justify-between text-[11px] font-semibold text-v4-heading pb-1.5 border-b border-v4-border">
+          <div
+            className="flex items-center justify-between text-[11px] font-semibold pb-1.5"
+            style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.12)' }}
+          >
             <span className="tabular-nums flex items-center gap-1.5">
               <span>{sel.label}</span>
               {pinnedIdx === selIdx && (
                 <span
-                  className="rounded px-1 py-0.2 text-[9.5px] font-bold"
-                  style={{ backgroundColor: 'var(--text-heading)', color: 'var(--bg-card)' }}
+                  className="rounded-full px-1.5 py-0.5 text-[9px] font-bold"
+                  style={{ backgroundColor: 'var(--primary)', color: '#FFFFFF' }}
                 >
                   PIN
                 </span>
               )}
             </span>
-            <span className="text-v4-muted font-normal">
+            <span style={{ opacity: 0.65 }} className="font-normal">
               {prev ? tr(`vs ${prev.label}`, `对比 ${prev.label}`) : tr('Daily', '当日')}
             </span>
           </div>
 
           <div className="mt-2 space-y-1.5 text-[11.5px]">
             <div className="flex items-center justify-between tabular-nums">
-              <span className="text-v4-muted">{outboundLabel}</span>
-              <span className="font-bold text-v4-heading">
+              <span className="inline-flex items-center gap-1.5" style={{ opacity: 0.82 }}>
+                <span
+                  className="inline-block h-2 w-2 rounded-full"
+                  style={{ backgroundColor: 'var(--chart-1)' }}
+                />
+                {outboundLabel}
+              </span>
+              <span className="font-bold">
                 {sel.outbound.toLocaleString()}
                 {prev && outDelta !== 0 && (
                   <span
@@ -948,8 +974,14 @@ export const ThroughputComboChart: React.FC<{
               </span>
             </div>
             <div className="flex items-center justify-between tabular-nums">
-              <span className="text-v4-muted">{inboundLabel}</span>
-              <span className="font-bold text-v4-heading">
+              <span className="inline-flex items-center gap-1.5" style={{ opacity: 0.82 }}>
+                <span
+                  className="inline-block h-2 w-2 rounded-full"
+                  style={{ backgroundColor: 'var(--chart-2)' }}
+                />
+                {inboundLabel}
+              </span>
+              <span className="font-bold">
                 {sel.inbound.toLocaleString()}
                 {prev && inDelta !== 0 && (
                   <span
@@ -963,31 +995,39 @@ export const ThroughputComboChart: React.FC<{
             </div>
           </div>
 
-          {/* Mode-Aware Top 4 Breakdown Bars (Customer in 3PL / Carrier in 1PL) */}
+          {/* Mode-Aware Top 4 Breakdown Bars using --chart-1 / --chart-2 */}
           {breakdown.length > 0 && (
-            <div className="mt-2.5 border-t border-v4-border pt-2 space-y-1.5">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-v4-muted">
+            <div
+              className="mt-2.5 pt-2 space-y-1.5"
+              style={{ borderTop: '1px solid rgba(255, 255, 255, 0.12)' }}
+            >
+              <div
+                className="text-[10px] font-semibold uppercase tracking-wider"
+                style={{ opacity: 0.65 }}
+              >
                 {breakdownDimension === 'customer'
                   ? tr('Top Customers (Outbound)', '出库贡献 Top 货主')
                   : tr('Top Carriers / Channels', '出库贡献 Top 承运商')}
               </div>
-              {breakdown.map((b) => (
+              {breakdown.map((b, bIdx) => (
                 <div key={b.label} className="space-y-0.5">
                   <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                    <span className="truncate text-v4-ink">{b.label}</span>
-                    <span className="shrink-0 font-semibold text-v4-heading">
+                    <span className="truncate" style={{ opacity: 0.9 }}>
+                      {b.label}
+                    </span>
+                    <span className="shrink-0 font-semibold">
                       {b.qty.toLocaleString()}
                     </span>
                   </div>
                   <div
                     className="h-[4px] w-full overflow-hidden rounded-full"
-                    style={{ backgroundColor: 'var(--bg-elevated)' }}
+                    style={{ backgroundColor: 'rgba(255, 255, 255, 0.14)' }}
                   >
                     <div
                       className="h-full rounded-full"
                       style={{
                         width: `${Math.max(4, b.pct)}%`,
-                        backgroundColor: 'var(--text-heading)',
+                        backgroundColor: bIdx === 0 ? 'var(--chart-1)' : 'var(--chart-2)',
                         transition: 'width 180ms cubic-bezier(0.22, 1, 0.36, 1)',
                       }}
                     />
@@ -1012,7 +1052,7 @@ export interface PreviewOrderSummary {
   qty: number;
   status: string;
   createdAt: string;
-  dateLabel: string; // MM-DD for chart date cross-filtering
+  dateLabel: string;
 }
 
 export interface LazyOrderDetail {
@@ -1026,7 +1066,7 @@ export interface LazyOrderDetail {
   items: Array<{ sku: string; name: string; qty: number; secondaryQty?: number }>;
 }
 
-/** Animated contextual inline preview panel with status-aware quick actions & keyboard hint. */
+/** Animated contextual inline preview panel using V4 primary buttons and elevated sub-cards. */
 export const OrderPreviewPanel: React.FC<{
   summary: PreviewOrderSummary;
   detail: LazyOrderDetail | null;
@@ -1084,7 +1124,7 @@ export const OrderPreviewPanel: React.FC<{
           <button
             type="button"
             onClick={onClose}
-            className="v4-btn-ghost h-7 px-2 text-[11.5px]"
+            className="v4-btn-ghost h-7 px-2.5 text-[11.5px]"
           >
             {tr('Back', '返回')}
           </button>
@@ -1093,14 +1133,14 @@ export const OrderPreviewPanel: React.FC<{
 
       <div className="grid grid-cols-2 gap-2 text-[12px]">
         {!hideCustomer && (
-          <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+          <div className="rounded-[14px] p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
             <div className="text-[11px] text-v4-muted">{tr('Owner / Customer', '归属货主')}</div>
             <div className="mt-0.5 font-semibold text-v4-heading truncate">
               {detail?.customerName || summary.customer}
             </div>
           </div>
         )}
-        <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+        <div className="rounded-[14px] p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
           <div className="text-[11px] text-v4-muted">
             {summary.sourceType === 'receiving'
               ? tr('Tracking / Type', '物流单号 / 类型')
@@ -1110,13 +1150,13 @@ export const OrderPreviewPanel: React.FC<{
             {detail?.carrierOrTracking || summary.carrierOrType}
           </div>
         </div>
-        <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+        <div className="rounded-[14px] p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
           <div className="text-[11px] text-v4-muted">{tr('Warehouse', '所属仓库')}</div>
           <div className="mt-0.5 v4-mono font-semibold text-v4-heading truncate">
             {detail?.warehouseCode || '—'}
           </div>
         </div>
-        <div className="rounded-lg p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+        <div className="rounded-[14px] p-2.5" style={{ backgroundColor: 'var(--bg-elevated)' }}>
           <div className="text-[11px] text-v4-muted">{tr('Total Qty', '单据总件数')}</div>
           <div className="mt-0.5 tabular-nums font-bold text-v4-heading">{summary.qty} pcs</div>
         </div>
@@ -1131,12 +1171,12 @@ export const OrderPreviewPanel: React.FC<{
         </div>
         {loading ? (
           <div className="space-y-2 py-2">
-            <div className="h-8 rounded-lg animate-pulse" style={{ backgroundColor: 'var(--bg-elevated)' }} />
-            <div className="h-8 rounded-lg animate-pulse" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+            <div className="h-8 rounded-xl animate-pulse" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+            <div className="h-8 rounded-xl animate-pulse" style={{ backgroundColor: 'var(--bg-elevated)' }} />
           </div>
         ) : items.length === 0 ? (
           <div
-            className="rounded-lg px-3 py-4 text-center text-[12px] text-v4-muted"
+            className="rounded-xl px-3 py-4 text-center text-[12px] text-v4-muted"
             style={{ backgroundColor: 'var(--bg-elevated)' }}
           >
             {tr('No line items attached yet', '暂无明细 SKU 记录')}
@@ -1146,14 +1186,17 @@ export const OrderPreviewPanel: React.FC<{
             {items.slice(0, 8).map((it, idx) => (
               <div
                 key={`${it.sku}-${idx}`}
-                className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[12px]"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-card)' }}
+                className="flex items-center justify-between gap-2 rounded-[14px] px-3 py-2 text-[12px]"
+                style={{ backgroundColor: 'var(--bg-elevated)' }}
               >
                 <div className="min-w-0">
                   <div className="v4-mono font-semibold text-v4-heading truncate">{it.sku}</div>
                   <div className="text-[11px] text-v4-muted truncate">{it.name}</div>
                 </div>
-                <span className="shrink-0 tabular-nums font-bold text-v4-heading">
+                <span
+                  className="shrink-0 tabular-nums rounded-full px-2 py-0.5 text-[11px] font-bold"
+                  style={{ backgroundColor: 'var(--primary-tint)', color: 'var(--primary)' }}
+                >
                   ×{it.qty}
                 </span>
               </div>
@@ -1168,7 +1211,7 @@ export const OrderPreviewPanel: React.FC<{
             <button
               type="button"
               onClick={onQuickFloorAction}
-              className="v4-btn-ghost h-8 px-2.5 text-[11.5px] font-semibold"
+              className="v4-btn-ghost h-8 px-3 text-[11.5px]"
             >
               {quickFloorLabel}
             </button>
@@ -1177,8 +1220,7 @@ export const OrderPreviewPanel: React.FC<{
         <button
           type="button"
           onClick={onOpenFullPage}
-          className="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-opacity hover:opacity-90 cursor-pointer border-0"
-          style={{ backgroundColor: 'var(--text-heading)', color: 'var(--bg-card)' }}
+          className="v4-btn-primary h-8 px-4 text-[12px]"
         >
           <span>
             {summary.sourceType === 'receiving'
@@ -1189,7 +1231,7 @@ export const OrderPreviewPanel: React.FC<{
         </button>
       </div>
 
-      {/* Subtle Linear-style keyboard triage legend */}
+      {/* Subtle keyboard triage legend */}
       <div
         className="flex items-center justify-between border-t pt-2 text-[10.5px] text-v4-muted"
         style={{ borderColor: 'var(--border-subtle)' }}
