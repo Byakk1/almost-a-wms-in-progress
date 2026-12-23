@@ -6,6 +6,7 @@ import { ErpConnectorsService } from '../erp-connectors/erp-connectors.service';
 import { StorageSnapshotService } from '../storage/storage-snapshot.service';
 import { ReplenishmentService } from '../replenishment/replenishment.service';
 import { WavesService } from '../waves/waves.service';
+import { SystemModulesService } from '../common/system-modules.service';
 import { JobLockService } from './job-lock.service';
 
 export const REGISTERED_JOBS = [
@@ -41,6 +42,7 @@ export class ScheduledJobsService implements OnModuleInit {
     private readonly storageSnapshots: StorageSnapshotService,
     @Optional() private readonly replenishment?: ReplenishmentService,
     @Optional() private readonly waves?: WavesService,
+    @Optional() private readonly systemModules?: SystemModulesService,
   ) {}
 
   private isCronEnabled(): boolean {
@@ -241,10 +243,16 @@ export class ScheduledJobsService implements OnModuleInit {
           this.erpConnectors.pushAllActiveShopifyInventory(Boolean(opts?.fullSync)),
         );
       case 'storage.snapshot':
+        if (this.systemModules && !(await this.systemModules.isModuleEnabled('billing'))) {
+          return { acquired: false, result: { skipped: true, reason: 'BILLING_MODULE_DISABLED' } };
+        }
         return this.lock.runWithLock('storage.snapshot', 120, () =>
           this.storageSnapshots.take(new Date()),
         );
       case 'storage.snapshot.audit':
+        if (this.systemModules && !(await this.systemModules.isModuleEnabled('billing'))) {
+          return { acquired: false, result: { skipped: true, reason: 'BILLING_MODULE_DISABLED' } };
+        }
         return this.lock.runWithLock('storage.snapshot.audit', 60, () =>
           this.auditStorageSnapshots(7),
         );

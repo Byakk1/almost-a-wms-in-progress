@@ -22,6 +22,7 @@ import request from '../../utils/request';
 import { useCan } from '../../router/permissions';
 import { message, modal } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
+import { useSystemModules } from '../../contexts/SystemModulesContext';
 import {
   V4Card,
   V4DataTable,
@@ -120,6 +121,8 @@ const BATTERY_PRESENT_LABELS = ['内置电池', '配套电池', '纯电池'];
 
 const ProductManage: React.FC = () => {
   const { tr } = useI18n();
+  const { billingEnabled, defaultCustomerId } = useSystemModules();
+  const hideCustomerField = !billingEnabled && Boolean(defaultCustomerId);
   const canWrite = useCan('product.write');
 
   const [rows, setRows] = useState<Product[]>([]);
@@ -218,6 +221,7 @@ const ProductManage: React.FC = () => {
   const openCreate = () => {
     form.resetFields();
     form.setFieldsValue({
+      ...(hideCustomerField && defaultCustomerId ? { customerId: defaultCustomerId } : {}),
       weightUnit: 'KG',
       dimensionUnit: 'CM',
       currency: 'USD',
@@ -516,8 +520,12 @@ const ProductManage: React.FC = () => {
                         <Input maxLength={50} />
                       </Form.Item>
                     </Col>
-                    <Col span={6}>
-                      <Form.Item label={tr('Customer', '所属客户')} name="customerId" rules={[{ required: true }]}>
+                    <Col span={6} style={hideCustomerField ? { display: 'none' } : undefined}>
+                      <Form.Item
+                        label={tr('Customer', '所属客户')}
+                        name="customerId"
+                        rules={hideCustomerField ? [] : [{ required: true }]}
+                      >
                         <Select placeholder={tr('Select customer', '选择客户')} showSearch optionFilterProp="children">
                           {customers.map((c) => (
                             <Option key={c.id} value={c.id}>
@@ -838,32 +846,35 @@ const ProductManage: React.FC = () => {
         footer={null}
       >
         <Form layout="vertical">
-          <Form.Item label={tr('Target Customer', '目标客户')} required>
-            <Select
-              placeholder={tr('Assign all imported SKUs to this customer', '导入时所有产品归属此客户')}
-              value={importModal.customerId}
-              onChange={(v) => setImportModal((s) => ({ ...s, customerId: v }))}
-              showSearch
-              optionFilterProp="children"
-            >
-              {customers.map((c) => (
-                <Option key={c.id} value={c.id}>
-                  {c.name}
-                </Option>
-              ))}
-            </Select>
-          </Form.Item>
+          {!hideCustomerField && (
+            <Form.Item label={tr('Target Customer', '目标客户')} required>
+              <Select
+                placeholder={tr('Assign all imported SKUs to this customer', '导入时所有产品归属此客户')}
+                value={importModal.customerId}
+                onChange={(v) => setImportModal((s) => ({ ...s, customerId: v }))}
+                showSearch
+                optionFilterProp="children"
+              >
+                {customers.map((c) => (
+                  <Option key={c.id} value={c.id}>
+                    {c.name}
+                  </Option>
+                ))}
+              </Select>
+            </Form.Item>
+          )}
           <Upload
             accept=".xlsx,.xls"
             showUploadList={false}
             beforeUpload={async (file) => {
-              if (!importModal.customerId) {
+              const effectiveCustomerId = importModal.customerId || (hideCustomerField ? defaultCustomerId : undefined);
+              if (!effectiveCustomerId) {
                 message.warning(tr('Please select a customer first', '请先选择客户'));
                 return Upload.LIST_IGNORE;
               }
               const fd = new FormData();
               fd.append('file', file);
-              fd.append('customerId', importModal.customerId);
+              fd.append('customerId', effectiveCustomerId);
               try {
                 const res: any = await request.post('/products/bulk-import-excel', fd, {
                   headers: { 'Content-Type': 'multipart/form-data' },

@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -33,6 +34,7 @@ const STAFF_ROLES = [
   'FINANCE',
 ] as const;
 
+@RequireModule('fbaTransit')
 @Controller('fba')
 export class FbaController {
   constructor(

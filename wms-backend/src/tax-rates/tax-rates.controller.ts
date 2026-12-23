@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -11,6 +12,7 @@ import { CreateTaxRateDto, ListTaxRatesQueryDto, UpdateTaxRateDto } from './dto/
 // write is SUPER_ADMIN only. There is deliberately NO delete: a rate that stops
 // applying is end-dated (effectiveTo) and/or switched off (isActive=false) so a bill
 // generated last month still reproduces against the rate that was in force then.
+@RequireModule('billing')
 @Controller('tax-rates')
 export class TaxRatesController {
   constructor(private readonly svc: TaxRatesService) {}

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { V4Card, V4PageHeader, V4StatusPill, IconRefresh, type V4Tone } from '../../components/v4';
 import { useI18n } from '../../i18n';
 import { canAccessPath, useRole } from '../../router/permissions';
+import { useSystemModules, type ToggleableModuleKey } from '../../contexts/SystemModulesContext';
 import { useUiStore } from '../../store/ui';
 import request from '../../utils/request';
 
@@ -23,6 +24,7 @@ interface StationCard {
     | 'pendingUnclaimed'
     | 'pendingFbaPack'
     | 'pendingFbaFirstMile';
+  moduleKey?: ToggleableModuleKey;
   comingInPhase?: string;
 }
 
@@ -30,6 +32,7 @@ interface StationZone {
   zoneKey: string;
   titleZh: string;
   titleEn: string;
+  moduleKey?: ToggleableModuleKey;
   cards: StationCard[];
 }
 
@@ -76,6 +79,7 @@ const FLOOR_ZONES: StationZone[] = [
         descEn: 'Unclaimed parcel intake & RMA receive',
         tone: 'amber',
         badgeKey: 'pendingUnclaimed',
+        moduleKey: 'returnsVas',
       },
     ],
   },
@@ -156,6 +160,7 @@ const FLOOR_ZONES: StationZone[] = [
     zoneKey: 'fba',
     titleZh: '3. FBA 作业区（FBA Dedicated Floor · 4 工位全解锁）',
     titleEn: '3. FBA Dedicated Floor Zone',
+    moduleKey: 'fbaTransit',
     cards: [
       {
         code: 'S12',
@@ -211,6 +216,7 @@ const FLOOR_ZONES: StationZone[] = [
         descEn: 'Weigh & measure cartons for charge weight',
         tone: 'amber',
         badgeKey: 'pendingBox',
+        moduleKey: 'fbaTransit',
       },
       {
         code: 'S17',
@@ -220,6 +226,7 @@ const FLOOR_ZONES: StationZone[] = [
         descZh: '扫箱号批量签出发运',
         descEn: 'Scan cartons for transit dispatch',
         tone: 'green',
+        moduleKey: 'fbaTransit',
       },
       {
         code: 'S18',
@@ -238,6 +245,7 @@ const FloorHub: React.FC = () => {
   const navigate = useNavigate();
   const { tr } = useI18n();
   const role = useRole();
+  const { isModuleEnabled } = useSystemModules();
   const setWorkspaceMode = useUiStore((s) => s.setWorkspaceMode);
   const [loading, setLoading] = useState(false);
   const [badges, setBadges] = useState<Record<string, number>>({});
@@ -330,7 +338,13 @@ const FloorHub: React.FC = () => {
       />
 
       <div className="space-y-4">
-        {FLOOR_ZONES.map((zone) => (
+        {FLOOR_ZONES.filter((z) => isModuleEnabled(z.moduleKey))
+          .map((zone) => ({
+            ...zone,
+            cards: zone.cards.filter((c) => isModuleEnabled(c.moduleKey)),
+          }))
+          .filter((zone) => zone.cards.length > 0)
+          .map((zone) => (
           <V4Card key={zone.zoneKey} title={tr(zone.titleEn, zone.titleZh)}>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               {zone.cards.map((card) => {

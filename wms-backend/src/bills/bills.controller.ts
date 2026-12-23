@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { BillsService } from './bills.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -15,6 +16,7 @@ type StaffReq = { user?: { sub?: string; role?: string } };
  * CUSTOMER is admitted to none of it: a user row has no link to a customer yet, so
  * nothing could limit such an account to its own bills. It returns with that link.
  */
+@RequireModule('billing')
 @Controller('bills')
 export class BillsController {
   constructor(private readonly billsService: BillsService) {}

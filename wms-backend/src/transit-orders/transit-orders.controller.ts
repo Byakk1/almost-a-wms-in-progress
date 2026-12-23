@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { TransitOrdersService } from './transit-orders.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -8,6 +9,7 @@ import {
   ShipTransitOrderDto,
 } from './dto/transit-order.dto';
 
+@RequireModule('fbaTransit')
 @Controller('transit-orders')
 export class TransitOrdersController {
   constructor(private readonly transitOrdersService: TransitOrdersService) {}

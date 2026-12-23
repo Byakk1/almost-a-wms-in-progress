@@ -4,6 +4,7 @@ import { ExceptionStatus, ReceivingOrderStatus } from '@prisma/client';
 import { assertTransition, RECEIVING_TRANSITIONS, statusLabel } from '../common/state-machine';
 import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
+import { SystemModulesService } from '../common/system-modules.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { STORAGE_TYPES } from '../storage/storage-types';
 import { assertWarehouseAccess, resolveScopedWarehouseForWrite, scopedWarehouseId } from '../common/warehouse-scope';
@@ -25,6 +26,7 @@ export class ReceivingOrdersService {
     private opLog: OperationLogService,
     @Optional() private readonly serials?: SerialsService,
     @Optional() private readonly integrations?: IntegrationsService,
+    @Optional() private readonly systemModules?: SystemModulesService,
   ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
@@ -79,7 +81,7 @@ export class ReceivingOrdersService {
   // ─── Create ─────────────────────────────────────────────────────────
 
   async create(body: {
-    customerId: string;
+    customerId?: string;
     warehouseId: string;
     trackingNo?: string;
     expectedQuantity: number;
@@ -95,6 +97,12 @@ export class ReceivingOrdersService {
   }) {
     // The service line decides which storage rate the stock is billed at.
     const warehouseId = resolveScopedWarehouseForWrite(body.warehouseId)!;
+    const customerId = this.systemModules
+      ? await this.systemModules.resolveEffectiveCustomerId(body.customerId)
+      : String(body.customerId ?? '').trim();
+    if (!customerId) {
+      throw new BadRequestException('请选择归属货主（customerId 不能为空）');
+    }
     const storageType = body.storageType ?? 'DROPSHIP';
     if (!(STORAGE_TYPES as readonly string[]).includes(storageType)) {
       throw new BadRequestException(`仓储业务线无效，可选：${STORAGE_TYPES.join(' / ')}`);
@@ -112,7 +120,7 @@ export class ReceivingOrdersService {
       });
       if (
         products.length !== uniqueIds.length ||
-        products.some((p) => p.customerId !== body.customerId)
+        products.some((p) => p.customerId !== customerId)
       ) {
         throw new BadRequestException('商品不存在或不属于该客户');
       }
@@ -136,7 +144,7 @@ export class ReceivingOrdersService {
         const order = await this.prisma.receivingOrder.create({
           data: {
             receivingNo,
-            customerId: body.customerId,
+            customerId,
             warehouseId,
             trackingNo: body.trackingNo,
             expectedQuantity: body.expectedQuantity,

@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -5,6 +6,7 @@ import type { Actor } from '../users/users.service';
 import { LpnContainersService } from './lpn-containers.service';
 import { CreateLpnContainerDto, MoveLpnLocationDto } from './lpn-containers.dto';
 
+@RequireModule('fbaTransit')
 @Controller('lpn-containers')
 export class LpnContainersController {
   constructor(private readonly svc: LpnContainersService) {}

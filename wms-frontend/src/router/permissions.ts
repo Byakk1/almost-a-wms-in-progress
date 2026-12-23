@@ -123,6 +123,7 @@ export const routePermissions: Record<string, Role[]> = {
   '/finance/ledger-credit': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/finance/carrier-reconcile': ['SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE'],
   '/settings/departments': ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'],
+  '/settings/modules': ['SUPER_ADMIN'],
   '/settings/branding': ['SUPER_ADMIN'],
 };
 
@@ -207,13 +208,20 @@ export function canDoAction(actionKey: string, role: string | null | undefined):
   return hasRole(actionPermissions[actionKey], role);
 }
 
-// Recursively drop menu entries the role can't see; prune parent groups left empty.
-export function filterMenuByRole(routes: RouteConfig[], role: string | null | undefined): RouteConfig[] {
+// Recursively drop menu entries the role or active system module config can't see; prune parent groups left empty.
+export function filterMenuByRole(
+  routes: RouteConfig[],
+  role: string | null | undefined,
+  isModuleEnabled?: (moduleKey?: RouteConfig['moduleKey']) => boolean,
+): RouteConfig[] {
   const out: RouteConfig[] = [];
   for (const r of routes) {
+    if (isModuleEnabled && !isModuleEnabled(r.moduleKey)) continue;
     if (r.routes && r.routes.length) {
-      const kids = filterMenuByRole(r.routes, role);
-      if (kids.length) out.push({ ...r, routes: kids });
+      const kids = filterMenuByRole(r.routes, role, isModuleEnabled);
+      if (kids.some((k) => !k.hideInMenu)) {
+        out.push({ ...r, routes: kids });
+      }
     } else if (canAccessPath(r.path, role)) {
       out.push(r);
     }

@@ -3,6 +3,7 @@ import { Form, Input, InputNumber, Modal, Radio, Select, Space, Switch } from 'a
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { useSystemModules } from '../../../contexts/SystemModulesContext';
 
 type Option = { label: string; value: string };
 
@@ -14,6 +15,8 @@ interface Props {
 
 const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => {
   const { tr } = useI18n();
+  const { billingEnabled, fbaTransitEnabled, defaultCustomerId } = useSystemModules();
+  const hideCustomerField = !billingEnabled && Boolean(defaultCustomerId);
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
   const [customers, setCustomers] = useState<Option[]>([]);
@@ -22,14 +25,20 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
 
   useEffect(() => {
     if (!open) return;
-    Promise.all([request.get('/customers', { params: { pageSize: 200 } }), request.get('/warehouses')])
-      .then(([c, w]: any[]) => {
-        setCustomers(
-          (c?.data ?? []).map((x: any) => ({
-            value: x.id,
-            label: `${x.name}${x.customerCode ? ` (${x.customerCode})` : ''}`,
-          })),
-        );
+    const reqs: Promise<any>[] = [request.get('/warehouses')];
+    if (!hideCustomerField) {
+      reqs.push(request.get('/customers', { params: { pageSize: 200 } }));
+    }
+    Promise.all(reqs)
+      .then(([w, c]: any[]) => {
+        if (c) {
+          setCustomers(
+            (c?.data ?? []).map((x: any) => ({
+              value: x.id,
+              label: `${x.name}${x.customerCode ? ` (${x.customerCode})` : ''}`,
+            })),
+          );
+        }
         setWarehouses(
           (w?.data ?? []).map((x: any) => ({
             value: x.id,
@@ -40,7 +49,12 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
       .catch(() => {
         /* request.ts interceptor surfaces errors */
       });
-  }, [open]);
+
+    if (hideCustomerField && defaultCustomerId) {
+      form.setFieldsValue({ customerId: defaultCustomerId });
+      void onCustomerChange(defaultCustomerId);
+    }
+  }, [open, hideCustomerField, defaultCustomerId]);
 
   // A product belongs to one customer, so the choice follows the customer.
   const onCustomerChange = async (customerId: string) => {
@@ -101,7 +115,8 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
         <Form.Item
           name="customerId"
           label={tr('Customer', '客户')}
-          rules={[{ required: true, message: tr('Please select a customer', '请选择客户') }]}
+          hidden={hideCustomerField}
+          rules={hideCustomerField ? [] : [{ required: true, message: tr('Please select a customer', '请选择客户') }]}
         >
           <Select
             aria-label="Customer"
@@ -128,6 +143,7 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
         <Form.Item
           name="storageType"
           label={tr('Service Line', '业务线')}
+          hidden={!billingEnabled && !fbaTransitEnabled}
           extra={tr(
             'Determines storage billing rate card for this batch; immutable after creation',
             '决定这批货在库期间按哪张仓租价卡计费，建单后不可更改',

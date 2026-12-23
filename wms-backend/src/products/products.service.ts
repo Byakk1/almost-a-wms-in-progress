@@ -4,6 +4,7 @@ import { validate } from 'class-validator';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { SystemModulesService } from '../common/system-modules.service';
 import { isUniqueViolation } from '../common/doc-no';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -135,7 +136,17 @@ export class ProductsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly opLog?: OperationLogService,
+    @Optional() private readonly systemModules?: SystemModulesService,
   ) {}
+
+  private async resolveCustomerId(inputCustomerId?: string | null): Promise<string> {
+    if (this.systemModules) {
+      return this.systemModules.resolveEffectiveCustomerId(inputCustomerId);
+    }
+    const trimmed = String(inputCustomerId ?? '').trim();
+    if (!trimmed) throw new BadRequestException('customerId 不能为空');
+    return trimmed;
+  }
 
   // ─── List / Detail ───────────────────────────────
   async list(query: ListProductsQuery) {
@@ -200,8 +211,9 @@ export class ProductsService {
 
   // ─── Create ──────────────────────────────────────
   async create(body: CreateProductDto) {
+    const resolvedCustomerId = await this.resolveCustomerId(body.customerId);
     const customer = await this.prisma.customer.findUnique({
-      where: { id: body.customerId },
+      where: { id: resolvedCustomerId },
     });
     if (!customer) throw new NotFoundException('客户不存在');
 
@@ -218,7 +230,7 @@ export class ProductsService {
           name: productData.name || productData.nameZh || productData.nameEn || productData.sku,
           nameZh: productData.nameZh,
           nameEn: productData.nameEn,
-          customerId: productData.customerId,
+          customerId: resolvedCustomerId,
           barcode: productData.barcode,
           unit: productData.unit ?? 'pcs',
           safetyStock: productData.safetyStock ?? 0,
@@ -399,9 +411,10 @@ export class ProductsService {
 
   // ─── Bulk Import (JSON) ──────────────────────────
   async bulkImport(
-    customerId: string,
+    customerId: string | undefined,
     items: CreateProductDto[],
   ): Promise<{ created: number; updated: number; errors: string[] }> {
+    const resolvedCustomerId = await this.resolveCustomerId(customerId);
     let created = 0;
     let updated = 0;
     const errors: string[] = [];
@@ -409,13 +422,13 @@ export class ProductsService {
     for (const item of items) {
       try {
         const existing = await this.prisma.product.findUnique({
-          where: { customerId_sku: { customerId, sku: item.sku } },
+          where: { customerId_sku: { customerId: resolvedCustomerId, sku: item.sku } },
         });
         if (existing) {
-          await this.update(existing.id, { ...item, customerId });
+          await this.update(existing.id, { ...item, customerId: resolvedCustomerId });
           updated++;
         } else {
-          await this.create({ ...item, customerId });
+          await this.create({ ...item, customerId: resolvedCustomerId });
           created++;
         }
       } catch (err: any) {
@@ -426,7 +439,7 @@ export class ProductsService {
     if (created + updated > 0) {
       await this.opLog?.log({
         entityType: 'PRODUCT',
-        entityId: customerId,
+        entityId: resolvedCustomerId,
         action: 'BULK_IMPORT',
         afterData: { created, updated, errorCount: errors.length },
         description: `批量导入商品：新增 ${created}，更新 ${updated}，失败 ${errors.length}`,
@@ -438,18 +451,18 @@ export class ProductsService {
 
   // ─── Bulk Import (Excel file) ────────────────────
   async bulkImportExcel(
-    customerId: string,
+    customerId: string | undefined,
     file: Express.Multer.File,
   ): Promise<{ created: number; updated: number; errors: string[] }> {
     if (!file) throw new BadRequestException('请上传 Excel 文件');
-    if (!customerId) throw new BadRequestException('customerId 不能为空');
+    const resolvedCustomerId = await this.resolveCustomerId(customerId);
 
     const rawItems = await this.parseTemplateXlsx(file.buffer);
     const validItems: CreateProductDto[] = [];
     const validationErrors: string[] = [];
 
     for (const raw of rawItems) {
-      const dto = plainToInstance(CreateProductDto, { ...raw, customerId });
+      const dto = plainToInstance(CreateProductDto, { ...raw, customerId: resolvedCustomerId });
       const errs = await validate(dto, { whitelist: true, forbidNonWhitelisted: false });
       if (errs.length > 0) {
         const msgs = errs
@@ -463,7 +476,7 @@ export class ProductsService {
     }
 
     const res = validItems.length
-      ? await this.bulkImport(customerId, validItems)
+      ? await this.bulkImport(resolvedCustomerId, validItems)
       : { created: 0, updated: 0, errors: [] };
     return {
       created: res.created,

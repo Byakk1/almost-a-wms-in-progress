@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Controller, Post, Body } from '@nestjs/common';
 import { FeeService } from './fee.service';
 // `import type` is required: emitDecoratorMetadata + isolatedModules reject a
@@ -6,6 +7,7 @@ import type { CalculateFeeBody } from './fee.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { ok } from '../common/api-response';
 
+@RequireModule('billing')
 @Controller('fee')
 export class FeeController {
   constructor(private readonly feeService: FeeService) {}

@@ -20,6 +20,8 @@ import QuickOrderModal from '../../components/workbench/QuickOrderModal';
 import { V4OrbitBackdrop } from '../../components/v4/V4Primitives';
 import GlobalCommandSearch from '../../components/v4/GlobalCommandSearch';
 import AsyncExportDrawer from '../../components/v4/AsyncExportDrawer';
+import FirstLoginModeModal from '../../components/v4/FirstLoginModeModal';
+import { useSystemModules } from '../../contexts/SystemModulesContext';
 import { useI18n } from '../../i18n';
 import V4IconRail from './V4IconRail';
 import V4Sidebar from './V4Sidebar';
@@ -75,11 +77,12 @@ export const V4AppLayout: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const { routeLabel, tr } = useI18n();
+  const { isModuleEnabled, loaded: modulesLoaded, setupCompleted } = useSystemModules();
   const role = user?.role;
 
   const visibleDomains = useMemo(
-    () => filterMenuByRole(menuRoutes, role),
-    [role]
+    () => filterMenuByRole(menuRoutes, role, isModuleEnabled),
+    [role, isModuleEnabled]
   );
 
   const activeDomain = useMemo(
@@ -386,6 +389,9 @@ export const V4AppLayout: React.FC = () => {
         onOpenExports={() => setExportsOpen(true)}
       />
       <AsyncExportDrawer open={exportsOpen} onClose={() => setExportsOpen(false)} />
+      <FirstLoginModeModal
+        open={Boolean(token && role === 'SUPER_ADMIN' && modulesLoaded && !setupCompleted)}
+      />
     </>
   );
 };

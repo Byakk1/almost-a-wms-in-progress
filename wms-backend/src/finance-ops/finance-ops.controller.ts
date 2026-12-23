@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -26,6 +27,7 @@ import {
 
 type StaffReq = { user?: { sub?: string } };
 
+@RequireModule('billing')
 @Controller('finance-ops')
 export class FinanceOpsController {
   constructor(

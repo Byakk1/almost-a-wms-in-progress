@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -17,6 +18,7 @@ const STAFF_ROLES = [
   'FINANCE',
 ] as const;
 
+@RequireModule('fbaTransit')
 @Controller('transit-ops')
 export class TransitOpsController {
   constructor(private readonly svc: TransitOpsService) {}

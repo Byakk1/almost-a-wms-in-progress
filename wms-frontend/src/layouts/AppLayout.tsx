@@ -1,5 +1,6 @@
 import React, { lazy, Suspense } from 'react';
 import { Spin } from 'antd';
+import { SystemModulesProvider } from '../contexts/SystemModulesContext';
 
 const V4AppLayout = lazy(() => import('./v4/V4AppLayout'));
 
@@ -11,9 +12,11 @@ const ShellFallback = (
 
 const AppLayout: React.FC = () => {
   return (
-    <Suspense fallback={ShellFallback}>
-      <V4AppLayout />
-    </Suspense>
+    <SystemModulesProvider>
+      <Suspense fallback={ShellFallback}>
+        <V4AppLayout />
+      </Suspense>
+    </SystemModulesProvider>
   );
 };
 

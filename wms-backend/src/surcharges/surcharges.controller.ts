@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -17,6 +18,7 @@ import {
 // surcharge that stops applying is end-dated (effectiveTo) and/or switched off
 // (isActive=false) so a bill generated last month still reproduces against the
 // definition that was in force then.
+@RequireModule('billing')
 @Controller('surcharges')
 export class SurchargesController {
   constructor(private readonly svc: SurchargesService) {}

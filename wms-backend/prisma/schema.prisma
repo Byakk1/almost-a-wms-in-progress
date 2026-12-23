@@ -2897,6 +2897,17 @@ model SystemBranding {
   updatedAt     DateTime @updatedAt
 }
 
+model SystemModuleConfig {
+  id                String    @id @default("default")
+  billingEnabled    Boolean   @default(true)
+  fbaTransitEnabled Boolean   @default(true)
+  returnsVasEnabled Boolean   @default(true)
+  defaultCustomerId String?
+  setupCompletedAt  DateTime?
+  updatedBy         String?
+  updatedAt         DateTime  @updatedAt
+}
+
 // ─── P1-3: Carrier Cost Reconciliation & Clawback Engine ─────────────
 
 model CarrierBillImport {

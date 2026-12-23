@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -13,6 +14,7 @@ import {
 // deliberately tighter than the OPS_CS used elsewhere. Reads add CUSTOMER_SERVICE
 // (they field "what will this cost" calls) but NOT OPERATOR or CUSTOMER — a warehouse
 // operator has no reason to read the full commercial price list.
+@RequireModule('billing')
 @Controller('rate-cards')
 export class RateCardsController {
   constructor(private readonly svc: RateCardsService) {}

@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -9,6 +10,7 @@ import {
 
 type StaffReq = { user?: { sub?: string } };
 
+@RequireModule('billing')
 @Controller('carrier-reconciliation')
 export class CarrierReconciliationController {
   constructor(private readonly svc: CarrierReconciliationService) {}

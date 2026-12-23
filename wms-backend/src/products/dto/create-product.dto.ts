@@ -53,8 +53,9 @@ export class CreateProductDto {
   @MaxLength(255)
   nameEn?: string;
 
+  @IsOptional()
   @IsString()
-  customerId!: string;
+  customerId?: string;
 
   @IsOptional()
   @IsString()

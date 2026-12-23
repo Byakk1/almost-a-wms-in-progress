@@ -1,8 +1,10 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { BadRequestException, Controller, Get, Post, Query } from '@nestjs/common';
 import { Roles } from '../common/decorators/roles.decorator';
 import { ok } from '../common/api-response';
 import { StorageSnapshotService } from './storage-snapshot.service';
 
+@RequireModule('billing')
 @Controller('storage-snapshots')
 export class StorageSnapshotController {
   constructor(private readonly svc: StorageSnapshotService) {}

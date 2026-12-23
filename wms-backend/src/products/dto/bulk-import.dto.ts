@@ -1,10 +1,11 @@
 import { Type } from 'class-transformer';
-import { ArrayMinSize, IsArray, IsString, ValidateNested } from 'class-validator';
+import { ArrayMinSize, IsArray, IsOptional, IsString, ValidateNested } from 'class-validator';
 import { CreateProductDto } from './create-product.dto';
 
 export class BulkImportDto {
+  @IsOptional()
   @IsString()
-  customerId!: string;
+  customerId?: string;
 
   @IsArray()
   @ArrayMinSize(1)

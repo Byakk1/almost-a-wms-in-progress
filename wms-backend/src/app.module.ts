@@ -60,6 +60,7 @@ import { JobsModule } from './jobs/jobs.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { PrincipalThrottlerGuard, PublicIpThrottlerGuard } from './common/guards/principal-throttler.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { ModuleEnabledGuard } from './common/guards/module-enabled.guard';
 import { ActorContextInterceptor } from './common/interceptors/actor-context.interceptor';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { IdempotencyInterceptor } from './integrations/idempotency.interceptor';
@@ -162,6 +163,10 @@ import { jwtSecret } from './common/secrets';
     {
       provide: APP_GUARD,
       useClass: RolesGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: ModuleEnabledGuard,
     },
     {
       provide: APP_INTERCEPTOR,

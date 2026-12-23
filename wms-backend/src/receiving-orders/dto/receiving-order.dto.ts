@@ -24,9 +24,9 @@ export class CreateReceivingItemDto {
 }
 
 export class CreateReceivingOrderDto {
+  @IsOptional()
   @IsString()
-  @IsNotEmpty({ message: 'customerId 不能为空' })
-  customerId!: string;
+  customerId?: string;
 
   @IsString()
   @IsNotEmpty({ message: 'warehouseId 不能为空' })

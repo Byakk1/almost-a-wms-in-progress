@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ok } from '../common/api-response';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -9,6 +10,7 @@ import {
 } from './dto/return-order.dto';
 import { ReturnsService } from './returns.service';
 
+@RequireModule('returnsVas')
 @Controller('returns')
 export class ReturnsController {
   constructor(private readonly svc: ReturnsService) {}

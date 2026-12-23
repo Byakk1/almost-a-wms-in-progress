@@ -94,6 +94,7 @@ export const ROUTE_LABELS: Record<string, BilingualLabel> = {
   '/finance/receipts': { en: 'Receipts & FX Exchange', zh: '收款核销与换汇' },
   '/finance/ledger-credit': { en: 'Manual Charges & Credit', zh: '手工应收与额度' },
   '/settings/departments': { en: 'Departments', zh: '部门管理' },
+  '/settings/modules': { en: 'Feature Modules', zh: '功能模块开关' },
   '/settings/branding': { en: 'Whitelabel & Logo', zh: 'Logo 与白标设置' },
 };
 

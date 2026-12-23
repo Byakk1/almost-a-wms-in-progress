@@ -4,6 +4,7 @@ import { OutboundOrderStatus } from '@prisma/client';
 import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
 import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
+import { SystemModulesService } from '../common/system-modules.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, nextDocNo, isUniqueViolation } from '../common/doc-no';
 import { scopedWarehouseId, assertWarehouseAccess, resolveScopedWarehouseForWrite } from '../common/warehouse-scope';
@@ -59,6 +60,7 @@ export class OutboundOrdersService {
     @Optional() packingSvc?: OutboundPackingService,
     @Optional() labelsBatchesSvc?: OutboundLabelsBatchesService,
     @Optional() exceptionsSvc?: OutboundExceptionsService,
+    @Optional() private readonly systemModules?: SystemModulesService,
   ) {
     this.pricingSvc = pricingSvc ?? new OutboundPricingService(rateCards);
     this.packingSvc = packingSvc ?? new OutboundPackingService(prisma, opLog, serials, warehouseConfig);
@@ -139,7 +141,14 @@ export class OutboundOrdersService {
   // ─── Create (建单) ──────────────────────────────────────────────────
 
   private async validateCreateInputs(body: CreateOutboundOrderDto) {
-    const { items, ...fields } = body;
+    const { items, ...rawFields } = body;
+    const customerId = this.systemModules
+      ? await this.systemModules.resolveEffectiveCustomerId(rawFields.customerId)
+      : String(rawFields.customerId ?? '').trim();
+    if (!customerId) {
+      throw new BadRequestException('请选择归属货主（customerId 不能为空）');
+    }
+    const fields = { ...rawFields, customerId };
     const warehouseId = resolveScopedWarehouseForWrite(fields.warehouseId) ?? fields.warehouseId;
 
     const [customer, warehouse] = await Promise.all([
@@ -566,11 +575,15 @@ export class OutboundOrdersService {
       assertTransition(order.status, 'ALLOCATED', OUTBOUND_TRANSITIONS, '出库单');
 
       // PRD-301 / P0-1: Prepaid / Credit Wallet Hold Gate (Fail-Closed on Pricing Errors) before locking inventory.
+      // When the 3PL billing module is explicitly turned OFF (1PL mode), skip prepaid pricing & wallet holds cleanly.
+      const billingModuleEnabled = this.systemModules
+        ? await this.systemModules.isModuleEnabled('billing')
+        : true;
       let freezeAmount = 0;
       let freezeCurrency: string | null = null;
       let pricingStatus: string | null = null;
       let pricingSnapshot: Record<string, unknown> | null = null;
-      if (tx.customer?.findUnique) {
+      if (billingModuleEnabled && tx.customer?.findUnique) {
         if (typeof tx.$executeRaw === 'function') {
           await tx.$executeRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
         }

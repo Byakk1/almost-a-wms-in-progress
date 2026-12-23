@@ -92,8 +92,10 @@ const CarrierReconcilePage = lazy(() => import('../pages/Finance/CarrierReconcil
 const AnnouncementsPage = lazy(() => import('../pages/Announcements'));
 const DepartmentsPage = lazy(() => import('../pages/Settings/Departments'));
 const BrandingSettingsPage = lazy(() => import('../pages/Settings/Branding'));
+const SystemModulesPage = lazy(() => import('../pages/Settings/Modules'));
 
 export type SidebarDotTone = 'primary' | 'green' | 'amber' | 'red' | 'chart2' | 'neutral';
+export type RouteModuleKey = 'billing' | 'fbaTransit' | 'returnsVas';
 
 export interface RouteConfig {
   path: string;
@@ -105,6 +107,7 @@ export interface RouteConfig {
   railGroup?: 'core' | 'ops' | 'flow' | 'sys';
   sectionKey?: string;
   dotTone?: SidebarDotTone;
+  moduleKey?: RouteModuleKey;
   routes?: RouteConfig[];
 }
 
@@ -132,6 +135,7 @@ export const routeElements: Record<string, React.ReactNode> = {
   '/announcements': <AnnouncementsPage />,
   '/settings/departments': <DepartmentsPage />,
   '/settings/branding': <BrandingSettingsPage />,
+  '/settings/modules': <SystemModulesPage />,
   '/inventory/supplies': <SuppliesPage />,
   '/inventory/reports': <ReportsPage />,
   '/transit/pickups': <PickupsPage />,
@@ -212,7 +216,7 @@ export const menuRoutes: RouteConfig[] = [
       },
       { path: '/announcements', name: 'Announcements & Notices', sectionKey: 'collab', dotTone: 'amber' },
       { path: '/pda', name: 'PDA Scan Center', sectionKey: 'analytics', dotTone: 'chart2' },
-      { path: '/portal', name: 'Customer Portal', sectionKey: 'analytics', dotTone: 'green' },
+      { path: '/portal', name: 'Customer Portal', sectionKey: 'analytics', dotTone: 'green', moduleKey: 'billing' },
     ],
   },
   {
@@ -222,7 +226,7 @@ export const menuRoutes: RouteConfig[] = [
     badgeKey: 'exceptions',
     railGroup: 'core',
     routes: [
-      { path: '/customer/list', name: 'Customers', sectionKey: 'partners', dotTone: 'primary' },
+      { path: '/customer/list', name: 'Customers', sectionKey: 'partners', dotTone: 'primary', moduleKey: 'billing' },
       { path: '/product/manage', name: 'SKU Directory', sectionKey: 'catalog', dotTone: 'amber' },
       { path: '/outbound/picking', name: 'Order Center', sectionKey: 'fulfillment', dotTone: 'primary' },
       { path: '/orders/intercepts', name: 'Order Intercepts', sectionKey: 'issues', dotTone: 'red' },
@@ -234,7 +238,7 @@ export const menuRoutes: RouteConfig[] = [
         dotTone: 'red',
         badgeKey: 'exceptions',
       },
-      { path: '/document/return', name: 'Returns (RMA)', sectionKey: 'reverse', dotTone: 'amber' },
+      { path: '/document/return', name: 'Returns (RMA)', sectionKey: 'reverse', dotTone: 'amber', moduleKey: 'returnsVas' },
       { path: '/orders/print-logs', name: 'Print Logs & Printers', sectionKey: 'dispatch', dotTone: 'neutral' },
     ],
   },
@@ -254,7 +258,7 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/warehouse/inventory/transactions', name: 'Stock Ledger', sectionKey: 'inventory', dotTone: 'primary' },
       { path: '/warehouse/inventory/check', name: 'Inventory Count', sectionKey: 'control', dotTone: 'amber' },
       { path: '/warehouse/replenishment', name: 'Replenishment', sectionKey: 'control', dotTone: 'chart2' },
-      { path: '/warehouse/vas', name: 'VAS Work Orders', sectionKey: 'control', dotTone: 'green' },
+      { path: '/warehouse/vas', name: 'VAS Work Orders', sectionKey: 'control', dotTone: 'green', moduleKey: 'returnsVas' },
       { path: '/inventory/supplies', name: 'Packaging & Supplies', sectionKey: 'control', dotTone: 'amber' },
       { path: '/inventory/reports', name: 'Warehouse Reports', sectionKey: 'analytics', dotTone: 'primary' },
     ],
@@ -268,10 +272,10 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/outbound/wave', name: 'Waves & Platform Batches', sectionKey: 'fulfillment', dotTone: 'chart2' },
       { path: '/outbound/shipment/main', name: 'Carrier Manifests', sectionKey: 'dispatch', dotTone: 'green' },
       { path: '/outbound/signout', name: 'Order Sign-out', sectionKey: 'dispatch', dotTone: 'amber' },
-      { path: '/transit/list', name: 'Transit Orders', sectionKey: 'transit', dotTone: 'primary' },
-      { path: '/transit/pickups', name: 'Pickup Orders', sectionKey: 'transit', dotTone: 'chart2' },
-      { path: '/transit/box-measure', name: 'Box Measurement', sectionKey: 'transit', dotTone: 'amber' },
-      { path: '/transit/signout', name: 'Transit Sign-out', sectionKey: 'transit', dotTone: 'green' },
+      { path: '/transit/list', name: 'Transit Orders', sectionKey: 'transit', dotTone: 'primary', moduleKey: 'fbaTransit' },
+      { path: '/transit/pickups', name: 'Pickup Orders', sectionKey: 'transit', dotTone: 'chart2', moduleKey: 'fbaTransit' },
+      { path: '/transit/box-measure', name: 'Box Measurement', sectionKey: 'transit', dotTone: 'amber', moduleKey: 'fbaTransit' },
+      { path: '/transit/signout', name: 'Transit Sign-out', sectionKey: 'transit', dotTone: 'green', moduleKey: 'fbaTransit' },
       // Floor station routes registered for permission/name resolution without cluttering Ops menu
       { path: '/outbound/pick-workbench', name: 'Pick Workbench', hideInMenu: true },
       { path: '/outbound/packing', name: 'Order Packing', hideInMenu: true },
@@ -279,11 +283,11 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/floor/sort-wall', name: 'Secondary Sort Wall', hideInMenu: true },
       { path: '/floor/intercept-hold', name: 'Intercept Hold Station', hideInMenu: true },
       { path: '/floor/print', name: 'Print Station', hideInMenu: true },
-      { path: '/floor/unclaimed', name: 'Unclaimed & Return Station', hideInMenu: true },
-      { path: '/floor/fba-pack', name: 'FBA Pack & Remeasure Station', hideInMenu: true },
-      { path: '/floor/fba-label', name: 'FBA Label Station', hideInMenu: true },
-      { path: '/floor/fba-first-mile', name: 'FBA First-Mile Station', hideInMenu: true },
-      { path: '/floor/fba-last-mile', name: 'FBA Last-Mile Station', hideInMenu: true },
+      { path: '/floor/unclaimed', name: 'Unclaimed & Return Station', hideInMenu: true, moduleKey: 'returnsVas' },
+      { path: '/floor/fba-pack', name: 'FBA Pack & Remeasure Station', hideInMenu: true, moduleKey: 'fbaTransit' },
+      { path: '/floor/fba-label', name: 'FBA Label Station', hideInMenu: true, moduleKey: 'fbaTransit' },
+      { path: '/floor/fba-first-mile', name: 'FBA First-Mile Station', hideInMenu: true, moduleKey: 'fbaTransit' },
+      { path: '/floor/fba-last-mile', name: 'FBA Last-Mile Station', hideInMenu: true, moduleKey: 'fbaTransit' },
     ],
   },
   {
@@ -291,12 +295,13 @@ export const menuRoutes: RouteConfig[] = [
     name: 'FBA Dedicated',
     icon: <IconTransit />,
     railGroup: 'ops',
+    moduleKey: 'fbaTransit',
     routes: [
-      { path: '/fba/orders', name: 'FBA Orders & Picking', sectionKey: 'fba', dotTone: 'primary' },
-      { path: '/fba/containers', name: 'LPN Pallets & Cartons', sectionKey: 'fba', dotTone: 'green' },
-      { path: '/fba/transfers', name: 'FBA Transfers & Issues', sectionKey: 'fba', dotTone: 'amber' },
-      { path: '/fba/channels', name: 'FC Addresses & Products', sectionKey: 'fba', dotTone: 'chart2' },
-      { path: '/fba/fees', name: 'FBA Fees & Charges', sectionKey: 'fba', dotTone: 'green' },
+      { path: '/fba/orders', name: 'FBA Orders & Picking', sectionKey: 'fba', dotTone: 'primary', moduleKey: 'fbaTransit' },
+      { path: '/fba/containers', name: 'LPN Pallets & Cartons', sectionKey: 'fba', dotTone: 'green', moduleKey: 'fbaTransit' },
+      { path: '/fba/transfers', name: 'FBA Transfers & Issues', sectionKey: 'fba', dotTone: 'amber', moduleKey: 'fbaTransit' },
+      { path: '/fba/channels', name: 'FC Addresses & Products', sectionKey: 'fba', dotTone: 'chart2', moduleKey: 'fbaTransit' },
+      { path: '/fba/fees', name: 'FBA Fees & Charges', sectionKey: 'fba', dotTone: 'green', moduleKey: 'fbaTransit' },
     ],
   },
   {
@@ -304,19 +309,20 @@ export const menuRoutes: RouteConfig[] = [
     name: 'Finance',
     icon: <IconFinance />,
     railGroup: 'flow',
+    moduleKey: 'billing',
     routes: [
-      { path: '/settings/rate-cards', name: 'Rate Cards & Approval', sectionKey: 'commercial', dotTone: 'green' },
-      { path: '/finance/templates', name: 'Zone & Weight Templates', sectionKey: 'commercial', dotTone: 'chart2' },
-      { path: '/settings/surcharges', name: 'Surcharges & Fuel', sectionKey: 'commercial', dotTone: 'amber' },
-      { path: '/settings/tax-rates', name: 'Tax Rates', sectionKey: 'commercial', dotTone: 'primary' },
-      { path: '/finance/customer-pricing', name: 'Packages & Quotes', sectionKey: 'financials', dotTone: 'chart2' },
-      { path: '/fee/calculator', name: 'Freight Calculator', sectionKey: 'financials', dotTone: 'green' },
-      { path: '/fee/billing', name: 'Billing & Unbilled', sectionKey: 'financials', dotTone: 'primary' },
-      { path: '/fee/billing/generate', name: 'Generate Bills', sectionKey: 'financials', dotTone: 'amber' },
-      { path: '/finance/receipts', name: 'Receipts & FX Exchange', sectionKey: 'financials', dotTone: 'green' },
-      { path: '/finance/ledger-credit', name: 'Manual Charges & Credit', sectionKey: 'financials', dotTone: 'amber' },
-      { path: '/finance/carrier-reconcile', name: 'Carrier Bill Audit & Margin', sectionKey: 'financials', dotTone: 'red' },
-      { path: '/customer/account-flow', name: 'Account Ledger', sectionKey: 'financials', dotTone: 'green' },
+      { path: '/settings/rate-cards', name: 'Rate Cards & Approval', sectionKey: 'commercial', dotTone: 'green', moduleKey: 'billing' },
+      { path: '/finance/templates', name: 'Zone & Weight Templates', sectionKey: 'commercial', dotTone: 'chart2', moduleKey: 'billing' },
+      { path: '/settings/surcharges', name: 'Surcharges & Fuel', sectionKey: 'commercial', dotTone: 'amber', moduleKey: 'billing' },
+      { path: '/settings/tax-rates', name: 'Tax Rates', sectionKey: 'commercial', dotTone: 'primary', moduleKey: 'billing' },
+      { path: '/finance/customer-pricing', name: 'Packages & Quotes', sectionKey: 'financials', dotTone: 'chart2', moduleKey: 'billing' },
+      { path: '/fee/calculator', name: 'Freight Calculator', sectionKey: 'financials', dotTone: 'green', moduleKey: 'billing' },
+      { path: '/fee/billing', name: 'Billing & Unbilled', sectionKey: 'financials', dotTone: 'primary', moduleKey: 'billing' },
+      { path: '/fee/billing/generate', name: 'Generate Bills', sectionKey: 'financials', dotTone: 'amber', moduleKey: 'billing' },
+      { path: '/finance/receipts', name: 'Receipts & FX Exchange', sectionKey: 'financials', dotTone: 'green', moduleKey: 'billing' },
+      { path: '/finance/ledger-credit', name: 'Manual Charges & Credit', sectionKey: 'financials', dotTone: 'amber', moduleKey: 'billing' },
+      { path: '/finance/carrier-reconcile', name: 'Carrier Bill Audit & Margin', sectionKey: 'financials', dotTone: 'red', moduleKey: 'billing' },
+      { path: '/customer/account-flow', name: 'Account Ledger', sectionKey: 'financials', dotTone: 'green', moduleKey: 'billing' },
     ],
   },
   {
@@ -344,6 +350,7 @@ export const menuRoutes: RouteConfig[] = [
       { path: '/settings/departments', name: 'Departments', sectionKey: 'admin', dotTone: 'chart2' },
       { path: '/settings/api-keys', name: 'API Keys', sectionKey: 'admin', dotTone: 'amber' },
       { path: '/settings/integrations', name: 'Integrations & WCS', sectionKey: 'integrations', dotTone: 'chart2' },
+      { path: '/settings/modules', name: 'Feature Modules', sectionKey: 'admin', dotTone: 'primary' },
       { path: '/settings/branding', name: 'Whitelabel & Logo', sectionKey: 'admin', dotTone: 'green' },
       { path: '/settings/audit-log', name: 'Audit Logs', sectionKey: 'admin', dotTone: 'neutral' },
     ],

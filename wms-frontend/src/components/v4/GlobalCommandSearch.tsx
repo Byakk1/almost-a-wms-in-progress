@@ -3,6 +3,21 @@ import { Modal } from 'antd';
 import { IconSearch } from './V4Icons';
 import { useI18n } from '../../i18n';
 import { canAccessPath, useRole } from '../../router/permissions';
+import { menuRoutes, type RouteModuleKey } from '../../router/routes';
+import { useSystemModules } from '../../contexts/SystemModulesContext';
+
+const PATH_MODULE_MAP = (() => {
+  const map = new Map<string, RouteModuleKey>();
+  const walk = (routes: typeof menuRoutes, inherited?: RouteModuleKey) => {
+    for (const r of routes) {
+      const mod = r.moduleKey ?? inherited;
+      if (mod && r.path) map.set(r.path, mod);
+      if (r.routes) walk(r.routes, mod);
+    }
+  };
+  walk(menuRoutes);
+  return map;
+})();
 
 export interface CommandEntry {
   path: string;
@@ -77,6 +92,7 @@ export const COMMAND_ENTRIES: CommandEntry[] = [
   { path: '/announcements', titleZh: '公告栏与系统通知', titleEn: 'Announcements & Notices', category: '工作台', aliases: ['公告栏管理', '系统通知', '公告'] },
   { path: '/settings/departments', titleZh: '部门管理', titleEn: 'Departments', category: '系统设置', aliases: ['部门管理', '组织架构'] },
   { path: '/settings/branding', titleZh: 'Logo 与品牌白标设置', titleEn: 'Whitelabel & Logo', category: '系统设置', aliases: ['Logo设置', '白标配置'] },
+  { path: '/settings/modules', titleZh: '功能模块开关', titleEn: 'Feature Modules', category: '系统设置', aliases: ['模块开关', '1PL模式', '精简版', '功能开关'] },
   { path: '/settings/users', titleZh: '用户中心', titleEn: 'User Management', category: '系统设置', aliases: ['用户中心', '权限管理'] },
   { path: '/settings/dictionary', titleZh: '主数据字典', titleEn: 'Data Dictionary', category: '系统设置', aliases: ['基础数据', '品类管理', '费用类型', '国家管理', '货币管理'] },
   { path: '/settings/api-keys', titleZh: 'API 密钥', titleEn: 'API Keys', category: '系统设置', aliases: ['API服务'] },
@@ -100,6 +116,7 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
 }) => {
   const { tr, locale } = useI18n();
   const role = useRole();
+  const { isModuleEnabled } = useSystemModules();
   const [query, setQuery] = useState('');
 
   useEffect(() => {
@@ -109,8 +126,10 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     return COMMAND_ENTRIES.filter((entry) => {
-      if (entry.path.startsWith('/') && !canAccessPath(entry.path, role)) {
-        return false;
+      if (entry.path.startsWith('/')) {
+        if (!canAccessPath(entry.path, role)) return false;
+        const mod = PATH_MODULE_MAP.get(entry.path);
+        if (mod && !isModuleEnabled(mod)) return false;
       }
       if (!q) return true;
       return (
@@ -121,7 +140,7 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
         entry.aliases.some((a) => a.toLowerCase().includes(q))
       );
     }).slice(0, 18);
-  }, [query, role]);
+  }, [query, role, isModuleEnabled]);
 
   return (
     <Modal

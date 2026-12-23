@@ -45,9 +45,10 @@ export class CreateOutboundItemDto {
 }
 
 export class CreateOutboundOrderDto {
-  // ─── Owner / Warehouse (required relations) ──────────
+  // ─── Owner / Warehouse (required relations; customerId auto-filled in 1PL mode) ──
+  @IsOptional()
   @IsString()
-  customerId!: string;
+  customerId?: string;
 
   @IsString()
   warehouseId!: string;

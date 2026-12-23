@@ -1,3 +1,4 @@
+import { RequireModule } from '../common/decorators/require-module.decorator';
 import { Body, Controller, Delete, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { ok } from '../common/api-response';
@@ -40,6 +41,7 @@ type PortalReq = { user: { sub: string; customerId: string; email?: string; role
  * Strictly guarded by CustomerPortalGuard (requires role=CUSTOMER + non-null customerId).
  * Never shares routes with internal staff controllers.
  */
+@RequireModule('billing', { blockReads: true })
 @Controller('portal')
 @UseGuards(CustomerPortalGuard)
 export class PortalController {

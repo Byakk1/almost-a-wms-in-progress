@@ -28,6 +28,7 @@ import Authorized from '../../components/Authorized';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
 import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
+import { useSystemModules } from '../../contexts/SystemModulesContext';
 import {
   V4PageHeader,
   V4Card,
@@ -341,6 +342,8 @@ const CreateOrderModal: React.FC<{ open: boolean; onClose: () => void; onSuccess
   onSuccess,
 }) => {
   const { tr } = useI18n();
+  const { billingEnabled, defaultCustomerId } = useSystemModules();
+  const hideCustomerField = !billingEnabled && Boolean(defaultCustomerId);
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
   const [customers, setCustomers] = useState<Array<{ label: string; value: string }>>([]);
@@ -352,16 +355,25 @@ const CreateOrderModal: React.FC<{ open: boolean; onClose: () => void; onSuccess
     (async () => {
       try {
         const [c, w, p]: any[] = await Promise.all([
-          request.get('/customers', { params: { pageSize: 200 } }),
+          hideCustomerField
+            ? Promise.resolve({ data: [] })
+            : request.get('/customers', { params: { pageSize: 200 } }),
           request.get('/warehouses'),
-          request.get('/products', { params: { pageSize: 500 } }),
+          request.get('/products', {
+            params: {
+              pageSize: 500,
+              ...(hideCustomerField && defaultCustomerId ? { customerId: defaultCustomerId } : {}),
+            },
+          }),
         ]);
-        setCustomers(
-          (c?.data ?? []).map((x: any) => ({
-            value: x.id,
-            label: `${x.name}${x.customerCode ? ` (${x.customerCode})` : ''}`,
-          })),
-        );
+        if (!hideCustomerField) {
+          setCustomers(
+            (c?.data ?? []).map((x: any) => ({
+              value: x.id,
+              label: `${x.name}${x.customerCode ? ` (${x.customerCode})` : ''}`,
+            })),
+          );
+        }
         setWarehouses(
           (w?.data ?? []).map((x: any) => ({
             value: x.id,
@@ -374,17 +386,23 @@ const CreateOrderModal: React.FC<{ open: boolean; onClose: () => void; onSuccess
             label: `${x.sku}${x.name ? ` · ${x.name}` : ''}`,
           })),
         );
+        if (hideCustomerField && defaultCustomerId) {
+          form.setFieldsValue({ customerId: defaultCustomerId });
+        }
       } catch {
         // request interceptor surfaces the error
       }
     })();
-  }, [open]);
+  }, [open, hideCustomerField, defaultCustomerId, form]);
 
   const handleOk = async () => {
     const values = await form.validateFields();
     setSubmitting(true);
     try {
-      await request.post('/outbound-orders', values);
+      await request.post('/outbound-orders', {
+        ...values,
+        ...(hideCustomerField && defaultCustomerId ? { customerId: defaultCustomerId } : {}),
+      });
       message.success(tr('Outbound order created', '出库单已创建'));
       form.resetFields();
       onSuccess();
@@ -412,7 +430,8 @@ const CreateOrderModal: React.FC<{ open: boolean; onClose: () => void; onSuccess
         <Form.Item
           name="customerId"
           label={tr('Customer', '客户')}
-          rules={[{ required: true, message: tr('Please select a customer', '请选择客户') }]}
+          hidden={hideCustomerField}
+          rules={hideCustomerField ? [] : [{ required: true, message: tr('Please select a customer', '请选择客户') }]}
         >
           <Select showSearch optionFilterProp="label" options={customers} placeholder={tr('Select customer', '选择客户')} />
         </Form.Item>
