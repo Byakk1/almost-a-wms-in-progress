@@ -297,6 +297,7 @@ const PutawayWorkbench: React.FC = () => {
     let okCount = 0;
     let diffCount = 0;
     let errCount = 0;
+    const succeededIds = new Set<string>();
     for (const it of items) {
       if (!it.actualLocationId) continue;
       const isDiff = it.actualQty !== it.qty;
@@ -307,13 +308,20 @@ const PutawayWorkbench: React.FC = () => {
           ...(isDiff ? { allowDiff: true, diffReason: it.diffReason.trim() } : {}),
         });
         okCount += 1;
+        succeededIds.add(it.taskId);
         if (isDiff) diffCount += 1;
       } catch {
         errCount += 1;
       }
     }
     setIsSubmitting(false);
+    if (succeededIds.size > 0) {
+      // Optimistically remove completed tasks immediately so the queue updates with zero lag
+      setPendingTasks((prev) => prev.filter((t) => !succeededIds.has(t.id)));
+      setItems((prev) => prev.filter((i) => !succeededIds.has(i.taskId)));
+    }
     if (errCount === 0) {
+      setLastStatus('idle');
       message.success(
         diffCount > 0
           ? tr(
@@ -327,8 +335,6 @@ const PutawayWorkbench: React.FC = () => {
         tr(`Completed ${okCount}/${items.length}, failed ${errCount}`, `完成 ${okCount} / ${items.length}，失败 ${errCount}`),
       );
     }
-    setItems([]);
-    setLastStatus('idle');
     await reload();
     scanRef.current?.focus();
   };
@@ -622,7 +628,7 @@ const PutawayWorkbench: React.FC = () => {
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-4 lg:sticky lg:top-4">
+        <div className="lg:col-span-4 min-w-0 lg:sticky lg:top-4">
           <V4Card
             title={
               <span className="inline-flex items-center gap-2">
@@ -736,7 +742,7 @@ const PutawayWorkbench: React.FC = () => {
           </V4Card>
         </div>
 
-        <div className="lg:col-span-8 flex flex-col gap-4">
+        <div className="lg:col-span-8 min-w-0 flex flex-col gap-4">
           {items.length > 0 && (
             <V4Card
               title={

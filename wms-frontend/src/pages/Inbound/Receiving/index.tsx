@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Empty, Input, Modal, Popconfirm, Progress, Segmented, Select, Switch, Tag } from 'antd';
+import { Alert, Button, Empty, Input, InputNumber, Modal, Popconfirm, Progress, Segmented, Select, Switch, Tag } from 'antd';
 import { ScanOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import request from '../../../utils/request';
@@ -54,6 +54,9 @@ interface OrderOption {
   id: string;
   receivingNo: string;
   status: string;
+  warehouseCode?: string | null;
+  warehouseName?: string | null;
+  customerName?: string | null;
   customer?: { name: string } | null;
 }
 
@@ -66,9 +69,12 @@ const ReceivingWorkbench: React.FC = () => {
   const canReceive = useCan('receiving.receive');
 
   const [options, setOptions] = useState<OrderOption[]>([]);
+  const [optionsLoading, setOptionsLoading] = useState(true);
   const [orderId, setOrderId] = useState<string>();
   const [order, setOrder] = useState<ReceivingOrder | null>(null);
   const [scanValue, setScanValue] = useState('');
+  const [scanQty, setScanQty] = useState<number>(1);
+  const [receivingBusy, setReceivingBusy] = useState(false);
   const [lastStatus, setLastStatus] = useState<'idle' | 'ok' | 'error' | 'warn'>('idle');
   const [lastMsg, setLastMsg] = useState('');
   const busyRef = useRef(false);
@@ -83,6 +89,7 @@ const ReceivingWorkbench: React.FC = () => {
   const [snInput, setSnInput] = useState('');
 
   const loadOptions = useCallback(async () => {
+    setOptionsLoading(true);
     try {
       const results = await Promise.all(
         SCANNABLE.map((s) =>
@@ -93,6 +100,8 @@ const ReceivingWorkbench: React.FC = () => {
       setOptions(merged);
     } catch {
       // request.ts interceptor surfaces errors
+    } finally {
+      setOptionsLoading(false);
     }
   }, []);
 
@@ -120,7 +129,7 @@ const ReceivingWorkbench: React.FC = () => {
     if (loadedId) scanRef.current?.focus();
   }, [loadedId]);
 
-  const handleScan = async (val: string) => {
+  const handleScan = async (val: string, qtyOverride?: number) => {
     const v = val.trim();
     if (!v) return;
     if (!order) {
@@ -130,8 +139,11 @@ const ReceivingWorkbench: React.FC = () => {
       return;
     }
 
+    const needle = v.toLowerCase();
     const hit = order.items.find(
-      (i) => i.product.sku === v || (i.product.barcode && i.product.barcode === v),
+      (i) =>
+        i.product.sku.toLowerCase() === needle ||
+        (i.product.barcode && i.product.barcode.toLowerCase() === needle),
     );
     if (!hit && !allowUnplanned) {
       setLastStatus('error');
@@ -148,6 +160,7 @@ const ReceivingWorkbench: React.FC = () => {
       return;
     }
 
+    const effectiveQty = Math.max(1, Math.trunc(Number(qtyOverride ?? scanQty) || 1));
     const scanSku = hit ? hit.product.sku : v;
     const scanLabel = hit ? `${hit.product.name} (${hit.product.sku})` : v;
 
@@ -158,11 +171,12 @@ const ReceivingWorkbench: React.FC = () => {
       return;
     }
     busyRef.current = true;
+    setReceivingBusy(true);
     setScanValue('');
     try {
       const res: any = await request.post(`/receiving-orders/${order.id}/receive`, {
         sku: scanSku,
-        qty: 1,
+        qty: effectiveQty,
         condition,
         allowOverReceipt,
         allowUnplanned,
@@ -177,25 +191,25 @@ const ReceivingWorkbench: React.FC = () => {
       setLastMsg(
         isDamagedScan
           ? tr(
-              `${scanSku} +1 logged as DAMAGED quarantine`,
-              `${scanLabel} +1 已登记为破损隔离（不入可售）`,
+              `${scanSku} +${effectiveQty} logged as DAMAGED quarantine`,
+              `${scanLabel} +${effectiveQty} 已登记为破损隔离（不入可售）`,
             )
           : isUnplannedScan
             ? tr(
-                `${scanSku} +1 logged as UNPLANNED SKU quarantine`,
-                `${scanLabel} +1 已按未预报商品记入隔离暂存`,
+                `${scanSku} +${effectiveQty} logged as UNPLANNED SKU quarantine`,
+                `${scanLabel} +${effectiveQty} 已按未预报商品记入隔离暂存`,
               )
             : isExpiredLot
               ? tr(
-                  `${scanSku} +1 flagged EXPIRED/short-shelf-life quarantine`,
-                  `${scanLabel} +1 效期不足/过期，已标记转入隔离上架`,
+                  `${scanSku} +${effectiveQty} flagged EXPIRED/short-shelf-life quarantine`,
+                  `${scanLabel} +${effectiveQty} 效期不足/过期，已标记转入隔离上架`,
                 )
               : overAdded > 0
                 ? tr(
-                    `${scanSku} +1 routed to over-receipt quarantine`,
-                    `${scanLabel} +1 已记入柔性超收暂存`,
+                    `${scanSku} +${effectiveQty} routed to over-receipt quarantine`,
+                    `${scanLabel} +${effectiveQty} 已记入柔性超收暂存`,
                   )
-                : `${scanLabel} +1`,
+                : `${scanLabel} +${effectiveQty}`,
       );
       await loadOrder(order.id);
     } catch {
@@ -203,6 +217,7 @@ const ReceivingWorkbench: React.FC = () => {
       setLastMsg(tr(`${scanSku} scan failed — check notice`, `${scanSku} 收货未成功，请查看提示`));
     } finally {
       busyRef.current = false;
+      setReceivingBusy(false);
       scanRef.current?.focus();
     }
   };
@@ -386,6 +401,31 @@ const ReceivingWorkbench: React.FC = () => {
           <V4StatusPill label={tr('Pending', '待收')} tone="primary" />
         ),
     },
+    {
+      key: 'quickAction',
+      title: tr('Action', '快捷操作'),
+      width: 120,
+      align: 'right',
+      render: (r) => {
+        if (!canReceive || !order || !SCANNABLE.includes(order.status) || r.product.hasSerialNumber || r.expectedQty === null) {
+          return <span className="text-v4-muted text-[12px]">—</span>;
+        }
+        const remaining = r.expectedQty - r.receivedQty;
+        if (remaining <= 0) {
+          return <span className="text-v4-muted text-[12px]">—</span>;
+        }
+        return (
+          <Button
+            size="small"
+            type="primary"
+            disabled={receivingBusy}
+            onClick={() => void handleScan(r.product.sku, remaining)}
+          >
+            {tr(`Receive +${remaining}`, `收齐 +${remaining}`)}
+          </Button>
+        );
+      },
+    },
   ];
 
   return (
@@ -393,8 +433,8 @@ const ReceivingWorkbench: React.FC = () => {
       <V4PageHeader
         title={tr('Receiving Bench', '收货操作工作台')}
         subtitle={tr(
-          'Select a receiving order and scan item barcodes / SKUs unit by unit',
-          '选择收货单后扫描商品条码 / SKU，逐件登记入库',
+          'Select a receiving order, scan barcodes/SKUs with batch quantity, or one-click receive remaining units',
+          '选择收货单后扫码或按数量批量登记入库，也支持明细行一键收齐',
         )}
         extra={
           <button
@@ -409,7 +449,7 @@ const ReceivingWorkbench: React.FC = () => {
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-4 lg:sticky lg:top-4">
+        <div className="lg:col-span-4 min-w-0 lg:sticky lg:top-4">
           <V4Card
             title={
               <span className="inline-flex items-center gap-2">
@@ -425,11 +465,14 @@ const ReceivingWorkbench: React.FC = () => {
               <Select
                 allowClear
                 showSearch
+                loading={optionsLoading}
                 optionFilterProp="label"
                 placeholder={
-                  options.length
-                    ? tr('Select receiving order', '选择收货单')
-                    : tr('No scannable receiving orders', '当前没有可扫描的收货单')
+                  optionsLoading
+                    ? tr('Loading receiving orders...', '正在加载待收货单…')
+                    : options.length
+                      ? tr('Select receiving order', '选择收货单')
+                      : tr('No scannable receiving orders', '当前没有可扫描的收货单')
                 }
                 style={{ width: '100%' }}
                 value={orderId}
@@ -438,10 +481,14 @@ const ReceivingWorkbench: React.FC = () => {
                   setLastStatus('idle');
                   setCreatedCases([]);
                 }}
-                options={options.map((o) => ({
-                  value: o.id,
-                  label: `${o.receivingNo} · ${o.customer?.name ?? '—'} · ${o.status}`,
-                }))}
+                options={options.map((o) => {
+                  const wh = o.warehouseCode || o.warehouseName || '—';
+                  const cust = o.customerName || o.customer?.name || '—';
+                  return {
+                    value: o.id,
+                    label: `${o.receivingNo} · ${wh} · ${cust} · ${o.status}`,
+                  };
+                })}
               />
             </div>
 
@@ -467,8 +514,8 @@ const ReceivingWorkbench: React.FC = () => {
                 value={condition}
                 onChange={(v) => setCondition(v as 'GOOD' | 'DAMAGED')}
                 options={[
-                  { value: 'GOOD', label: tr('Good (良品)', '良品 (GOOD)') },
-                  { value: 'DAMAGED', label: tr('Damaged (破损隔离)', '破损隔离 (DAMAGED)') },
+                  { value: 'GOOD', label: tr('Good', '良品') },
+                  { value: 'DAMAGED', label: tr('Damaged (Quarantine)', '破损隔离') },
                 ]}
               />
             </div>
@@ -522,28 +569,55 @@ const ReceivingWorkbench: React.FC = () => {
                   {tr('Expiry Date (optional)', '效期 Expiry Date（选填/效期品必填）')}
                 </div>
                 <Input
-                  type="date"
                   value={expiryDateInput}
                   onChange={(e) => setExpiryDateInput(e.target.value)}
+                  placeholder="YYYY-MM-DD"
+                  allowClear
                   disabled={!order || !canReceive}
                   className="v4-mono"
                 />
               </div>
             </div>
 
-            <Input
-              ref={scanRef}
-              size="large"
-              value={scanValue}
-              onChange={(e) => setScanValue(e.target.value)}
-              onPressEnter={() => handleScan(scanValue)}
-              placeholder={tr('Scan barcode / SKU + Enter', '扫描条码 / SKU 后按 Enter')}
-              prefix={<ScanOutlined className="text-v4-primary" />}
-              disabled={!order || !canReceive}
-              allowClear
-              className="v4-mono"
-              style={{ fontSize: 15 }}
-            />
+            <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-v4-muted">
+              <span>{tr('Barcode / SKU & Qty', '条码 / SKU 与收货数量')}</span>
+              <span>{tr('Qty defaults to 1; edit for bulk cartons', '默认 1 件，整箱可改数量批量收')}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                ref={scanRef}
+                size="large"
+                value={scanValue}
+                onChange={(e) => setScanValue(e.target.value)}
+                onPressEnter={() => void handleScan(scanValue)}
+                placeholder={tr('Scan barcode / SKU', '扫描或输入条码 / SKU')}
+                prefix={<ScanOutlined className="text-v4-primary" />}
+                disabled={!order || !canReceive || receivingBusy}
+                allowClear
+                className="v4-mono flex-1"
+                style={{ fontSize: 15 }}
+              />
+              <InputNumber
+                size="large"
+                min={1}
+                max={99999}
+                precision={0}
+                value={scanQty}
+                onChange={(v) => setScanQty(typeof v === 'number' && v >= 1 ? Math.trunc(v) : 1)}
+                disabled={!order || !canReceive || receivingBusy}
+                aria-label={tr('Receive Quantity', '收货数量')}
+                style={{ width: 78 }}
+              />
+              <Button
+                type="primary"
+                size="large"
+                loading={receivingBusy}
+                disabled={!order || !canReceive || !scanValue.trim()}
+                onClick={() => void handleScan(scanValue)}
+              >
+                {tr('Receive', '收货')}
+              </Button>
+            </div>
 
             {lastStatus !== 'idle' && (
               <Alert className="mt-3" type={alertType[lastStatus]} message={lastMsg} showIcon />
@@ -667,7 +741,7 @@ const ReceivingWorkbench: React.FC = () => {
           </V4Card>
         </div>
 
-        <div className="lg:col-span-8">
+        <div className="lg:col-span-8 min-w-0">
           <V4Card
             title={
               <span className="inline-flex items-center gap-2">

@@ -48,7 +48,11 @@ export class ReceivingOrdersService {
         where,
         skip: (page - 1) * pageSize,
         take: pageSize,
-        include: { customer: true, items: { include: { product: true } } },
+        include: {
+          customer: true,
+          warehouse: { select: { id: true, code: true, name: true } },
+          items: { include: { product: true } },
+        },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.receivingOrder.count({ where }),
@@ -58,6 +62,9 @@ export class ReceivingOrdersService {
     const data = rows.map((r) => ({
       id: r.id,
       receivingNo: r.receivingNo,
+      warehouseId: r.warehouseId,
+      warehouseCode: r.warehouse?.code ?? null,
+      warehouseName: r.warehouse?.name ?? null,
       customerName: r.customer?.name ?? 'Unknown',
       trackingNo: r.trackingNo,
       expectedQuantity: r.blindReceipt && isOperator ? null : r.expectedQuantity,
@@ -196,6 +203,7 @@ export class ReceivingOrdersService {
       where: { id },
       include: {
         customer: true,
+        warehouse: { select: { id: true, code: true, name: true } },
         items: { include: { product: true, lots: { orderBy: [{ expiryKey: 'asc' }, { lotNo: 'asc' }] } } },
         putawayTasks: true,
         discrepancies: {

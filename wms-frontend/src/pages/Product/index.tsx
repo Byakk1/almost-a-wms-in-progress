@@ -121,7 +121,7 @@ const DICT_CATEGORIES = [
 const BATTERY_PRESENT_LABELS = ['内置电池', '配套电池', '纯电池'];
 
 const ProductManage: React.FC = () => {
-  const { tr } = useI18n();
+  const { locale, tr } = useI18n();
   const { billingEnabled, defaultCustomerId } = useSystemModules();
   const hideCustomerField = !billingEnabled && Boolean(defaultCustomerId);
   const [barcodeOpen, setBarcodeOpen] = useState(false);
@@ -213,10 +213,22 @@ const ProductManage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize, customerFilter]);
 
+  const dictLabel = useCallback(
+    (cat: string, storedValue?: string | null) => {
+      if (!storedValue) return '—';
+      const item = (dicts[cat] || []).find(
+        (d) => d.label === storedValue || d.code === storedValue || d.labelEn === storedValue,
+      );
+      if (!item) return storedValue;
+      return locale === 'en' && item.labelEn ? item.labelEn : item.label;
+    },
+    [dicts, locale],
+  );
+
   const dictOptions = (cat: string) =>
     (dicts[cat] || []).map((d) => (
       <Option key={d.code} value={d.label}>
-        {d.label}
+        {locale === 'en' && d.labelEn ? d.labelEn : d.label}
       </Option>
     ));
 
@@ -359,7 +371,7 @@ const ProductManage: React.FC = () => {
         <div className="flex flex-wrap gap-1.5">
           {r.batteryConfig && (
             <V4StatusPill
-              label={r.batteryConfig}
+              label={dictLabel('BATTERY_CONFIG', r.batteryConfig)}
               tone={r.batteryConfig === '不含电池' ? 'neutral' : 'amber'}
               showDot={false}
             />
@@ -759,7 +771,7 @@ const ProductManage: React.FC = () => {
                 children: (
                   <>
                     <Divider style={{ margin: '0 0 12px 0' }}>
-                      {tr('Battery Config', '电池配置')}：{watchBatteryConfig || '-'}
+                      {tr('Battery Config', '电池配置')}: {dictLabel('BATTERY_CONFIG', watchBatteryConfig)}
                     </Divider>
                     <Row gutter={16}>
                       <Col span={8}>
@@ -970,7 +982,9 @@ const ProductManage: React.FC = () => {
               <Descriptions.Item label={tr('Usage', '用途')}>{detailDrawer.usage || '-'}</Descriptions.Item>
             </Descriptions>
             <Descriptions title={tr('Compliance', '合规')} column={2} size="small" bordered className="mt-4">
-              <Descriptions.Item label={tr('Battery', '电池配置')}>{detailDrawer.batteryConfig || '-'}</Descriptions.Item>
+              <Descriptions.Item label={tr('Battery', '电池配置')}>
+                {detailDrawer.batteryConfig ? dictLabel('BATTERY_CONFIG', detailDrawer.batteryConfig) : '-'}
+              </Descriptions.Item>
               <Descriptions.Item label={tr('Hazmat', '危险品')}>
                 {detailDrawer.isHazardous ? `${tr('Yes', '是')} (${detailDrawer.hazardCode || ''})` : tr('No', '否')}
               </Descriptions.Item>

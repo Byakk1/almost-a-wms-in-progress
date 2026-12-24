@@ -24,7 +24,7 @@ export const V4PageTabs: React.FC<V4PageTabsProps> = ({
   if (tabs.length <= 1) return null;
 
   return (
-    <div className="flex items-center justify-between gap-2 px-1">
+    <div className="flex shrink-0 items-center justify-between gap-2 px-1">
       <div className="flex flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
         {tabs.map((tab) => {
           const active = tab.key === activeKey;

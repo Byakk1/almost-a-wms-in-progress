@@ -49,11 +49,11 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
   const hasWarehouseDropdown = Boolean(onSelectWarehouse && warehouses.length > 0);
 
   return (
-    <header className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5 px-1 min-h-[40px]">
+    <header className="flex shrink-0 flex-wrap xl:flex-nowrap items-center justify-between gap-2 px-1 min-h-[40px]">
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <h1
           title={pageTitle}
-          className="m-0 text-[20px] xl:text-[22px] font-bold tracking-tight text-v4-heading truncate"
+          className="m-0 text-[19px] xl:text-[22px] font-bold tracking-tight text-v4-heading truncate"
         >
           {pageTitle}
         </h1>
@@ -71,7 +71,7 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
         )}
       </div>
 
-      <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0 max-w-full">
+      <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 xl:gap-2 min-w-0 max-w-full">
         {workspaceMode && onSetWorkspaceMode && (
           <div
             role="group"
@@ -135,7 +135,7 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
               aria-label={tr('Select Warehouse', '切换仓库')}
               value={activeWarehouseCode ?? ''}
               onChange={(e) => onSelectWarehouse(e.target.value)}
-              className="v4-select appearance-none h-[36px] max-w-[158px] 2xl:max-w-[195px] text-[12px] bg-v4-card shadow-[var(--card-shadow)] border-[var(--card-border)]"
+              className="v4-select appearance-none h-[36px] max-w-[156px] 2xl:max-w-[195px] whitespace-nowrap truncate pr-7 text-[12px] bg-v4-card shadow-[var(--card-shadow)] border-[var(--card-border)]"
             >
               <option value="">
                 {tr(`All Warehouses (${warehouses.length})`, `全仓视图 (${warehouses.length}仓)`)}

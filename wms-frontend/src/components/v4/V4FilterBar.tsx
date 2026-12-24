@@ -68,7 +68,7 @@ export const V4FilterBar: React.FC<V4FilterBarProps> = ({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+      <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
         {onRefresh && (
           <button
             type="button"
