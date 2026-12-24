@@ -7,7 +7,7 @@ import * as yaml from 'js-yaml';
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 describe('Release Pipeline: Multi-Arch GHCR Workflow & Prebuilt Self-Host Stack', () => {
-  it('.github/workflows/release.yml parses cleanly and enforces fail-closed gates, 3 multi-arch images, lowercase GHCR owner, and GitHub Release assets', () => {
+  it('.github/workflows/release.yml parses cleanly and enforces fail-closed gates, native amd64+arm64 builds (no QEMU), manifest merge, and GitHub Release assets', () => {
     const wfPath = path.join(REPO_ROOT, '.github', 'workflows', 'release.yml');
     const raw = fs.readFileSync(wfPath, 'utf8');
     const doc = yaml.load(raw) as Record<string, any>;
@@ -17,16 +17,26 @@ describe('Release Pipeline: Multi-Arch GHCR Workflow & Prebuilt Self-Host Stack'
 
     const jobs = doc.jobs ?? {};
     expect(jobs['verify-release-gates']).toBeDefined();
-    expect(jobs['publish-images']?.needs).toContain('verify-release-gates');
-    expect(jobs['create-github-release']?.needs).toContain('publish-images');
+    expect(jobs['build-by-arch']?.needs).toContain('verify-release-gates');
+    expect(jobs['merge-manifests']?.needs).toContain('build-by-arch');
+    expect(jobs['create-github-release']?.needs).toContain('merge-manifests');
 
-    const matrixInclude: Array<{ name: string; target: string }> =
-      jobs['publish-images']?.strategy?.matrix?.include ?? [];
-    const names = matrixInclude.map((m) => m.name).sort();
-    expect(names).toEqual(['backend', 'bootstrap', 'frontend']);
+    const archMatrix: Array<{ name: string; arch: string; runner: string; platform: string }> =
+      jobs['build-by-arch']?.strategy?.matrix?.include ?? [];
+    expect(archMatrix).toHaveLength(6);
+    const combos = archMatrix.map((m) => `${m.name}:${m.arch}:${m.runner}`).sort();
+    expect(combos).toEqual([
+      'backend:amd64:ubuntu-latest',
+      'backend:arm64:ubuntu-24.04-arm',
+      'bootstrap:amd64:ubuntu-latest',
+      'bootstrap:arm64:ubuntu-24.04-arm',
+      'frontend:amd64:ubuntu-latest',
+      'frontend:arm64:ubuntu-24.04-arm',
+    ]);
 
-    // Multi-arch platforms & safe semver latest=auto metadata
-    expect(raw).toContain('linux/amd64,linux/arm64');
+    // Zero QEMU emulation; native digest push + imagetools merge + safe semver latest=auto
+    expect(raw).not.toContain('setup-qemu-action');
+    expect(raw).toContain('docker buildx imagetools create');
     expect(raw).toContain('OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"');
     expect(raw).toContain('latest=auto');
     expect(raw).toContain('docs/api/openapi.json');
