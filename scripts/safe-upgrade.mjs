@@ -135,6 +135,8 @@ export function parseUpgradeArgs(argv = process.argv) {
     backupDir: path.join(ROOT, 'backups', 'upgrades'),
     backupPath: '',
     dbOnly: false,
+    buildFromSource: false,
+    noPull: false,
     noBuild: false,
     dryRun: false,
     yes: false,
@@ -160,8 +162,12 @@ export function parseUpgradeArgs(argv = process.argv) {
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--direct') opts.direct = true;
     else if (a === '--db-only') opts.dbOnly = true;
-    else if (a === '--no-build') opts.noBuild = true;
-    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--build') opts.buildFromSource = true;
+    else if (a === '--no-pull') opts.noPull = true;
+    else if (a === '--no-build') {
+      opts.noBuild = true;
+      opts.noPull = true;
+    } else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--yes' || a === '--confirm-destructive') opts.yes = true;
     else if (a === '--skip-checksum') opts.skipChecksum = true;
     else if (a === '--compose' || a === '-f') opts.composeFile = path.resolve(next());
@@ -228,12 +234,18 @@ export function buildUpgradePlan(opts, envVars = {}) {
       : [
           `docker ${composeBase.join(' ')} exec -T postgres pg_dump -U ${pgUser} -d ${pgDb} --format=custom --compress=6 --no-owner --no-privileges > ${dumpPath}`,
           `verify TOC + write ${dumpPath}.sha256`,
-          ...(opts.noBuild ? [] : [`docker ${composeBase.join(' ')} build init-db`]),
+          ...(opts.buildFromSource
+            ? [`docker ${composeBase.join(' ')} build init-db`]
+            : opts.noPull
+              ? []
+              : [
+                  `docker ${composeBase.join(' ')} pull ${opts.dbOnly ? 'init-db' : 'init-db backend frontend'}`,
+                ]),
           `docker ${composeBase.join(' ')} run --rm init-db node /workspace-scripts/migrate-sql.mjs up --allow-prod`,
           ...(opts.dbOnly
             ? []
             : [
-                `docker ${composeBase.join(' ')} up -d ${opts.noBuild ? '' : '--build '}backend frontend`.trim(),
+                `docker ${composeBase.join(' ')} up -d ${opts.buildFromSource ? '--build ' : ''}backend frontend`.trim(),
                 `probe ${healthUrl} (timeout ${opts.healthTimeoutSec}s)`,
               ]),
         ],
@@ -448,8 +460,11 @@ async function runUpgrade(opts) {
         dbUrl,
       ]);
     } else {
-      if (!opts.noBuild) {
+      if (opts.buildFromSource) {
         runChecked('docker', [...plan.composeBase, 'build', 'init-db']);
+      } else if (!opts.noPull) {
+        const pullServices = opts.dbOnly ? ['init-db'] : ['init-db', 'backend', 'frontend'];
+        runChecked('docker', [...plan.composeBase, 'pull', ...pullServices]);
       }
       runChecked('docker', [
         ...plan.composeBase,
@@ -467,7 +482,7 @@ async function runUpgrade(opts) {
     if (!opts.direct && !opts.dbOnly) {
       console.log('\n[3/4] Rolling out updated backend & frontend containers...');
       const upArgs = [...plan.composeBase, 'up', '-d'];
-      if (!opts.noBuild) upArgs.push('--build');
+      if (opts.buildFromSource) upArgs.push('--build');
       upArgs.push('backend', 'frontend');
       runChecked('docker', upArgs);
     } else {
@@ -652,8 +667,9 @@ Options:
   --url <pg_url>           Explicit PostgreSQL URL (for --direct mode)
   --backup-dir <dir>       Backup output folder (default: ./backups/upgrades)
   --backup <dump>          Backup .dump file path (for rollback / verify-backup)
-  --db-only                Backup and migrate SQL only (skip container rebuild & health probe)
-  --no-build               Skip docker compose build steps during upgrade
+  --db-only                Backup and migrate SQL only (skip container rollout & health probe)
+  --build                  Build images locally from source instead of pulling prebuilt GHCR images
+  --no-pull, --no-build    Skip pulling or building images during upgrade (reuse local images)
   --dry-run                Print planned commands without mutating DB or containers
   --yes                    Confirm destructive database restore during rollback
   --skip-checksum          Bypass .sha256 check during rollback (not recommended)

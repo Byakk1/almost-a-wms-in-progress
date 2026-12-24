@@ -55,9 +55,10 @@ cd cherry-wms
 node scripts/init-env.mjs --admin-email ops@yourwarehouse.com --timezone America/Toronto
 
 # 2. Launch bundled PostgreSQL 16, clean DB init, backend, frontend & daily pg_dump backups
-docker compose -f docker-compose.selfhost.yml --profile backup up -d --build
+#    (Pulls prebuilt multi-arch linux/amd64 + linux/arm64 GHCR images; add --build to compile from source)
+docker compose -f docker-compose.selfhost.yml --profile backup up -d
 
-# 3. Future upgrades: auto pre-upgrade pg_dump + TOC/SHA-256 check + SQL migrations + health probe
+# 3. Future upgrades: auto pre-upgrade pg_dump + TOC/SHA-256 check + pull + SQL migrations + health probe
 git pull --ff-only && node scripts/safe-upgrade.mjs upgrade
 ```
 

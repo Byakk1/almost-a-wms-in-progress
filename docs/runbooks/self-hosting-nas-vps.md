@@ -35,13 +35,19 @@ node scripts/init-env.mjs \
 
 ---
 
-## 2. Launch the Production Stack
+## 2. Launch the Production Stack (Prebuilt Multi-Arch `amd64` + `arm64`)
+
+Prebuilt images are published to GitHub Container Registry (`ghcr.io/byakk1/cherry-wms-{backend,frontend,bootstrap}`) for both **`linux/amd64`** and **`linux/arm64`**, so a 2 GB RAM NAS or VPS starts in ~15 seconds with zero local compilation:
 
 ```bash
 # Includes PostgreSQL 16, clean DB init (SKIP_SEED=true), backend, frontend,
 # and the automated daily pg_dump + SHA-256 backup sidecar (--profile backup).
-docker compose -f docker-compose.selfhost.yml --profile backup up -d --build
+docker compose -f docker-compose.selfhost.yml --profile backup up -d
 ```
+
+> **Pinning a version or building from local source?**
+> - Pin a specific release in `.env`: `CHERRY_WMS_TAG=1.0.0` (or pass `--image-tag 1.0.0` to `init-env.mjs`).
+> - To compile locally from source instead of pulling GHCR images, append `--build` (`up -d --build`).
 
 Verify containers are healthy:
 
@@ -94,12 +100,12 @@ git pull --ff-only
 # Preview planned steps without touching DB or containers:
 node scripts/safe-upgrade.mjs upgrade --dry-run
 
-# Run verified upgrade:
+# Run verified upgrade (pulls prebuilt GHCR images by default; pass --build to compile locally):
 #   1) Creates custom-format pg_dump in ./backups/upgrades/
 #   2) Verifies core table TOC + writes & verifies .sha256 sidecar
-#   3) Applies pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
-#   4) Rebuilds & rolls out backend + frontend
-#   5) Probes /api/v1/health?mode=live (prints exact rollback command on any error)
+#   3) Pulls updated GHCR images (or builds locally with --build)
+#   4) Applies pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
+#   5) Rolls out backend + frontend & probes /api/v1/health?mode=live
 node scripts/safe-upgrade.mjs upgrade
 ```
 

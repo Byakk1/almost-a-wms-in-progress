@@ -73,6 +73,7 @@ export function parseInitEnvArgs(argv = process.argv) {
     adminPassword: '',
     timezone: 'UTC',
     corsOrigins: '',
+    imageTag: 'latest',
     skipSeed: true,
     force: false,
     help: false,
@@ -102,6 +103,7 @@ export function parseInitEnvArgs(argv = process.argv) {
     else if (a === '--admin-password') opts.adminPassword = next();
     else if (a === '--timezone') opts.timezone = next();
     else if (a === '--cors-origin' || a === '--cors-origins') opts.corsOrigins = next();
+    else if (a === '--image-tag') opts.imageTag = next();
     else throw new Error(`Unknown option: ${a}`);
   }
 
@@ -115,6 +117,7 @@ export function parseInitEnvArgs(argv = process.argv) {
     ['--admin-password', opts.adminPassword],
     ['--timezone', opts.timezone],
     ['--cors-origin', opts.corsOrigins],
+    ['--image-tag', opts.imageTag],
   ]) {
     if (/[\r\n]/.test(String(val ?? ''))) {
       throw new Error(`Invalid newline character in ${label}`);
@@ -165,6 +168,7 @@ export function generateSelfHostEnv(opts) {
     WMS_BIND_HOST: opts.bindHost,
     WMS_HTTP_PORT: String(opts.httpPort),
     EXTRA_CORS_ORIGINS: opts.corsOrigins || '',
+    CHERRY_WMS_TAG: opts.imageTag || 'latest',
     BACKUP_RETENTION_DAYS: '30',
   };
 }
@@ -204,7 +208,8 @@ export function renderEnvFile(values) {
     `BOOTSTRAP_ADMIN_NAME=${formatEnvValue(values.BOOTSTRAP_ADMIN_NAME)}`,
     `BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD=${formatEnvValue(values.BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD)}`,
     '',
-    '# Production mode & scheduling',
+    '# Production mode, image version & scheduling',
+    `CHERRY_WMS_TAG=${formatEnvValue(values.CHERRY_WMS_TAG || 'latest')}`,
     `SKIP_SEED=${formatEnvValue(values.SKIP_SEED)}`,
     `SNAPSHOT_JOB=${formatEnvValue(values.SNAPSHOT_JOB)}`,
     `BILLING_TIMEZONE=${formatEnvValue(values.BILLING_TIMEZONE)}`,
@@ -260,6 +265,7 @@ Options:
   --port <port>           Host HTTP port for frontend (default: 8080)
   --bind-host <ip>        Host bind IP (default: 127.0.0.1; use 0.0.0.0 on trusted LAN NAS)
   --cors-origin <url>     Allowed external HTTPS origin (e.g. https://wms.example.com)
+  --image-tag <tag>       GHCR image tag for selfhost compose (default: latest, e.g. 1.0.0)
   --db-host <host>        PostgreSQL host for DATABASE_URL (default: postgres)
   --db-port <port>        PostgreSQL port (default: 5432)
   --with-demo             Set SKIP_SEED=false to seed sample customers/warehouses
@@ -283,7 +289,8 @@ function main() {
   console.log('');
   console.log('Next steps:');
   console.log('  1. Back up CREDENTIALS_ENCRYPTION_KEY from the generated env file to your password manager.');
-  console.log('  2. Launch stack:   docker compose -f docker-compose.selfhost.yml up -d --build');
+  console.log('  2. Launch stack (prebuilt GHCR images): docker compose -f docker-compose.selfhost.yml --profile backup up -d');
+  console.log('     (Or add --build to compile locally from source)');
   console.log(`  3. Open browser:   http://${values.WMS_BIND_HOST === '0.0.0.0' ? '<your-server-ip>' : '127.0.0.1'}:${values.WMS_HTTP_PORT}`);
 }
 

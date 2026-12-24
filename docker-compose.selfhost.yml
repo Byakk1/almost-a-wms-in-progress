@@ -5,14 +5,15 @@
 # required secrets (no hardcoded defaults), persistent evidence/export volumes,
 # and optional daily verified pg_dump backups.
 #
-# Quick Start (3 commands):
+# Quick Start (3 commands — pulls prebuilt multi-arch amd64/arm64 GHCR images in ~15s):
 #   1. Generate strong random secrets & .env (chmod 600):
 #        node scripts/init-env.mjs --admin-email ops@yourdomain.com --timezone America/Toronto
-#   2. Start stack (add `--profile backup` for automated daily pg_dump + sha256):
-#        docker compose -f docker-compose.selfhost.yml --profile backup up -d --build
-#   3. Safe future upgrades (auto backup + SHA-256 + migrate + health check + rollback):
-#        git pull && node scripts/safe-upgrade.mjs upgrade
+#   2. Start stack (add `--build` only if building from local source instead of GHCR):
+#        docker compose -f docker-compose.selfhost.yml --profile backup up -d
+#   3. Safe future upgrades (auto backup + SHA-256 + pull/migrate + health check + rollback):
+#        git pull --ff-only && node scripts/safe-upgrade.mjs upgrade
 #
+# Pin a specific release in .env via CHERRY_WMS_TAG=1.0.0 (defaults to latest).
 # Full guide: docs/runbooks/self-hosting-nas-vps.md
 
 services:
@@ -32,6 +33,7 @@ services:
       retries: 15
 
   init-db:
+    image: ${CHERRY_WMS_REGISTRY:-ghcr.io/byakk1}/cherry-wms-bootstrap:${CHERRY_WMS_TAG:-latest}
     build:
       context: ./wms-backend
       dockerfile: Dockerfile
@@ -50,6 +52,7 @@ services:
     restart: "no"
 
   backend:
+    image: ${CHERRY_WMS_REGISTRY:-ghcr.io/byakk1}/cherry-wms-backend:${CHERRY_WMS_TAG:-latest}
     build:
       context: ./wms-backend
       dockerfile: Dockerfile
@@ -101,9 +104,11 @@ services:
       start_period: 25s
 
   frontend:
+    image: ${CHERRY_WMS_REGISTRY:-ghcr.io/byakk1}/cherry-wms-frontend:${CHERRY_WMS_TAG:-latest}
     build:
       context: ./wms-frontend
       dockerfile: Dockerfile
+      target: runner
     restart: unless-stopped
     depends_on:
       backend:

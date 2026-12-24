@@ -1,0 +1,189 @@
+name: Release & Publish Multi-Arch Images
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build images without pushing to GHCR or creating a Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-release-gates:
+    name: Verify Release Gates (Policy, Z3, OpenAPI, Tests & Builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            wms-backend/package-lock.json
+            wms-frontend/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Repo Policy & State-Machine Doc Drift Guard
+        run: |
+          node scripts/check-repo-policy.mjs
+          node scripts/gen-state-machines-doc.mjs --check
+
+      - name: Formal Invariant Verification (Z3 SMT)
+        run: |
+          pip install --no-cache-dir z3-solver
+          python scripts/formal-verify-invariants.py
+
+      - name: Backend OpenAPI Sync, Connector SDK, Typecheck, Unit Tests & Build
+        working-directory: wms-backend
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
+        run: |
+          npm ci
+          ../wms-backend/node_modules/.bin/tsc -p ../packages/connector-sdk/tsconfig.json
+          node --test ../packages/connector-sdk/test/connector-sdk.test.mjs
+          npx prisma generate
+          npx tsc --noEmit
+          npm run docs:openapi:check
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          npm test
+          npm run build
+
+      - name: Frontend Typecheck & Build
+        working-directory: wms-frontend
+        run: |
+          npm ci
+          npm run build
+
+  publish-images:
+    name: Build & Publish GHCR (${{ matrix.name }})
+    needs: [verify-release-gates]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: ./wms-backend
+            file: ./wms-backend/Dockerfile
+            target: runner
+            description: 'Cherry WMS NestJS 11 + Prisma 7 REST API server'
+          - name: bootstrap
+            context: ./wms-backend
+            file: ./wms-backend/Dockerfile
+            target: bootstrap
+            description: 'Cherry WMS clean-DB bootstrapper and SQL migration ledger runner'
+          - name: frontend
+            context: ./wms-frontend
+            file: ./wms-frontend/Dockerfile
+            target: runner
+            description: 'Cherry WMS React 19 + Nginx web console'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute Lowercase GHCR Image Reference
+        id: repo_meta
+        shell: bash
+        run: |
+          OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER_LOWER}/cherry-wms-${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (ARM64 Emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata (Tags & OCI Labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo_meta.outputs.image }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=cherry-wms-${{ matrix.name }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and Push Multi-Arch Image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  create-github-release:
+    name: Create GitHub Release
+    needs: [publish-images]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve Release Notes & Prerelease Flag
+        id: rel
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="docs/releases/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            echo "body_path=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release with OpenAPI & Compose Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Cherry WMS ${{ github.ref_name }}
+          body_path: ${{ steps.rel.outputs.body_path }}
+          generate_release_notes: ${{ steps.rel.outputs.has_notes != 'true' }}
+          prerelease: ${{ steps.rel.outputs.prerelease == 'true' }}
+          files: |
+            docs/api/openapi.json
+            docs/api/openapi.yaml
+            docker-compose.selfhost.yml
