@@ -380,10 +380,20 @@ h1, h2, h3, h4, h5, h6 {
 }
 .ant-btn-primary {
   background-color: var(--primary) !important;
+  color: #ffffff !important;
   box-shadow: 0 8px 18px -6px var(--primary-glow) !important;
 }
 .ant-btn-primary:not(:disabled):hover {
   background-color: var(--primary-hover) !important;
+  color: #ffffff !important;
+}
+.ant-btn-primary:disabled,
+.ant-btn-primary.ant-btn-disabled {
+  background-color: var(--primary) !important;
+  color: #ffffff !important;
+  opacity: 0.45 !important;
+  box-shadow: none !important;
+  cursor: not-allowed !important;
 }
 .ant-btn-default {
   background-color: var(--bg-card) !important;

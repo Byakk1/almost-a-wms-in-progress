@@ -60,6 +60,7 @@ export class PutawayTasksService {
         include: {
           product: true,
           location: true,
+          warehouse: { select: { id: true, code: true, name: true } },
           receivingOrder: { select: { receivingNo: true } },
           outboundOrder: { select: { orderNo: true } },
           reservation: {
@@ -179,6 +180,8 @@ export class PutawayTasksService {
       return {
         id: t.id,
         taskNo: t.taskNo,
+        warehouseId: t.warehouseId,
+        warehouseCode: t.warehouse?.code ?? null,
         sourceType: t.sourceType ?? 'RECEIVING',
         receivingNo: t.receivingOrder?.receivingNo ?? null,
         outboundOrderNo: t.outboundOrder?.orderNo ?? null,
