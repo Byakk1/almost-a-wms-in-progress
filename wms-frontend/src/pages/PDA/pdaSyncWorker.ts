@@ -32,7 +32,6 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
     const items = await listOutboxItems();
     const pending = items.filter((i) => i.status === 'PENDING');
     let syncedCount = 0;
-    let conflictCount = items.filter((i) => i.status === 'CONFLICT').length;
     let pausedByNetwork = false;
 
     for (const item of pending) {
@@ -63,7 +62,6 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
             lastError: serverMessage(err) || err?.message || `HTTP ${status}`,
           };
           await updateOutboxItem(updated);
-          conflictCount += 1;
           // Non-blocking: continue replaying subsequent independent tasks
           continue;
         }

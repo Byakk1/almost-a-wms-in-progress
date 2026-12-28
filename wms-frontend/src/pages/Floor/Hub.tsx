@@ -17,8 +17,10 @@ interface StationCard {
   tone: V4Tone;
   badgeKey?:
     | 'pendingInbound'
+    | 'pendingPutaway'
     | 'pendingPick'
     | 'pendingPackSku'
+    | 'pendingSignout'
     | 'activeIntercepts'
     | 'pendingBox'
     | 'pendingUnclaimed'
@@ -44,7 +46,7 @@ const FLOOR_ZONES: StationZone[] = [
     cards: [
       {
         code: 'S1',
-        path: '/inbound/receiving/add',
+        path: '/inbound/receiving?stage=arrival',
         titleZh: '到仓扫描',
         titleEn: 'Arrival Scan',
         descZh: '运单/箱/托盘签收到仓',
@@ -69,6 +71,7 @@ const FLOOR_ZONES: StationZone[] = [
         descZh: '扫码确认系统推荐库位上架',
         descEn: 'Confirm putaway to target bin',
         tone: 'amber',
+        badgeKey: 'pendingPutaway',
       },
       {
         code: 'S4',
@@ -134,6 +137,7 @@ const FLOOR_ZONES: StationZone[] = [
         descZh: '扫跟踪号签出、批量导入与交接单',
         descEn: 'Scan sign-out, bulk import & Scan Form',
         tone: 'green',
+        badgeKey: 'pendingSignout',
       },
       {
         code: 'S10',
@@ -253,22 +257,26 @@ const FloorHub: React.FC = () => {
   const loadBadges = useCallback(async () => {
     setLoading(true);
     try {
+      const fbaEnabled = isModuleEnabled('fbaTransit');
+      const returnsVasEnabled = isModuleEnabled('returnsVas');
       const [statsRes, interceptRes, skuQueueRes, boxRes, unclaimedRes, fbaOrdRes, fbaTrRes] =
         await Promise.allSettled([
           request.get('/dashboard/stats'),
           request.get('/intercepts', { params: { status: 'REQUESTED', pageSize: 1 } }),
           request.get('/outbound-orders/pack-by-sku/queue'),
-          request.get('/boxes', { params: { status: 'PENDING', pageSize: 1 } }),
-          request.get('/unclaimed', { params: { status: 'UNCLAIMED' } }),
-          request.get('/fba/orders', { params: { status: 'PICKED' } }),
-          request.get('/fba/transfers', { params: { status: 'PENDING' } }),
+          fbaEnabled ? request.get('/boxes', { params: { status: 'PENDING', pageSize: 1 } }) : Promise.resolve(null),
+          returnsVasEnabled ? request.get('/unclaimed', { params: { status: 'UNCLAIMED' } }) : Promise.resolve(null),
+          fbaEnabled ? request.get('/fba/orders', { params: { status: 'PICKED' } }) : Promise.resolve(null),
+          fbaEnabled ? request.get('/fba/transfers', { params: { status: 'PENDING' } }) : Promise.resolve(null),
         ]);
 
       const next: Record<string, number> = {};
       if (statsRes.status === 'fulfilled') {
         const d = (statsRes.value as any)?.data;
-        next.pendingInbound = Number(d?.pendingInbound ?? 0);
-        next.pendingPick = Number(d?.pendingOutbound ?? 0);
+        next.pendingInbound = Number(d?.pendingInbound ?? d?.pendingOrders ?? 0);
+        next.pendingPutaway = Number(d?.pendingPutaway ?? 0);
+        next.pendingPick = Number(d?.pendingPick ?? d?.pendingOutbound ?? 0);
+        next.pendingSignout = Number(d?.pendingSignout ?? 0);
       }
       if (interceptRes.status === 'fulfilled') {
         next.activeIntercepts = Number((interceptRes.value as any)?.pagination?.total ?? 0);
@@ -277,18 +285,18 @@ const FloorHub: React.FC = () => {
         const arr = (skuQueueRes.value as any)?.data;
         next.pendingPackSku = Array.isArray(arr) ? arr.length : 0;
       }
-      if (boxRes.status === 'fulfilled') {
+      if (boxRes.status === 'fulfilled' && boxRes.value) {
         next.pendingBox = Number((boxRes.value as any)?.pagination?.total ?? 0);
       }
-      if (unclaimedRes.status === 'fulfilled') {
+      if (unclaimedRes.status === 'fulfilled' && unclaimedRes.value) {
         const arr = (unclaimedRes.value as any)?.data;
         next.pendingUnclaimed = Array.isArray(arr) ? arr.length : 0;
       }
-      if (fbaOrdRes.status === 'fulfilled') {
+      if (fbaOrdRes.status === 'fulfilled' && fbaOrdRes.value) {
         const arr = (fbaOrdRes.value as any)?.data;
         next.pendingFbaPack = Array.isArray(arr) ? arr.length : 0;
       }
-      if (fbaTrRes.status === 'fulfilled') {
+      if (fbaTrRes.status === 'fulfilled' && fbaTrRes.value) {
         const arr = (fbaTrRes.value as any)?.data;
         next.pendingFbaFirstMile = Array.isArray(arr) ? arr.length : 0;
       }
@@ -296,7 +304,7 @@ const FloorHub: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isModuleEnabled]);
 
   useEffect(() => {
     loadBadges();

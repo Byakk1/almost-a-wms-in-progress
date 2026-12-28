@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag } from 'antd';
 import { V4Card, V4PageHeader, IconPlus, IconRefresh } from '../../../components/v4';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { useCan } from '../../../router/permissions';
 import request from '../../../utils/request';
 import { message, modal } from '../../../utils/feedback';
@@ -604,7 +605,7 @@ const LogisticsCarriers: React.FC = () => {
               <Select
                 showSearch
                 optionFilterProp="label"
-                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+                options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))}
               />
             </Form.Item>
           )}

@@ -105,8 +105,11 @@ const PutawayWorkbench: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void reload();
-    scanRef.current?.focus();
+    const id = window.setTimeout(() => {
+      void reload();
+      scanRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(id);
   }, [reload]);
 
   const binsForTask = useCallback(

@@ -3,6 +3,7 @@ import { Button, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs, Ta
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { V4Card, V4PageHeader } from '../../../components/v4';
 
 interface PackagingMaterialRow {
@@ -318,7 +319,7 @@ const SuppliesPage: React.FC = () => {
             <Select options={materials.map((m) => ({ value: m.id, label: `${m.code} · ${m.name} (${tr('Stock', '库存')} ${m.stockQty})` }))} />
           </Form.Item>
           <Form.Item name="customerId" label={tr('Customer', '计费客户')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="qty" label={tr('Qty', '消耗数量')} rules={[{ required: true }]}><InputNumber min={1} className="w-full" /></Form.Item>

@@ -28,7 +28,14 @@ interface PortalSummary {
 const CustomerPortal: React.FC = () => {
   const { tr } = useI18n();
   const [loading, setLoading] = useState(true);
+  const [tabLoading, setTabLoading] = useState(false);
   const [tab, setTab] = useState<'inventory' | 'orders' | 'bills' | 'returns' | 'discrepancies' | 'claims' | 'finance' | 'ledger' | 'webhooks' | 'mappings' | 'vas'>('inventory');
+  const [pageState, setPageState] = useState<Record<string, { page: number; pageSize: number; total: number }>>({
+    inventory: { page: 1, pageSize: 20, total: 0 },
+    orders: { page: 1, pageSize: 20, total: 0 },
+    bills: { page: 1, pageSize: 20, total: 0 },
+    returns: { page: 1, pageSize: 20, total: 0 },
+  });
   const [summary, setSummary] = useState<PortalSummary | null>(null);
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
@@ -80,49 +87,109 @@ const CustomerPortal: React.FC = () => {
   const [skuMapForm] = Form.useForm();
   const [vasForm] = Form.useForm();
 
+  const loadCore = useCallback(async () => {
+    const [s, ann, prod, wh]: any[] = await Promise.all([
+      request.get('/portal/summary'),
+      request.get('/portal/announcements').catch(() => ({ data: { items: [] } })),
+      request.get('/portal/products').catch(() => ({ data: [] })),
+      request.get('/portal/warehouses').catch(() => ({ data: [] })),
+    ]);
+    setSummary(s?.data ?? null);
+    setAnnouncements(Array.isArray(ann?.data?.items) ? ann.data.items : []);
+    setProducts(Array.isArray(prod?.data) ? prod.data : []);
+    setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
+  }, []);
+
+  const loadTabData = useCallback(
+    async (
+      targetTab: typeof tab,
+      opts?: { page?: number; pageSize?: number },
+    ) => {
+      const curPage = opts?.page ?? pageState[targetTab]?.page ?? 1;
+      const curSize = opts?.pageSize ?? pageState[targetTab]?.pageSize ?? 20;
+      setTabLoading(true);
+      try {
+        if (targetTab === 'inventory') {
+          const inv: any = await request.get('/portal/inventory', { params: { page: curPage, pageSize: curSize } });
+          const rows = Array.isArray(inv?.data) ? inv.data : [];
+          setInventory(rows);
+          setSelectedInventoryIds([]);
+          setPageState((p) => ({
+            ...p,
+            inventory: { page: curPage, pageSize: curSize, total: Number(inv?.pagination?.total ?? rows.length) },
+          }));
+        } else if (targetTab === 'orders') {
+          const ord: any = await request.get('/portal/orders', { params: { page: curPage, pageSize: curSize } });
+          const rows = Array.isArray(ord?.data) ? ord.data : [];
+          setOrders(rows);
+          setSelectedOrderIds([]);
+          setPageState((p) => ({
+            ...p,
+            orders: { page: curPage, pageSize: curSize, total: Number(ord?.pagination?.total ?? rows.length) },
+          }));
+        } else if (targetTab === 'bills') {
+          const bill: any = await request.get('/portal/bills', { params: { page: curPage, pageSize: curSize } });
+          const rows = Array.isArray(bill?.data) ? bill.data : [];
+          setBills(rows);
+          setSelectedBillIds([]);
+          setPageState((p) => ({
+            ...p,
+            bills: { page: curPage, pageSize: curSize, total: Number(bill?.pagination?.total ?? rows.length) },
+          }));
+        } else if (targetTab === 'returns') {
+          const ret: any = await request.get('/portal/returns', { params: { page: curPage, pageSize: curSize } });
+          const rows = Array.isArray(ret?.data) ? ret.data : [];
+          setReturns(rows);
+          setPageState((p) => ({
+            ...p,
+            returns: { page: curPage, pageSize: curSize, total: Number(ret?.pagination?.total ?? rows.length) },
+          }));
+        } else if (targetTab === 'discrepancies') {
+          const discRes: any = await request.get('/portal/receiving-discrepancies', { params: { pageSize: 50 } }).catch(() => ({ data: [] }));
+          setMyDiscrepancies(Array.isArray(discRes?.data) ? discRes.data : []);
+        } else if (targetTab === 'claims') {
+          const clm: any = await request.get('/portal/unclaimed/my-claims').catch(() => ({ data: [] }));
+          setMyClaims(Array.isArray(clm?.data) ? clm.data : []);
+        } else if (targetTab === 'finance') {
+          const [pn, ca]: any[] = await Promise.all([
+            request.get('/portal/payment-notices').catch(() => ({ data: [] })),
+            request.get('/portal/credit-applications').catch(() => ({ data: [] })),
+          ]);
+          setPaymentNotices(Array.isArray(pn?.data) ? pn.data : []);
+          setCreditApps(Array.isArray(ca?.data) ? ca.data : []);
+        } else if (targetTab === 'ledger') {
+          const tx: any = await request.get('/portal/transactions').catch(() => ({ data: [] }));
+          setTransactions(Array.isArray(tx?.data) ? tx.data : []);
+        } else if (targetTab === 'webhooks') {
+          const [whSubs, obEv]: any[] = await Promise.all([
+            request.get('/portal/webhooks').catch(() => ({ data: [] })),
+            request.get('/portal/outbox', { params: { pageSize: 30 } }).catch(() => ({ data: [] })),
+          ]);
+          setWebhooks(Array.isArray(whSubs?.data) ? whSubs.data : []);
+          setOutboxEvents(Array.isArray(obEv?.data) ? obEv.data : []);
+        } else if (targetTab === 'mappings') {
+          const [maps, apps]: any[] = await Promise.all([
+            request.get('/portal/sku-mappings').catch(() => ({ data: [] })),
+            request.get('/portal/erp-apps').catch(() => ({ data: [] })),
+          ]);
+          setMySkuMappings(Array.isArray(maps?.data) ? maps.data : []);
+          setMyErpApps(Array.isArray(apps?.data) ? apps.data : []);
+        } else if (targetTab === 'vas') {
+          const vasRes: any = await request.get('/portal/vas-orders', { params: { pageSize: 50 } }).catch(() => ({ data: [] }));
+          setMyVasOrders(Array.isArray(vasRes?.data) ? vasRes.data : []);
+        }
+      } finally {
+        setTabLoading(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  // PRD-404: Refresh summary + active tab only (replaces 18-request mount/mutation waterfall).
   const loadAll = useCallback(async () => {
     try {
-      const [s, ann, inv, ord, bill, ret, clm, pn, ca, tx, prod, wh, whSubs, obEv, maps, apps, vasRes, discRes]: any[] = await Promise.all([
-        request.get('/portal/summary'),
-        request.get('/portal/announcements').catch(() => ({ data: { items: [] } })),
-        request.get('/portal/inventory', { params: { pageSize: 50 } }),
-        request.get('/portal/orders', { params: { pageSize: 50 } }),
-        request.get('/portal/bills', { params: { pageSize: 50 } }),
-        request.get('/portal/returns', { params: { pageSize: 50 } }),
-        request.get('/portal/unclaimed/my-claims').catch(() => ({ data: [] })),
-        request.get('/portal/payment-notices').catch(() => ({ data: [] })),
-        request.get('/portal/credit-applications').catch(() => ({ data: [] })),
-        request.get('/portal/transactions').catch(() => ({ data: [] })),
-        request.get('/portal/products').catch(() => ({ data: [] })),
-        request.get('/portal/warehouses').catch(() => ({ data: [] })),
-        request.get('/portal/webhooks').catch(() => ({ data: [] })),
-        request.get('/portal/outbox', { params: { pageSize: 30 } }).catch(() => ({ data: [] })),
-        request.get('/portal/sku-mappings').catch(() => ({ data: [] })),
-        request.get('/portal/erp-apps').catch(() => ({ data: [] })),
-        request.get('/portal/vas-orders', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
-        request.get('/portal/receiving-discrepancies', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
-      ]);
-      setSummary(s?.data ?? null);
-      setAnnouncements(Array.isArray(ann?.data?.items) ? ann.data.items : []);
-      setInventory(Array.isArray(inv?.data) ? inv.data : []);
-      setOrders(Array.isArray(ord?.data) ? ord.data : []);
-      setBills(Array.isArray(bill?.data) ? bill.data : []);
-      setReturns(Array.isArray(ret?.data) ? ret.data : []);
-      setMyClaims(Array.isArray(clm?.data) ? clm.data : []);
-      setPaymentNotices(Array.isArray(pn?.data) ? pn.data : []);
-      setCreditApps(Array.isArray(ca?.data) ? ca.data : []);
-      setTransactions(Array.isArray(tx?.data) ? tx.data : []);
-      setProducts(Array.isArray(prod?.data) ? prod.data : []);
-      setWarehouses(Array.isArray(wh?.data) ? wh.data : []);
-      setWebhooks(Array.isArray(whSubs?.data) ? whSubs.data : []);
-      setOutboxEvents(Array.isArray(obEv?.data) ? obEv.data : []);
-      setMySkuMappings(Array.isArray(maps?.data) ? maps.data : []);
-      setMyErpApps(Array.isArray(apps?.data) ? apps.data : []);
-      setMyVasOrders(Array.isArray(vasRes?.data) ? vasRes.data : []);
-      setMyDiscrepancies(Array.isArray(discRes?.data) ? discRes.data : []);
-      setSelectedInventoryIds([]);
-      setSelectedOrderIds([]);
-      setSelectedBillIds([]);
+      await Promise.all([loadCore(), loadTabData(tab)]);
     } catch (e: any) {
       setErrorMsg(
         e?.response?.data?.message ||
@@ -131,11 +198,27 @@ const CustomerPortal: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [tr]);
+  }, [loadCore, loadTabData, tab, tr]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void (async () => {
+      try {
+        await Promise.all([loadCore(), loadTabData('inventory')]);
+      } catch (e: any) {
+        setErrorMsg(
+          e?.response?.data?.message ||
+            tr('Failed to load portal data; ensure account is linked to a customer.', '客户门户数据加载失败，请确认账号已绑定货主档案'),
+        );
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [loadCore, loadTabData, tr]);
+
+  const handleTabChange = (nextTab: typeof tab) => {
+    setTab(nextTab);
+    void loadTabData(nextTab);
+  };
 
   const handleLookupUnclaimed = async () => {
     if (!lookupTracking.trim()) return;
@@ -328,19 +411,19 @@ const CustomerPortal: React.FC = () => {
         <div className="mb-4 overflow-x-auto">
           <V4Segmented
             value={tab}
-            onChange={(v) => setTab(v as any)}
+            onChange={(v) => handleTabChange(v as any)}
             options={[
-              { value: 'inventory', label: `${tr('Inventory', '库存')} (${inventory.length})` },
-              { value: 'orders', label: `${tr('Orders', '订单')} (${orders.length})` },
-              { value: 'bills', label: `${tr('Bills', '账单')} (${bills.length})` },
-              { value: 'returns', label: `${tr('Returns', '退货')} (${returns.length})` },
-              { value: 'discrepancies', label: `${tr('Receiving Issues', '入库差异待确认')} (${myDiscrepancies.length})` },
-              { value: 'claims', label: `${tr('Unclaimed', '认领')} (${myClaims.length})` },
-              { value: 'finance', label: `${tr('Remittances & Credit', '水单与额度')} (${paymentNotices.length + creditApps.length})` },
-              { value: 'ledger', label: `${tr('Ledger', '账户流水')} (${transactions.length})` },
-              { value: 'webhooks', label: `${tr('Webhooks', 'Webhook 集成')} (${webhooks.length})` },
-              { value: 'mappings', label: `${tr('SKU & Stores', 'SKU 映射与店铺')} (${mySkuMappings.length})` },
-              { value: 'vas', label: `${tr('VAS Services', '增值工单 (VAS)')} (${myVasOrders.length})` },
+              { value: 'inventory', label: tr('Inventory', '库存') },
+              { value: 'orders', label: tr('Orders', '订单') },
+              { value: 'bills', label: tr('Bills', '账单') },
+              { value: 'returns', label: tr('Returns', '退货') },
+              { value: 'discrepancies', label: tr('Receiving Issues', '入库差异待确认') },
+              { value: 'claims', label: tr('Unclaimed', '认领') },
+              { value: 'finance', label: tr('Remittances & Credit', '水单与额度') },
+              { value: 'ledger', label: tr('Ledger', '账户流水') },
+              { value: 'webhooks', label: tr('Webhooks', 'Webhook 集成') },
+              { value: 'mappings', label: tr('SKU & Stores', 'SKU 映射与店铺') },
+              { value: 'vas', label: tr('VAS Services', '增值工单 (VAS)') },
             ]}
           />
         </div>
@@ -369,7 +452,15 @@ const CustomerPortal: React.FC = () => {
             </div>
             <Table<any>
               rowKey="id"
+              loading={tabLoading}
               dataSource={inventory}
+              pagination={{
+                current: pageState.inventory.page,
+                pageSize: pageState.inventory.pageSize,
+                total: pageState.inventory.total,
+                showSizeChanger: true,
+                onChange: (page, pageSize) => void loadTabData('inventory', { page, pageSize }),
+              }}
               rowSelection={{
                 selectedRowKeys: selectedInventoryIds,
                 onChange: (keys) => setSelectedInventoryIds(keys.map(String)),
@@ -406,7 +497,15 @@ const CustomerPortal: React.FC = () => {
             </div>
             <Table<any>
               rowKey="id"
+              loading={tabLoading}
               dataSource={orders}
+              pagination={{
+                current: pageState.orders.page,
+                pageSize: pageState.orders.pageSize,
+                total: pageState.orders.total,
+                showSizeChanger: true,
+                onChange: (page, pageSize) => void loadTabData('orders', { page, pageSize }),
+              }}
               rowSelection={{
                 selectedRowKeys: selectedOrderIds,
                 onChange: (keys) => setSelectedOrderIds(keys.map(String)),
@@ -459,7 +558,15 @@ const CustomerPortal: React.FC = () => {
             </div>
             <Table<any>
               rowKey="id"
+              loading={tabLoading}
               dataSource={bills}
+              pagination={{
+                current: pageState.bills.page,
+                pageSize: pageState.bills.pageSize,
+                total: pageState.bills.total,
+                showSizeChanger: true,
+                onChange: (page, pageSize) => void loadTabData('bills', { page, pageSize }),
+              }}
               rowSelection={{
                 selectedRowKeys: selectedBillIds,
                 onChange: (keys) => setSelectedBillIds(keys.map(String)),

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 
 interface UserInfo {
   id: string;
@@ -23,6 +23,56 @@ interface AuthState {
   logout: () => void;
 }
 
+const SESSION_ONLY_FLAG = 'wms-auth-session-only';
+
+/** PRD-404: Wire Login "Remember me" checkbox — sessionStorage when unchecked, localStorage when checked. */
+export function setAuthRememberPreference(remember: boolean): void {
+  try {
+    if (remember) {
+      sessionStorage.removeItem(SESSION_ONLY_FLAG);
+    } else {
+      sessionStorage.setItem(SESSION_ONLY_FLAG, '1');
+      localStorage.removeItem('wms-auth-storage');
+    }
+  } catch {
+    // ignore restricted storage contexts
+  }
+}
+
+const dualAuthStorage: StateStorage = {
+  getItem: (name) => {
+    try {
+      const fromSession = sessionStorage.getItem(name);
+      if (fromSession !== null) return fromSession;
+      return localStorage.getItem(name);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name, value) => {
+    try {
+      if (sessionStorage.getItem(SESSION_ONLY_FLAG) === '1') {
+        sessionStorage.setItem(name, value);
+        localStorage.removeItem(name);
+      } else {
+        localStorage.setItem(name, value);
+        sessionStorage.removeItem(name);
+      }
+    } catch {
+      // ignore quota errors
+    }
+  },
+  removeItem: (name) => {
+    try {
+      localStorage.removeItem(name);
+      sessionStorage.removeItem(name);
+      sessionStorage.removeItem(SESSION_ONLY_FLAG);
+    } catch {
+      // ignore
+    }
+  },
+};
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
@@ -45,13 +95,23 @@ export const useAuthStore = create<AuthState>()(
       },
 
       setWarehouseId: (warehouseId) => {
-        if (warehouseId) localStorage.setItem('warehouseId', warehouseId);
-        else localStorage.removeItem('warehouseId');
+        try {
+          if (warehouseId) localStorage.setItem('warehouseId', warehouseId);
+          else localStorage.removeItem('warehouseId');
+        } catch {
+          // ignore
+        }
         set({ warehouseId });
       },
 
       logout: () => {
-        localStorage.removeItem('warehouseId');
+        try {
+          localStorage.removeItem('warehouseId');
+          sessionStorage.removeItem(SESSION_ONLY_FLAG);
+          sessionStorage.removeItem('wms-auth-storage');
+        } catch {
+          // ignore
+        }
         set((state) => ({
           token: null,
           refreshToken: null,
@@ -63,6 +123,7 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: 'wms-auth-storage',
+      storage: createJSONStorage(() => dualAuthStorage),
       // PRD-401: Never persist refreshToken to localStorage; browsers use the HttpOnly cookie.
       partialize: (state) => ({
         token: state.token,

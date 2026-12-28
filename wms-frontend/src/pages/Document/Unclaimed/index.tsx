@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Select, Space, Table, Tag } from 'antd';
+import { Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Table, Tag } from 'antd';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 
 interface UnclaimedRow {
   id: string;
@@ -23,7 +24,7 @@ interface UnclaimedRow {
 export const UnclaimedPoolPanel: React.FC = () => {
   const { tr } = useI18n();
   const [rows, setRows] = useState<UnclaimedRow[]>([]);
-  const [customers, setCustomers] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; customerCode?: string; code?: string; name: string }>>([]);
   const [products, setProducts] = useState<Array<{ id: string; sku: string; name: string; customerId: string }>>([]);
   const [loading, setLoading] = useState(false);
 
@@ -165,9 +166,18 @@ export const UnclaimedPoolPanel: React.FC = () => {
                   </>
                 )}
                 {['UNCLAIMED', 'CLAIM_REQUESTED', 'CLAIMED'].includes(r.status) && (
-                  <Button size="small" danger onClick={() => handleDispose(r.id)}>
-                    {tr('Dispose', '销毁')}
-                  </Button>
+                  <Popconfirm
+                    title={tr('Dispose unclaimed parcel?', '确认销毁该无主包裹？')}
+                    description={tr('This action marks the parcel as DISPOSED and cannot be undone.', '确认后包裹将标记为已销毁，无法撤销。')}
+                    okText={tr('Confirm Dispose', '确认销毁')}
+                    okButtonProps={{ danger: true }}
+                    cancelText={tr('Cancel', '取消')}
+                    onConfirm={() => handleDispose(r.id)}
+                  >
+                    <Button size="small" danger>
+                      {tr('Dispose', '销毁')}
+                    </Button>
+                  </Popconfirm>
                 )}
               </Space>
             ),
@@ -183,7 +193,7 @@ export const UnclaimedPoolPanel: React.FC = () => {
       >
         <Form form={claimForm} layout="vertical">
           <Form.Item name="customerId" label={tr('Customer', '归属客户')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <Form.Item name="claimNote" label={tr('Note', '审核备注')}><Input /></Form.Item>
         </Form>

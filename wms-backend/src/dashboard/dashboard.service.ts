@@ -52,51 +52,77 @@ export class DashboardService {
     return d;
   }
 
-  async stats() {
+  /** Bound roles always use JWT scopedWarehouseId(); unscoped HQ roles may narrow via ?warehouseId=. */
+  private resolveEffectiveWarehouse(requestedWarehouseId?: string): string | undefined {
+    const jwtScope = scopedWarehouseId();
+    if (jwtScope) return jwtScope;
+    const trimmed = requestedWarehouseId?.trim();
+    return trimmed || undefined;
+  }
+
+  async stats(requestedWarehouseId?: string) {
     const todayStart = this.startOfToday();
-    const wh = scopedWarehouseId();
+    const wh = this.resolveEffectiveWarehouse(requestedWarehouseId);
     const whFilter = wh ? { warehouseId: wh } : {};
 
-    const [inboundAgg, outboundAgg, pendingOrders, pendingSignout, distinctSkus, recvExc, outExc] =
-      await Promise.all([
-        this.prisma.receivingOrder.aggregate({
-          _sum: { actualQuantity: true },
-          where: { ...whFilter, createdAt: { gte: todayStart } },
-        }),
-        this.prisma.outboundItem.aggregate({
-          _sum: { packedQty: true },
-          where: { outboundOrder: { ...whFilter, createdAt: { gte: todayStart } } },
-        }),
-        this.prisma.receivingOrder.count({
-          where: { ...whFilter, status: { notIn: ['PUTAWAY_COMPLETED', 'EXCEPTION_CLOSED'] } },
-        }),
-        this.prisma.outboundOrder.count({
-          where: { ...whFilter, status: { in: ['PACKED', 'SHIPPED'] } },
-        }),
-        this.prisma.inventory.findMany({
-          where: whFilter,
-          distinct: ['productId'],
-          select: { productId: true },
-        }),
-        this.prisma.receivingOrder.count({ where: { ...whFilter, status: 'EXCEPTION' } }),
-        this.prisma.outboundOrder.count({ where: { ...whFilter, status: 'EXCEPTION' } }),
-      ]);
+    const [
+      inboundAgg,
+      outboundAgg,
+      pendingOrders,
+      pendingPick,
+      pendingPutaway,
+      pendingSignout,
+      distinctSkus,
+      recvExc,
+      outExc,
+    ] = await Promise.all([
+      this.prisma.receivingOrder.aggregate({
+        _sum: { actualQuantity: true },
+        where: { ...whFilter, createdAt: { gte: todayStart } },
+      }),
+      this.prisma.outboundItem.aggregate({
+        _sum: { packedQty: true },
+        where: { outboundOrder: { ...whFilter, createdAt: { gte: todayStart } } },
+      }),
+      this.prisma.receivingOrder.count({
+        where: { ...whFilter, status: { notIn: ['PUTAWAY_COMPLETED', 'EXCEPTION_CLOSED'] } },
+      }),
+      this.prisma.outboundOrder.count({
+        where: { ...whFilter, status: { in: ['ALLOCATED', 'PICKING'] } },
+      }),
+      this.prisma.putawayTask.count({
+        where: { ...whFilter, status: { not: 'COMPLETED' } },
+      }),
+      this.prisma.outboundOrder.count({
+        where: { ...whFilter, status: { in: ['PACKED', 'SHIPPED'] } },
+      }),
+      this.prisma.inventory.findMany({
+        where: whFilter,
+        distinct: ['productId'],
+        select: { productId: true },
+      }),
+      this.prisma.receivingOrder.count({ where: { ...whFilter, status: 'EXCEPTION' } }),
+      this.prisma.outboundOrder.count({ where: { ...whFilter, status: 'EXCEPTION' } }),
+    ]);
 
     return {
       todayInbound: inboundAgg._sum.actualQuantity ?? 0,
       todayOutbound: outboundAgg._sum.packedQty ?? 0,
       pendingOrders,
+      pendingInbound: pendingOrders,
+      pendingPick,
+      pendingPutaway,
       totalSkus: distinctSkus.length,
       exceptionCount: recvExc + outExc,
       pendingSignout,
     };
   }
 
-  async trend(days = 7) {
+  async trend(days = 7, requestedWarehouseId?: string) {
     const parsed = Number(days);
     const len = Number.isFinite(parsed) ? Math.min(365, Math.max(1, Math.floor(parsed))) : 7;
     const today = this.startOfToday();
-    const wh = scopedWarehouseId();
+    const wh = this.resolveEffectiveWarehouse(requestedWarehouseId);
     const whFilter = wh ? { warehouseId: wh } : {};
 
     const buckets = Array.from({ length: len }, (_, i) => {
@@ -188,8 +214,8 @@ export class DashboardService {
     return { labels, inbound, outbound: outboundSeries, breakdownDimension, topBreakdown };
   }
 
-  async todos() {
-    const wh = scopedWarehouseId();
+  async todos(requestedWarehouseId?: string) {
+    const wh = this.resolveEffectiveWarehouse(requestedWarehouseId);
     const whFilter = wh ? { warehouseId: wh } : {};
 
     const [pendingReceiving, pendingPutaway, safetyProducts, activeWarehouses] = await Promise.all([
@@ -250,8 +276,8 @@ export class DashboardService {
     ];
   }
 
-  async warehouseUtilization() {
-    const wh = scopedWarehouseId();
+  async warehouseUtilization(requestedWarehouseId?: string) {
+    const wh = this.resolveEffectiveWarehouse(requestedWarehouseId);
     const whFilter = wh ? { warehouseId: wh } : {};
 
     const rows = await this.prisma.location.findMany({
@@ -301,10 +327,10 @@ export class DashboardService {
    * P1-11 operational KPIs for the requested rolling window (default 30 days),
    * scoped to the caller's warehouse via M11 `scopedWarehouseId()`.
    */
-  async kpi(days = 30) {
+  async kpi(days = 30, requestedWarehouseId?: string) {
     const windowDays = Math.min(365, Math.max(1, Number(days) || 30));
     const since = new Date(Date.now() - windowDays * 86400_000);
-    const wh = scopedWarehouseId();
+    const wh = this.resolveEffectiveWarehouse(requestedWarehouseId);
     const whFilter = wh ? { warehouseId: wh } : {};
 
     const round1 = (n: number) => Math.round((n + Number.EPSILON) * 10) / 10;

@@ -201,7 +201,8 @@ export function hasRole(allowed: Role[] | undefined, role: string | null | undef
 }
 
 export function canAccessPath(path: string, role: string | null | undefined): boolean {
-  return hasRole(routePermissions[path], role);
+  const cleanPath = path.split('?')[0];
+  return hasRole(routePermissions[cleanPath], role);
 }
 
 export function canDoAction(actionKey: string, role: string | null | undefined): boolean {

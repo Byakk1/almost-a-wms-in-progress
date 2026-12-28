@@ -107,7 +107,7 @@ const BillDetailDrawer: React.FC<Props> = ({ billId, initial, onClose, onChanged
   const billAmount = toNum(bill?.amount);
   const totalMismatch = bill ? Math.abs(linesTotal - billAmount) > 0.005 : false;
 
-  const warnings = bill?.warnings ?? [];
+  const warnings = useMemo(() => bill?.warnings ?? [], [bill?.warnings]);
   const pendingSurcharges = useMemo(
     () => (bill?.items ?? []).filter((it) => normalizeKind(it.kind) === 'SURCHARGE' && it.isProvisional),
     [bill],

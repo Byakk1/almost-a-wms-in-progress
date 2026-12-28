@@ -21,6 +21,7 @@ import {
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import {
   IconPlus,
   V4Card,
@@ -600,7 +601,7 @@ const FbaContainersPage: React.FC = () => {
                 optionFilterProp="label"
                 options={customers.map((c) => ({
                   value: c.id,
-                  label: c.code ? `${c.code} · ${c.name}` : c.name,
+                  label: formatCustomerLabel(c),
                 }))}
               />
             </Form.Item>

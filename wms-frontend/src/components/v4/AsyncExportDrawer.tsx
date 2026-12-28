@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Drawer, Empty, Modal, Progress, Spin, Table, Tag } from 'antd';
 import { DownloadOutlined, RedoOutlined, ReloadOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
-import axios from 'axios';
 import request from '../../utils/request';
 import { useAuthStore } from '../../store/auth';
 import { message } from '../../utils/feedback';
@@ -164,16 +163,15 @@ export const AsyncExportDrawer: React.FC<AsyncExportDrawerProps> = ({
   const handleDownload = async (job: ExportJobRow) => {
     setDownloadingId(job.id);
     try {
-      const token = useAuthStore.getState().token;
-      const baseURL = import.meta.env.VITE_API_URL || '/api/v1';
-      const resp = await axios.get(`${baseURL}${resolvedPrefix}/jobs/${job.id}/download`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      // PRD-404: Use shared `request` client so 401 refresh & HttpOnly credentials apply to downloads
+      const blobData = (await request.get(`${resolvedPrefix}/jobs/${job.id}/download`, {
         responseType: 'blob',
-      });
+        timeout: 30_000,
+      })) as unknown as Blob;
       const contentType =
-        (typeof resp.headers?.['content-type'] === 'string' && resp.headers['content-type']) ||
+        (blobData instanceof Blob && blobData.type) ||
         fallbackMimeForName(job.fileName, job.fileFormat);
-      const blob = new Blob([resp.data], { type: contentType });
+      const blob = blobData instanceof Blob ? blobData : new Blob([blobData], { type: contentType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;

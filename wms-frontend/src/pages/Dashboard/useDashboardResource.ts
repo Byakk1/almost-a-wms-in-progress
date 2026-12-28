@@ -12,13 +12,9 @@ export function useDashboardResource<T>(url: string | null) {
   }>({ data: null, loading: Boolean(url), error: false, updatedAt: null });
 
   useEffect(() => {
-    if (!url) {
-      setState((previous) => ({ ...previous, loading: false }));
-      return;
-    }
+    if (!url) return;
     let active = true;
     const load = async () => {
-      setState((previous) => ({ ...previous, loading: true, error: false }));
       try {
         const response = await request.get<unknown, { data: T }>(url);
         if (active) setState({ data: response.data, loading: false, error: false, updatedAt: new Date() });
@@ -31,6 +27,14 @@ export function useDashboardResource<T>(url: string | null) {
     return () => { active = false; };
   }, [url, revision]);
 
-  const reload = useCallback(() => setRevision((previous) => previous + 1), []);
-  return { ...state, reload };
+  const reload = useCallback(() => {
+    setState((previous) => ({ ...previous, loading: true, error: false }));
+    setRevision((previous) => previous + 1);
+  }, []);
+
+  return {
+    ...state,
+    loading: url ? state.loading : false,
+    reload,
+  };
 }

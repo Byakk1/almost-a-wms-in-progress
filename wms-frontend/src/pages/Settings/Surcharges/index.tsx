@@ -18,6 +18,7 @@ import request from '../../../utils/request';
 import { useCan } from '../../../router/permissions';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import {
   IconPlus,
   V4Card,
@@ -725,7 +726,7 @@ const SurchargeManage: React.FC = () => {
                 showSearch
                 optionFilterProp="label"
                 placeholder={tr('Global default (all customers)', '全局默认（全部客户）')}
-                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+                options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))}
               />
             </Form.Item>
           )}

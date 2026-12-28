@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Modal } from 'antd';
 import { IconSearch } from './V4Icons';
 import { useI18n } from '../../i18n';
@@ -119,9 +119,10 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
   const { isModuleEnabled } = useSystemModules();
   const [query, setQuery] = useState('');
 
-  useEffect(() => {
-    if (open) setQuery('');
-  }, [open]);
+  const handleClose = () => {
+    setQuery('');
+    onClose();
+  };
 
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -145,7 +146,8 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
   return (
     <Modal
       open={open}
-      onCancel={onClose}
+      onCancel={handleClose}
+      afterClose={() => setQuery('')}
       footer={null}
       width={620}
       destroyOnHidden
@@ -178,7 +180,7 @@ export const GlobalCommandSearch: React.FC<GlobalCommandSearchProps> = ({
                 key={`${item.path}-${item.titleEn}`}
                 type="button"
                 onClick={() => {
-                  onClose();
+                  handleClose();
                   if (item.action === 'OPEN_EXPORTS') {
                     onOpenExports();
                   } else {

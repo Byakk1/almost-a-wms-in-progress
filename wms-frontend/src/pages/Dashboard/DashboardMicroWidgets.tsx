@@ -42,17 +42,17 @@ export const AnimatedNumber: React.FC<{
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    let rafId = 0;
     if (instant || reduced || fromRef.current === value) {
       fromRef.current = value;
-      setDisplay(value);
-      return;
+      rafId = requestAnimationFrame(() => setDisplay(value));
+      return () => cancelAnimationFrame(rafId);
     }
 
     const startVal = fromRef.current;
     const diff = value - startVal;
     const duration = 180;
     const startTs = performance.now();
-    let rafId = 0;
 
     const tick = (now: number) => {
       const t = Math.min(1, (now - startTs) / duration);
@@ -1089,11 +1089,11 @@ export const OrderPreviewPanel: React.FC<{
   quickFloorLabel,
 }) => {
   const { tr } = useI18n();
-  const [entered, setEntered] = useState(false);
+  const [enteredId, setEnteredId] = useState<string | null>(null);
+  const entered = enteredId === summary.id;
 
   useEffect(() => {
-    setEntered(false);
-    const id = requestAnimationFrame(() => setEntered(true));
+    const id = requestAnimationFrame(() => setEnteredId(summary.id));
     return () => cancelAnimationFrame(id);
   }, [summary.id]);
 

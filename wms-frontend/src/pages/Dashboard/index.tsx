@@ -6,6 +6,7 @@ import { useTabStore } from '../../store/tabs';
 import { useRole } from '../../router/permissions';
 import { useSystemModules } from '../../contexts/SystemModulesContext';
 import { useI18n } from '../../i18n';
+import { useIsActiveTab } from '../../contexts/ActiveTabContext';
 import QuickOrderModal from '../../components/workbench/QuickOrderModal';
 import {
   V4Card,
@@ -506,9 +507,10 @@ const Dashboard: React.FC = () => {
 
   const displayedFeed = useMemo(() => filteredFeed.slice(0, 8), [filteredFeed]);
 
-  // Linear-style keyboard navigation (↑ / ↓ / Enter / Esc) when previewing orders
+  // Linear-style keyboard navigation (↑ / ↓ / Enter / Esc) when previewing orders (scoped strictly to active tab)
+  const isActiveTab = useIsActiveTab();
   useEffect(() => {
-    if (!selectedOrder) return;
+    if (!isActiveTab || !selectedOrder) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -554,7 +556,7 @@ const Dashboard: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedOrder, displayedFeed, loadOrderPreview, openPage]);
+  }, [isActiveTab, selectedOrder, displayedFeed, loadOrderPreview, openPage]);
 
   const capData = capacity.data;
   const capTotal = Math.max(1, capData?.total ?? 0);

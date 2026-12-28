@@ -1975,6 +1975,14 @@
             "schema": {
               "type": "number"
             }
+          },
+          {
+            "in": "query",
+            "name": "warehouseId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1990,7 +1998,16 @@
     "/api/v1/dashboard/stats": {
       "get": {
         "operationId": "DashboardController_stats",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "warehouseId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": ""
@@ -2004,7 +2021,16 @@
     "/api/v1/dashboard/todos": {
       "get": {
         "operationId": "DashboardController_todos",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "warehouseId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": ""
@@ -2026,6 +2052,14 @@
             "schema": {
               "type": "number"
             }
+          },
+          {
+            "in": "query",
+            "name": "warehouseId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2041,7 +2075,16 @@
     "/api/v1/dashboard/warehouse-utilization": {
       "get": {
         "operationId": "DashboardController_warehouseUtilization",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "warehouseId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": ""

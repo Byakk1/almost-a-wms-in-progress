@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { message } from './feedback';
 import { useAuthStore } from '../store/auth';
+import { useUiStore } from '../store/ui';
 
 const baseURL = import.meta.env.VITE_API_URL || '/api/v1';
 
@@ -106,10 +107,37 @@ request.interceptors.request.use(
     // Read token from the single source of truth (persisted zustand store) that
     // AuthRoute also trusts. Reading a separate localStorage 'token' key used to
     // desync from the store and surface as spurious 401s.
-    const token = useAuthStore.getState().token;
+    const auth = useAuthStore.getState();
+    const token = auth.token;
 
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
+    }
+
+    // PRD-404: For unscoped HQ roles (warehouseId === null) who picked a warehouse in V4TopBar,
+    // pass the standard `?warehouseId=` read filter on GET list/dashboard queries without using
+    // any spoofable header (warehouse-bound users always remain strictly JWT-scoped server-side).
+    const method = String(config.method ?? 'get').toLowerCase();
+    const urlPath = String(config.url ?? '');
+    const selectedWhId = useUiStore.getState().selectedWarehouseId;
+    const isGlobalMetadataPath =
+      urlPath.startsWith('/warehouses') ||
+      urlPath.startsWith('/auth/') ||
+      urlPath.startsWith('/branding') ||
+      urlPath.startsWith('/system-modules') ||
+      urlPath.startsWith('/currencies') ||
+      urlPath.startsWith('/countries') ||
+      urlPath.startsWith('/portal/');
+    if (
+      method === 'get' &&
+      !auth.warehouseId &&
+      auth.userInfo?.role !== 'CUSTOMER' &&
+      selectedWhId &&
+      !isGlobalMetadataPath &&
+      !urlPath.includes('warehouseId=') &&
+      config.params?.warehouseId === undefined
+    ) {
+      config.params = { ...(config.params ?? {}), warehouseId: selectedWhId };
     }
 
     // X-Warehouse-Id used to be sent here "as specified in PRD API contracts".

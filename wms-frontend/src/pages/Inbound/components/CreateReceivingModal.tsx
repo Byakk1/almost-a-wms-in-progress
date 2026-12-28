@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Form, Input, InputNumber, Modal, Radio, Select, Space, Switch } from 'antd';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
@@ -22,6 +22,23 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
   const [customers, setCustomers] = useState<Option[]>([]);
   const [warehouses, setWarehouses] = useState<Option[]>([]);
   const [products, setProducts] = useState<Option[]>([]);
+
+  // A product belongs to one customer, so the choice follows the customer.
+  const onCustomerChange = useCallback(async (customerId: string) => {
+    form.setFieldsValue({ items: [{}] });
+    setProducts([]);
+    try {
+      const res: any = await request.get('/products', { params: { customerId, pageSize: 500 } });
+      setProducts(
+        (res?.data ?? []).map((x: any) => ({
+          value: x.id,
+          label: `${x.sku}${x.name ? ` · ${x.name}` : ''}`,
+        })),
+      );
+    } catch {
+      // request.ts interceptor surfaces errors
+    }
+  }, [form]);
 
   useEffect(() => {
     if (!open) return;
@@ -54,24 +71,7 @@ const CreateReceivingModal: React.FC<Props> = ({ open, onClose, onSuccess }) => 
       form.setFieldsValue({ customerId: defaultCustomerId });
       void onCustomerChange(defaultCustomerId);
     }
-  }, [open, hideCustomerField, defaultCustomerId]);
-
-  // A product belongs to one customer, so the choice follows the customer.
-  const onCustomerChange = async (customerId: string) => {
-    form.setFieldsValue({ items: [{}] });
-    setProducts([]);
-    try {
-      const res: any = await request.get('/products', { params: { customerId, pageSize: 500 } });
-      setProducts(
-        (res?.data ?? []).map((x: any) => ({
-          value: x.id,
-          label: `${x.sku}${x.name ? ` · ${x.name}` : ''}`,
-        })),
-      );
-    } catch {
-      // request.ts interceptor surfaces errors
-    }
-  };
+  }, [open, hideCustomerField, defaultCustomerId, form, onCustomerChange]);
 
   const submit = async () => {
     const values = await form.validateFields();

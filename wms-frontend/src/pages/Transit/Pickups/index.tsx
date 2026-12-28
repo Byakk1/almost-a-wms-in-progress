@@ -4,6 +4,7 @@ import dayjs from 'dayjs';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { V4Card, V4PageHeader } from '../../../components/v4';
 
 interface PickupRow {
@@ -156,7 +157,7 @@ const PickupsPage: React.FC = () => {
       >
         <Form form={createForm} layout="vertical" initialValues={{ scheduledDate: dayjs(), expectedBoxes: 5, timeSlot: '09:00-12:00' }}>
           <Form.Item name="customerId" label={tr('Customer', '客户')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="contactName" label={tr('Contact', '联系人')} rules={[{ required: true }]}><Input /></Form.Item>

@@ -17,6 +17,7 @@ import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import {
   IconAlert,
   IconFinance,
@@ -536,7 +537,7 @@ const VasWorkOrdersPage: React.FC = () => {
               <Select
                 showSearch
                 optionFilterProp="label"
-                options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+                options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))}
               />
             </Form.Item>
             <Form.Item name="warehouseId" label={tr('Warehouse', '仓库')} rules={[{ required: true }]}>
