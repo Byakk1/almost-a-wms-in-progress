@@ -324,7 +324,6 @@ const GlobalFinancePanel: React.FC<{ mode: GlobalFinanceMode }> = ({ mode }) => 
                         resolveForm.setFieldsValue({
                           outcome: 'RESOLVED_CREDITED',
                           approvedCreditAmount: Number(r.disputedAmount),
-                          autoApproveCreditNote: true,
                         });
                       }}
                     >

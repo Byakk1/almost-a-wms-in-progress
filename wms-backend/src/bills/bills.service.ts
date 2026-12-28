@@ -431,17 +431,20 @@ export class BillsService {
       });
 
       // Read after the claim, not from `bill`: a finalize() that committed in
-      // between may have changed `amount`, and `paidAmount` carries the exact
-      // amount already settled on a `partially_paid` bill so the customer is
-      // never double-credited.
+      // between may have changed `amount`, `paidAmount` carries the amount already
+      // settled on a `partially_paid` bill, and `creditedAmount` (PRD-407) carries
+      // applied formal CreditNotes already credited back to Customer.balance so the
+      // customer is never double-credited.
       const alreadyPaid = round2(Number(updated.paidAmount ?? 0));
+      const alreadyCredited = round2(Number((updated as any).creditedAmount ?? 0));
       const billAmount = round2(Number(updated.amount));
-      const amount = round2(Math.max(0, billAmount - alreadyPaid));
+      const targetPaid = round2(Math.max(0, billAmount - alreadyCredited));
+      const amount = round2(Math.max(0, targetPaid - alreadyPaid));
       const currency = ((updated as { currency?: string }).currency || 'CAD').toUpperCase();
 
       const settled = await tx.customerBill.update({
         where: { id },
-        data: { paidAmount: billAmount },
+        data: { paidAmount: targetPaid },
         include: { items: true, customer: { select: { code: true, name: true } } },
       });
 
@@ -459,7 +462,7 @@ export class BillsService {
             refId: bill.id,
             operatorId: operatorId ?? null,
             description:
-              alreadyPaid > 0
+              alreadyPaid > 0 || alreadyCredited > 0
                 ? `${bill.period} 账单 ${bill.billNo} 尾款收款`
                 : `${bill.period} 账单 ${bill.billNo} 收款`,
           },
@@ -469,11 +472,19 @@ export class BillsService {
       await this.opLog.log({
         entityType: 'CustomerBill', entityId: id, action: 'MARK_PAID',
         operatorId,
-        beforeData: { status: bill.status, paidAmount: alreadyPaid, balance: before },
-        afterData: { status: 'paid', paidAmount: billAmount, balance: after, amount, billAmount, isProvisional: settled.isProvisional },
+        beforeData: { status: bill.status, paidAmount: alreadyPaid, creditedAmount: alreadyCredited, balance: before },
+        afterData: {
+          status: 'paid',
+          paidAmount: targetPaid,
+          creditedAmount: alreadyCredited,
+          balance: after,
+          amount,
+          billAmount,
+          isProvisional: settled.isProvisional,
+        },
         description:
-          alreadyPaid > 0
-            ? `账单 ${bill.billNo} 补收尾款 ${amount}（累计已付 ${billAmount}，状态结清）`
+          alreadyPaid > 0 || alreadyCredited > 0
+            ? `账单 ${bill.billNo} 补收尾款 ${amount}（累计实付 ${targetPaid} + 贷项冲抵 ${alreadyCredited}，状态结清）`
             : `账单 ${bill.billNo} 标记已付 ${amount}${settled.isProvisional ? '（账单仍待确认）' : ''}`,
       }, tx);
 

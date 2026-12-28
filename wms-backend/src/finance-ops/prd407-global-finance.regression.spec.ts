@@ -1,9 +1,12 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { normalizeDestination, EU_VAT_COUNTRIES } from '../common/destination';
 import { StaleStateException } from '../common/stale-state.exception';
 import { BillsChargeEngineService } from '../bills/bills-charge-engine.service';
+import { BillsService } from '../bills/bills.service';
 import { CreditNotesService } from './credit-notes.service';
 import { GlobalFinanceService } from './global-finance.service';
+import { ReceivablesService } from './receivables.service';
 
 describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
   // ─── 1. Global Tax Destination Normalization (US Nexus / EU VAT / UK / AU / CA) ──
@@ -401,5 +404,167 @@ describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
     const fx = await svc.syncFxRatesFromFeed({ source: 'ECB', effectiveDate: '2026-12-28' }, 'cron:fx.sync');
     expect(fx.upserted).toBeGreaterThanOrEqual(5);
     expect(fxUpserts.length).toBe(fx.upserted);
+  });
+
+  // ─── 6. Review Regressions: markPaid/verifyPaymentNotice creditedAmount & Practical SoD ──
+
+  it('[P0] BillsService.markPaid() deducts bill.creditedAmount so credited bills never over-credit Customer.balance', async () => {
+    const billState: any = {
+      id: 'bill-cn-paid',
+      billNo: 'BILL-202612-800',
+      period: '2026-12',
+      customerId: 'c1',
+      currency: 'CAD',
+      amount: 1000,
+      paidAmount: 0,
+      creditedAmount: 200,
+      status: 'unpaid',
+      isProvisional: false,
+      items: [],
+      customer: { code: 'C1', name: 'Acme' },
+    };
+    let custBalance = -800; // -1000 bill + 200 applied CreditNote
+    const txLogs: any[] = [];
+    const prisma: any = {
+      customerBill: {
+        findUnique: jest.fn(async () => ({ ...billState })),
+        findUniqueOrThrow: jest.fn(async () => ({ ...billState })),
+        updateMany: jest.fn(async ({ data }) => {
+          Object.assign(billState, data);
+          return { count: 1 };
+        }),
+        update: jest.fn(async ({ data }) => {
+          Object.assign(billState, data);
+          return { ...billState };
+        }),
+      },
+      customer: {
+        update: jest.fn(async ({ data }) => {
+          custBalance += data.balance.increment;
+          return { balance: new Prisma.Decimal(custBalance) };
+        }),
+      },
+      customerTransaction: {
+        create: jest.fn(async ({ data }) => {
+          txLogs.push(data);
+          return data;
+        }),
+      },
+    };
+    prisma.$transaction = jest.fn(async (fn) => fn(prisma));
+
+    const billsSvc = new BillsService(
+      prisma,
+      {} as any,
+      { log: jest.fn() } as any,
+      {} as any,
+    );
+
+    const settled = await billsSvc.markPaid('bill-cn-paid', 'fin1');
+    expect(settled.paidDelta).toBe(800);
+    expect(billState.paidAmount).toBe(800);
+    expect(billState.paidAmount + billState.creditedAmount).toBe(1000);
+    expect(custBalance).toBe(0); // Exact zero — no phantom +200
+    expect(txLogs).toHaveLength(1);
+    expect(txLogs[0].amount).toBe(800);
+  });
+
+  it('[P1] ReceivablesService.verifyPaymentNotice() settles credited bill cleanly to paid when remaining net payable is remitted', async () => {
+    const billState: any = {
+      id: 'bill-cn-remit',
+      billNo: 'BILL-202612-801',
+      period: '2026-12',
+      customerId: 'c1',
+      amount: 1000,
+      paidAmount: 0,
+      creditedAmount: 200,
+      status: 'unpaid',
+    };
+    const noticeState: any = {
+      id: 'pn-800',
+      noticeNo: 'PAY-261228-0001',
+      customerId: 'c1',
+      billId: 'bill-cn-remit',
+      remitCurrency: 'CAD',
+      remitAmount: 800,
+      exchangeRate: 1,
+      creditedCurrency: 'CAD',
+      creditedAmount: 800,
+      settleBill: true,
+      status: 'PENDING',
+      customer: { id: 'c1', code: 'C1', name: 'Acme', balance: -800 },
+      bill: billState,
+    };
+    let custBalance = -800;
+    const tx: any = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      paymentNotice: {
+        findUnique: jest.fn(async () => ({ ...noticeState })),
+        findUniqueOrThrow: jest.fn(async () => ({ ...noticeState })),
+        updateMany: jest.fn(async ({ data }) => {
+          Object.assign(noticeState, data);
+          return { count: 1 };
+        }),
+      },
+      customer: {
+        update: jest.fn(async ({ data }) => {
+          custBalance += data.balance.increment;
+          return { id: 'c1', balance: custBalance };
+        }),
+      },
+      customerTransaction: { create: jest.fn().mockResolvedValue({}) },
+      customerBill: {
+        findUnique: jest.fn(async () => ({ ...billState })),
+        update: jest.fn(async ({ data }) => {
+          Object.assign(billState, data);
+          return { ...billState };
+        }),
+      },
+    };
+    tx.$transaction = jest.fn(async (fn) => fn(tx));
+
+    const recSvc = new ReceivablesService(tx, { log: jest.fn() } as any);
+    const res = await recSvc.verifyPaymentNotice('pn-800', {}, 'fin-verifier');
+    expect(billState.status).toBe('paid');
+    expect(billState.paidAmount).toBe(800);
+    expect(custBalance).toBe(0);
+    expect(res).toBeDefined();
+  });
+
+  it('[P1] CreditNotesService.approveCreditNote() enforces Practical SoD (blocks FINANCE self-approval, audits SUPER_ADMIN override)', async () => {
+    const cnRow: any = {
+      id: 'cn-sod-1',
+      creditNoteNo: 'CN-261228-0009',
+      status: 'DRAFT',
+      createdBy: 'user-fin-a',
+    };
+    const opLog = { log: jest.fn() };
+    const prisma: any = {
+      creditNote: {
+        findUnique: jest.fn(async () => ({ ...cnRow })),
+        updateMany: jest.fn(async ({ where, data }) => {
+          if (cnRow.status !== where.status) return { count: 0 };
+          Object.assign(cnRow, data);
+          return { count: 1 };
+        }),
+      },
+    };
+    const svc = new CreditNotesService(prisma, opLog as any);
+
+    // Same FINANCE user blocked
+    await expect(
+      svc.approveCreditNote('cn-sod-1', 'user-fin-a', 'FINANCE'),
+    ).rejects.toThrow(ForbiddenException);
+    expect(cnRow.status).toBe('DRAFT');
+
+    // SUPER_ADMIN self-approval succeeds and records sodOverride: true
+    const approved = await svc.approveCreditNote('cn-sod-1', 'user-fin-a', 'SUPER_ADMIN');
+    expect(approved?.status).toBe('APPROVED');
+    expect(opLog.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'APPROVE',
+        afterData: expect.objectContaining({ sodOverride: true }),
+      }),
+    );
   });
 });

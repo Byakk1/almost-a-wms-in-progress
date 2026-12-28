@@ -37,7 +37,7 @@ import {
   ZoneSchemeEntryDto,
 } from './dto/finance-ops.dto';
 
-type StaffReq = { user?: { sub?: string } };
+type StaffReq = { user?: { sub?: string; role?: string } };
 
 @RequireModule('billing')
 @Controller('finance-ops')
@@ -327,7 +327,7 @@ export class FinanceOpsController {
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Post('credit-notes/:id/approve')
   async approveCreditNote(@Param('id') id: string, @Req() req: StaffReq) {
-    return ok(await this.creditNotes.approveCreditNote(id, req.user?.sub));
+    return ok(await this.creditNotes.approveCreditNote(id, req.user?.sub, req.user?.role));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

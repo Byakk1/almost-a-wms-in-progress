@@ -229,8 +229,10 @@ export class ReceivablesService {
         if (bill && (bill.status === 'unpaid' || bill.status === 'partially_paid')) {
           const billTotal = round2(Number(bill.amount));
           const prevPaid = round2(Number(bill.paidAmount ?? 0));
-          const nextPaid = round2(Math.min(billTotal, prevPaid + creditedAmount));
-          const isFullSettlement = nextPaid >= billTotal;
+          const prevCredited = round2(Number((bill as any).creditedAmount ?? 0));
+          const netPayable = round2(Math.max(0, billTotal - prevCredited));
+          const nextPaid = round2(Math.min(netPayable, prevPaid + creditedAmount));
+          const isFullSettlement = nextPaid + prevCredited >= billTotal - 0.005;
           const nextBillStatus = isFullSettlement ? 'paid' : 'partially_paid';
           assertTransition(bill.status, nextBillStatus, BILL_TRANSITIONS, '账单');
           await tx.customerBill.update({

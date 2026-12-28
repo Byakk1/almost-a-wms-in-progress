@@ -356,7 +356,8 @@ def verify_i5_billing_balance_and_status() -> None:
         "'partially_paid'" in bills_src
         and "BILL_TRANSITIONS" in bills_src
         and "updated.paidAmount" in bills_src
-        and "Math.max(0, billAmount - alreadyPaid)" in bills_src
+        and "Math.max(0, billAmount - alreadyCredited)" in bills_src
+        and "Math.max(0, targetPaid - alreadyPaid)" in bills_src
         and "paidAmount Decimal" in schema_src
     )
 

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -108,10 +109,21 @@ export class CreditNotesService {
     });
   }
 
-  async approveCreditNote(id: string, operatorId?: string) {
+  async approveCreditNote(id: string, operatorId?: string, operatorRole?: string) {
     const cn = await this.prisma.creditNote.findUnique({ where: { id } });
     if (!cn) throw new NotFoundException('贷项通知单不存在');
     assertTransition(cn.status, 'APPROVED', CREDIT_NOTE_TRANSITIONS, '贷项通知单');
+
+    // Practical SoD: prevent self-approval by non-SUPER_ADMIN; audit SUPER_ADMIN self-override explicitly.
+    let sodOverride = false;
+    if (cn.createdBy && operatorId && cn.createdBy === operatorId) {
+      if (operatorRole !== 'SUPER_ADMIN') {
+        throw new ForbiddenException(
+          '职责分离（SoD）拦截：非超级管理员禁止审批自己创建的贷项通知单，请由另一名财务复核',
+        );
+      }
+      sodOverride = true;
+    }
 
     const updated = await this.prisma.creditNote.updateMany({
       where: { id, status: 'DRAFT' },
@@ -125,8 +137,12 @@ export class CreditNotesService {
       entityType: 'CreditNote',
       entityId: id,
       action: 'APPROVE',
-      afterData: { creditNoteNo: cn.creditNoteNo, status: 'APPROVED' },
-      description: `财务审批通过贷项通知单 ${cn.creditNoteNo}`,
+      afterData: {
+        creditNoteNo: cn.creditNoteNo,
+        status: 'APPROVED',
+        ...(sodOverride ? { sodOverride: true } : {}),
+      },
+      description: `财务审批通过贷项通知单 ${cn.creditNoteNo}${sodOverride ? '（SUPER_ADMIN SoD 特批自审）' : ''}`,
       operatorId,
     });
 
