@@ -19,11 +19,22 @@ import {
   UpdateOrderWeightDto,
   UploadOrderLabelDto,
 } from './dto/phase1-outbound.dto';
+import {
+  MergeOutboundOrdersDto,
+  SimulateCartonizationDto,
+  SplitOutboundOrderDto,
+} from './dto/split-merge-cartonization.dto';
+import { OutboundSplitMergeService } from './outbound-split-merge.service';
+import { CartonizationService } from './cartonization.service';
 import type { Actor } from '../users/users.service';
 
 @Controller()
 export class OutboundOrdersController {
-  constructor(private readonly svc: OutboundOrdersService) {}
+  constructor(
+    private readonly svc: OutboundOrdersService,
+    private readonly splitMergeSvc: OutboundSplitMergeService,
+    private readonly cartonizationSvc: CartonizationService,
+  ) {}
 
   // ─── List ───────────────────────────────────────────────────────────
 
@@ -91,12 +102,48 @@ export class OutboundOrdersController {
     return ok(await this.svc.assignPlatformBatch(body, req.user));
   }
 
+  // ─── PRD-406: Smart Order Merge & 3D Cartonization (static routes ABOVE :id) ──
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Get('outbound-orders/merge-candidates')
+  async mergeCandidates(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.splitMergeSvc.findMergeCandidates(warehouseId));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/merge')
+  async mergeOrders(@Body() body: MergeOutboundOrdersDto, @Req() req: { user: Actor }) {
+    return ok(await this.splitMergeSvc.mergeOrders(body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/cartonization/simulate')
+  async simulateCartonization(@Body() body: SimulateCartonizationDto) {
+    return ok(await this.cartonizationSvc.simulate(body));
+  }
+
   // ─── Detail ─────────────────────────────────────────────────────────
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Get('outbound-orders/:id')
   async detail(@Param('id') id: string) {
     return ok(await this.svc.detail(id));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post('outbound-orders/:id/split')
+  async splitOrder(
+    @Param('id') id: string,
+    @Body() body: SplitOutboundOrderDto,
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.splitMergeSvc.splitOrder(id, body, req.user));
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
+  @Get('outbound-orders/:id/cartonization')
+  async orderCartonization(@Param('id') id: string) {
+    return ok(await this.cartonizationSvc.recommendForOrder(id));
   }
 
   // ─── Create (建单) ──────────────────────────────────────────────────

@@ -1394,18 +1394,21 @@ export class OutboundOrdersService {
         await this.serials.markOrderSerialsShippedInTx(tx, id, shippedAt);
       }
 
-      // The order's box leaves with it.
+      // PRD-406: Preserve per-box tracking numbers on multi-parcel orders instead of overwriting
+      // every box with the single order-level tracking number.
       const boxes = await tx.box.findMany({ where: { outboundOrderId: id, status: 'MEASURED' } });
       for (const b of boxes) {
+        const boxTracking = b.trackingNo?.trim() || trackingNo;
+        const boxCourier = b.courier?.trim() || carrier;
         await tx.box.update({
           where: { id: b.id },
-          data: { status: 'SIGNED_OUT', signedOutAt: new Date(), courier: carrier, trackingNo },
+          data: { status: 'SIGNED_OUT', signedOutAt: new Date(), courier: boxCourier, trackingNo: boxTracking },
         });
         await this.opLog.log(
           {
             entityType: 'BOX', entityId: b.id, action: 'SIGN_OUT',
             beforeData: { status: b.status },
-            afterData: { status: 'SIGNED_OUT', trackingNo, courier: carrier },
+            afterData: { status: 'SIGNED_OUT', trackingNo: boxTracking, courier: boxCourier },
             description: `箱子 ${b.boxNo} 随出库单 ${order.orderNo} 发货签出`,
           },
           tx,
@@ -1435,6 +1438,14 @@ export class OutboundOrdersService {
               customerRef: order.customerRef ?? null,
               carrier,
               trackingNo,
+              boxTrackings: boxes.map((b) => ({
+                boxNo: b.boxNo,
+                trackingNo: b.trackingNo?.trim() || trackingNo,
+                courier: b.courier?.trim() || carrier,
+              })),
+              ...(Array.isArray(order.sourceChannelOrderIds) && order.sourceChannelOrderIds.length > 0
+                ? { sourceChannelOrderIds: order.sourceChannelOrderIds }
+                : {}),
               shippedAt: shippedAt.toISOString(),
             },
           },

@@ -4697,6 +4697,50 @@ paths:
           description: ''
       tags:
         - OutboundOrders
+  /api/v1/outbound-orders/cartonization/simulate:
+    post:
+      operationId: OutboundOrdersController_simulateCartonization
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulateCartonizationDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/merge:
+    post:
+      operationId: OutboundOrdersController_mergeOrders
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeOutboundOrdersDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/merge-candidates:
+    get:
+      operationId: OutboundOrdersController_mergeCandidates
+      parameters:
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - OutboundOrders
   /api/v1/outbound-orders/pack-by-sku/queue:
     get:
       operationId: OutboundOrdersController_packBySkuQueue
@@ -4789,6 +4833,20 @@ paths:
             type: string
       responses:
         '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/{id}/cartonization:
+    get:
+      operationId: OutboundOrdersController_orderCartonization
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
           description: ''
       tags:
         - OutboundOrders
@@ -4982,6 +5040,26 @@ paths:
           required: true
           schema:
             type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/{id}/split:
+    post:
+      operationId: OutboundOrdersController_splitOrder
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitOutboundOrderDto'
+        required: true
       responses:
         '201':
           description: ''
@@ -9659,6 +9737,9 @@ components:
     MeasureBoxDto:
       properties: {}
       type: object
+    MergeOutboundOrdersDto:
+      properties: {}
+      type: object
     MoveLpnLocationDto:
       properties: {}
       type: object
@@ -9800,7 +9881,13 @@ components:
     SignOutBoxesDto:
       properties: {}
       type: object
+    SimulateCartonizationDto:
+      properties: {}
+      type: object
     SimulateSurchargeDto:
+      properties: {}
+      type: object
+    SplitOutboundOrderDto:
       properties: {}
       type: object
     SubmitCountBatchDto:

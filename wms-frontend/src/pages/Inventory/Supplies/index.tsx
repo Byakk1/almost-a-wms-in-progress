@@ -281,9 +281,18 @@ const SuppliesPage: React.FC = () => {
           </div>
           <Form.Item name="name" label={tr('Name', '名称')} rules={[{ required: true }]}><Input placeholder={tr('Medium Standard Carton 30x20x20cm', '中号标准纸箱 30x20x20cm')} /></Form.Item>
           <div className="grid grid-cols-3 gap-2">
-            <Form.Item name="lengthCm" label="L (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
-            <Form.Item name="widthCm" label="W (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
-            <Form.Item name="heightCm" label="H (cm)"><InputNumber min={0} className="w-full" /></Form.Item>
+            <Form.Item name="lengthCm" label={tr('Outer L (cm)', '外长 (cm)')}><InputNumber min={0} className="w-full" /></Form.Item>
+            <Form.Item name="widthCm" label={tr('Outer W (cm)', '外宽 (cm)')}><InputNumber min={0} className="w-full" /></Form.Item>
+            <Form.Item name="heightCm" label={tr('Outer H (cm)', '外高 (cm)')}><InputNumber min={0} className="w-full" /></Form.Item>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <Form.Item name="innerLengthCm" label={tr('Inner L (cm)', '内长 (3D)')}><InputNumber min={0} className="w-full" /></Form.Item>
+            <Form.Item name="innerWidthCm" label={tr('Inner W (cm)', '内宽 (3D)')}><InputNumber min={0} className="w-full" /></Form.Item>
+            <Form.Item name="innerHeightCm" label={tr('Inner H (cm)', '内高 (3D)')}><InputNumber min={0} className="w-full" /></Form.Item>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Form.Item name="maxWeightKg" label={tr('Max Load (kg)', '最大承重 (kg)')}><InputNumber min={0} step={0.5} precision={3} className="w-full" /></Form.Item>
+            <Form.Item name="tareWeightKg" label={tr('Tare Wt (kg)', '空箱皮重 (kg)')}><InputNumber min={0} step={0.05} precision={3} className="w-full" /></Form.Item>
           </div>
           <div className="grid grid-cols-4 gap-2">
             <Form.Item name="unitPrice" label={tr('Unit Price', '单价')}><InputNumber min={0} step={0.1} precision={2} className="w-full" /></Form.Item>

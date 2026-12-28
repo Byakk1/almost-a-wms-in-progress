@@ -5,15 +5,19 @@ import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { assertWarehouseAccess, scopedWarehouseId } from '../common/warehouse-scope';
-import { DEFAULT_VOLUMETRIC_DIVISOR } from '../billing-charges/dim-weight';
+import { computeChargeableWeight, type UnitSystem } from '../billing-charges/dim-weight';
 import { SerialsService } from '../serials/serials.service';
 import { WarehouseConfigService } from '../warehouse-config/warehouse-config.service';
 import { PackOutboundItemDto } from './dto/pack-outbound-item.dto';
-import { CompletePackingDto, PackagingConsumptionItemDto, PackingParcelDto } from './dto/complete-packing.dto';
+import {
+  CompletePackingDto,
+  PackagingConsumptionItemDto,
+  PackingParcelDto,
+  PackingParcelItemDto,
+} from './dto/complete-packing.dto';
 import { BatchUpdateWeightDto, PackBySkuScanDto, UpdateOrderWeightDto } from './dto/phase1-outbound.dto';
 import type { Actor } from '../users/users.service';
 
-const BOX_VOL_DIVISOR = DEFAULT_VOLUMETRIC_DIVISOR;
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const ACTIVE_INTERCEPT_STATUSES = ['REQUESTED', 'LOGISTICS_NOTIFIED', 'WAREHOUSE_HOLDING'];
 
@@ -223,7 +227,12 @@ export class OutboundPackingService {
       pieces = n;
     }
     const [lengthCm, widthCm, heightCm] = dims;
-    return { weight, lengthCm, widthCm, heightCm, pieces };
+    const trackingNo = p?.trackingNo?.trim() || null;
+    const orderLabelId = p?.orderLabelId?.trim() || null;
+    const items = Array.isArray(p?.items)
+      ? p.items.filter((i) => i?.productId && Number.isInteger(Number(i.qty)) && Number(i.qty) > 0)
+      : [];
+    return { weight, lengthCm, widthCm, heightCm, pieces, trackingNo, orderLabelId, items };
   }
 
   async completePacking(id: string, body: CompletePackingDto) {
@@ -233,6 +242,9 @@ export class OutboundPackingService {
       widthCm: number | null;
       heightCm: number | null;
       pieces?: number;
+      trackingNo?: string | null;
+      orderLabelId?: string | null;
+      items?: PackingParcelItemDto[];
     }>;
 
     if (body?.packages !== undefined) {
@@ -285,13 +297,20 @@ export class OutboundPackingService {
       widthCm: number | null;
       heightCm: number | null;
       pieces?: number;
+      trackingNo?: string | null;
+      orderLabelId?: string | null;
+      items?: PackingParcelItemDto[];
     }>,
     packagingMaterials: PackagingConsumptionItemDto[] = [],
   ) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.outboundOrder.findUnique({
         where: { id },
-        include: { items: { include: { product: true } } },
+        include: {
+          items: { include: { product: true } },
+          customer: { select: { customDimDivisor: true } },
+          warehouse: { select: { unitSystem: true } },
+        },
       });
       if (!order) throw new NotFoundException('出库单不存在');
       assertWarehouseAccess(order.warehouseId);
@@ -335,13 +354,27 @@ export class OutboundPackingService {
         }
       }
 
+      // PRD-406: Use dim-weight.ts (Warehouse.unitSystem + Customer.customDimDivisor) instead of hardcoded 5000.
+      const unitSystem: UnitSystem =
+        String(order.warehouse?.unitSystem ?? 'METRIC').toUpperCase() === 'IMPERIAL'
+          ? 'IMPERIAL'
+          : 'METRIC';
+      const customDimDivisor =
+        order.customer?.customDimDivisor != null ? Number(order.customer.customDimDivisor) : null;
+
       const totalPackedPieces = order.items.reduce((s, i) => s + i.packedQty, 0);
       const isMulti = parcels.length > 1;
       const parcelCalcs = parcels.map((p) => {
-        const volWeight = p.lengthCm !== null
-          ? round3((p.lengthCm * p.widthCm! * p.heightCm!) / BOX_VOL_DIVISOR)
-          : null;
-        const chargeWeight = round3(Math.max(volWeight ?? 0, p.weight));
+        const dimRes = computeChargeableWeight({
+          actualWeightKg: p.weight,
+          lengthCm: p.lengthCm,
+          widthCm: p.widthCm,
+          heightCm: p.heightCm,
+          dimDivisor: customDimDivisor,
+          unitSystem,
+        });
+        const volWeight = p.lengthCm !== null ? dimRes.volumetricWeightKg : null;
+        const chargeWeight = dimRes.chargeableWeightKg;
         return { ...p, volWeight, chargeWeight };
       });
       const totalActualWeight = round3(parcelCalcs.reduce((s, p) => s + p.weight, 0));
@@ -423,11 +456,19 @@ export class OutboundPackingService {
       for (const p of parcelCalcs) {
         const boxNo = nextDocNo(prefix, lastNo);
         lastNo = boxNo;
+        const boxItemsList = p.items ?? [];
+        const derivedPieces =
+          p.pieces ??
+          (boxItemsList.length > 0
+            ? boxItemsList.reduce((s, bi) => s + Number(bi.qty), 0)
+            : isMulti
+              ? 0
+              : totalPackedPieces);
         const box = await tx.box.create({
           data: {
             boxNo,
             outboundOrderId: id,
-            pieces: p.pieces ?? (isMulti ? 0 : totalPackedPieces),
+            pieces: derivedPieces,
             length: p.lengthCm,
             width: p.widthCm,
             height: p.heightCm,
@@ -439,8 +480,20 @@ export class OutboundPackingService {
             measuredAt,
             destination,
             courier: order.carrier,
+            ...(p.trackingNo ? { trackingNo: p.trackingNo } : {}),
+            ...(p.orderLabelId ? { orderLabelId: p.orderLabelId } : {}),
           },
         });
+        if (boxItemsList.length > 0 && typeof (tx as any).boxItem?.createMany === 'function') {
+          await (tx as any).boxItem.createMany({
+            data: boxItemsList.map((bi) => ({
+              boxId: box.id,
+              outboundItemId: bi.outboundItemId ?? null,
+              productId: bi.productId,
+              qty: Number(bi.qty),
+            })),
+          });
+        }
         await this.opLog.log(
           {
             entityType: 'BOX',

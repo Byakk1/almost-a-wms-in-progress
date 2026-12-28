@@ -65,6 +65,11 @@ export class CreatePackagingMaterialDto {
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) lengthCm?: number;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) widthCm?: number;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) heightCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerLengthCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerWidthCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerHeightCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 3 }) @Min(0) maxWeightKg?: number;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 3 }) @Min(0) tareWeightKg?: number;
   @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) unitPrice?: number;
   @IsOptional() @IsString() @MaxLength(8) currency?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) stockQty?: number;
@@ -77,6 +82,11 @@ export class UpdatePackagingMaterialDto {
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) lengthCm?: number;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) widthCm?: number;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) heightCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerLengthCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerWidthCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) innerHeightCm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 3 }) @Min(0) maxWeightKg?: number;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 3 }) @Min(0) tareWeightKg?: number;
   @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) unitPrice?: number;
   @IsOptional() @IsString() @MaxLength(8) currency?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) safetyStock?: number;
