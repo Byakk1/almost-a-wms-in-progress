@@ -209,27 +209,63 @@ export class ProfitabilityService {
     // PRD-402: Attribute carrier invoice costs to the order's actual ship period
     // (`outboundOrderId IN periodOrderIds`), falling back to `importBatch.billingPeriod`
     // for unmatched/ghost tracking lines — never to CSV upload `createdAt`.
-    const periodOrderIds = orders.map((o) => o.id);
-    const carrierLineOr: Array<Record<string, unknown>> = [
-      { outboundOrderId: null, importBatch: { billingPeriod: period } },
-    ];
-    if (periodOrderIds.length > 0) {
-      carrierLineOr.unshift({ outboundOrderId: { in: periodOrderIds } });
+    // Chunk IN-clauses at 5,000 IDs to stay well below PostgreSQL's 32,767 bind-parameter limit.
+    const CARRIER_LINE_ORDER_BATCH_SIZE = 5_000;
+    const periodOrderIds = [...new Set(orders.map((o) => o.id).filter(Boolean))];
+    const carrierLineBaseWhere = {
+      ...(targetWh ? { warehouseId: targetWh } : {}),
+      isByoa: false,
+      customerId: { not: null },
+    };
+    const carrierLineSelect = {
+      outboundOrderId: true,
+      customerId: true,
+      carrierTotalCost: true,
+      importBatch: { select: { currency: true } },
+    } as const;
+
+    const carrierLines: Array<{
+      outboundOrderId: string | null;
+      customerId: string | null;
+      carrierTotalCost: unknown;
+      importBatch?: { currency?: string | null } | null;
+    }> = [];
+
+    if (periodOrderIds.length <= CARRIER_LINE_ORDER_BATCH_SIZE) {
+      const carrierLineOr: Array<Record<string, unknown>> = [
+        { outboundOrderId: null, importBatch: { billingPeriod: period } },
+      ];
+      if (periodOrderIds.length > 0) {
+        carrierLineOr.unshift({ outboundOrderId: { in: periodOrderIds } });
+      }
+      const batchRows = await this.prisma.carrierBillLine.findMany({
+        where: { ...carrierLineBaseWhere, OR: carrierLineOr },
+        select: carrierLineSelect,
+      });
+      carrierLines.push(...batchRows);
+    } else {
+      for (let i = 0; i < periodOrderIds.length; i += CARRIER_LINE_ORDER_BATCH_SIZE) {
+        const orderBatch = periodOrderIds.slice(i, i + CARRIER_LINE_ORDER_BATCH_SIZE);
+        const batchWhere =
+          i === 0
+            ? {
+                ...carrierLineBaseWhere,
+                OR: [
+                  { outboundOrderId: { in: orderBatch } },
+                  { outboundOrderId: null, importBatch: { billingPeriod: period } },
+                ],
+              }
+            : {
+                ...carrierLineBaseWhere,
+                outboundOrderId: { in: orderBatch },
+              };
+        const batchRows = await this.prisma.carrierBillLine.findMany({
+          where: batchWhere,
+          select: carrierLineSelect,
+        });
+        carrierLines.push(...batchRows);
+      }
     }
-    const carrierLines = await this.prisma.carrierBillLine.findMany({
-      where: {
-        ...(targetWh ? { warehouseId: targetWh } : {}),
-        isByoa: false,
-        customerId: { not: null },
-        OR: carrierLineOr,
-      },
-      select: {
-        outboundOrderId: true,
-        customerId: true,
-        carrierTotalCost: true,
-        importBatch: { select: { currency: true } },
-      },
-    });
 
     // When filtering by a single warehouse, prefer per-warehouse BillChargeDetail lines over whole-account CustomerBill totals.
     const targetWhCode = targetWh

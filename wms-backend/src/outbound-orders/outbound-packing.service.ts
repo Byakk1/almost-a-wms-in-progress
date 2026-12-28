@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
 import { StaleStateException } from '../common/stale-state.exception';
@@ -127,25 +127,51 @@ export class OutboundPackingService {
 
       const cleanBoxNo = body.boxNo?.trim() || null;
       if (cleanBoxNo && typeof tx.box?.findFirst === 'function' && typeof tx.box?.create === 'function') {
+        // Serialize concurrent pack calls targeting the same new boxNo so PostgreSQL never hits a
+        // P2002 inside the outer transaction (which would abort it with 25P02), while also guarding
+        // globally unique Box.boxNo against cross-order hijacking.
+        if (typeof tx.$executeRaw === 'function') {
+          const boxLockKey = `pack_box:${cleanBoxNo}`;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${boxLockKey}))`;
+        }
         const existingBox = await tx.box.findFirst({
-          where: { outboundOrderId: order.id, boxNo: cleanBoxNo },
-          select: { id: true },
+          where: { boxNo: cleanBoxNo },
+          select: { id: true, outboundOrderId: true },
         });
-        if (!existingBox) {
-          await tx.box.create({
-            data: {
-              boxNo: cleanBoxNo,
-              outboundOrderId: order.id,
-              pieces: qty,
-              status: 'PENDING',
-              courier: order.carrier,
-            },
-          });
-        } else if (typeof tx.box.update === 'function') {
-          await tx.box.update({
-            where: { id: existingBox.id },
-            data: { pieces: { increment: qty } },
-          });
+        if (existingBox) {
+          if (existingBox.outboundOrderId !== order.id) {
+            throw new ConflictException(`箱号「${cleanBoxNo}」已被其他单据占用，请更换箱号。`);
+          }
+          if (typeof tx.box.update === 'function') {
+            await tx.box.update({
+              where: { id: existingBox.id },
+              data: { pieces: { increment: qty } },
+            });
+          }
+        } else {
+          try {
+            await tx.box.create({
+              data: {
+                boxNo: cleanBoxNo,
+                outboundOrderId: order.id,
+                pieces: qty,
+                status: 'PENDING',
+                courier: order.carrier,
+              },
+            });
+          } catch (err) {
+            if (isUniqueViolation(err) && typeof tx.box.updateMany === 'function') {
+              const inc = await tx.box.updateMany({
+                where: { boxNo: cleanBoxNo, outboundOrderId: order.id },
+                data: { pieces: { increment: qty } },
+              });
+              if (inc.count === 0) {
+                throw new ConflictException(`箱号「${cleanBoxNo}」已被其他单据占用，请更换箱号。`);
+              }
+            } else {
+              throw err;
+            }
+          }
         }
       }
 

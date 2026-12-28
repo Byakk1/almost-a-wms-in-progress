@@ -1,11 +1,13 @@
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { FbaOrdersService } from '../fba/fba-orders.service';
 import { WavesService } from '../waves/waves.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
+import { OutboundPackingService } from '../outbound-orders/outbound-packing.service';
 import { ReplenishmentService } from '../replenishment/replenishment.service';
 import { ReturnsService } from '../returns/returns.service';
 import { StockCountsService } from '../stock-counts/stock-counts.service';
 import { ProfitabilityService } from '../finance-ops/profitability.service';
+import { InventoryService } from '../inventory/inventory.service';
 import { releaseOrderAllocations } from './return-to-stock.util';
 import { StaleStateException } from './stale-state.exception';
 
@@ -478,5 +480,169 @@ describe('PRD-402 Concurrency, Ledger Integrity & LMS/P&L Regression Suite', () 
         expect.objectContaining({ outboundOrderId: null, importBatch: { billingPeriod: '2026-12' } }),
       ]),
     );
+  });
+
+  it('InventoryService.bulkImportOpeningStock() marks chunk locations OCCUPIED per chunk and reports committed row count on mid-import failure', async () => {
+    const locationUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    let chunkCalls = 0;
+    const tx = {
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      inventoryTransaction: { findFirst: jest.fn().mockResolvedValue(null) },
+      inventory: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(async ({ data }) => ({ id: `inv_${Math.random()}`, ...data })),
+      },
+      location: { updateMany: locationUpdateMany },
+    };
+    const prisma = {
+      warehouse: { findUnique: jest.fn().mockResolvedValue({ id: 'wh1', code: 'WH1', name: 'WH1' }) },
+      customer: { findMany: jest.fn().mockResolvedValue([{ id: 'c1', code: 'C1', name: 'C1', status: 'ACTIVE' }]) },
+      product: { findMany: jest.fn().mockResolvedValue([{ id: 'p1', sku: 'SKU-1', customerId: 'c1', unit: 'pcs' }]) },
+      location: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'loc1', code: 'A-01', status: 'EMPTY' },
+          { id: 'loc2', code: 'A-02', status: 'EMPTY' },
+        ]),
+      },
+      inventoryTransaction: { findFirst: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn(async (fn) => {
+        chunkCalls += 1;
+        if (chunkCalls === 2) {
+          throw new Error('transient DB disconnect');
+        }
+        return fn(tx);
+      }),
+    } as any;
+
+    const svc = new InventoryService(prisma, { log: jest.fn() } as any, { record: jest.fn() } as any);
+    const lines = ['sku,customerCode,locationCode,qty'];
+    for (let i = 0; i < 250; i += 1) lines.push('SKU-1,C1,A-01,1');
+    for (let i = 0; i < 10; i += 1) lines.push('SKU-1,C1,A-02,1');
+
+    await expect(
+      svc.bulkImportOpeningStock({
+        warehouseId: 'wh1',
+        referenceNo: 'OPEN-PARTIAL-1',
+        csvText: lines.join('\n'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(InternalServerErrorException);
+
+    // Chunk 1 committed and marked loc1 OCCUPIED inside its own transaction
+    expect(locationUpdateMany).toHaveBeenCalledTimes(1);
+    expect(locationUpdateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['loc1'] }, status: 'EMPTY' },
+      data: { status: 'OCCUPIED' },
+    });
+
+    // Error explicitly communicates committed row count (250) so operator does not re-import prior rows
+    chunkCalls = 0;
+    await expect(
+      svc.bulkImportOpeningStock({
+        warehouseId: 'wh1',
+        referenceNo: 'OPEN-PARTIAL-1',
+        csvText: lines.join('\n'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/前 250 行已提交/);
+  });
+
+  it('ProfitabilityService.customerPnl() batches carrierBillLine outboundOrderId IN-clauses at 5,000 IDs for high-volume warehouses', async () => {
+    const orders = Array.from({ length: 6_200 }, (_, i) => ({
+      id: `ord_${i}`,
+      customerId: 'c1',
+      warehouseId: 'wh1',
+      items: [{ requiredQty: 1 }],
+      pickingStartedAt: null,
+      pickedAt: null,
+      packingStartedAt: null,
+      packedAt: null,
+      labels: [],
+    }));
+    const carrierBillLineFindMany = jest
+      .fn()
+      .mockResolvedValueOnce([{ outboundOrderId: 'ord_0', customerId: 'c1', carrierTotalCost: 10, importBatch: { currency: 'USD' } }])
+      .mockResolvedValueOnce([{ outboundOrderId: 'ord_6000', customerId: 'c1', carrierTotalCost: 15, importBatch: { currency: 'USD' } }]);
+
+    const prisma = {
+      warehouse: { findMany: jest.fn().mockResolvedValue([{ id: 'wh1', code: 'WH1', name: 'WH1', hourlyLaborRate: 20 }]) },
+      customer: { findMany: jest.fn().mockResolvedValue([{ id: 'c1', code: 'C1', name: 'C1', billingCurrency: 'USD' }]) },
+      currency: { findMany: jest.fn().mockResolvedValue([{ code: 'USD', exchangeRateToBase: 1, isBase: true }]) },
+      customerBill: { findMany: jest.fn().mockResolvedValue([{ id: 'b1', customerId: 'c1', amount: 100, currency: 'USD' }]) },
+      outboundOrder: { findMany: jest.fn().mockResolvedValue(orders) },
+      carrierBillLine: { findMany: carrierBillLineFindMany },
+      packagingConsumption: { findMany: jest.fn().mockResolvedValue([]) },
+      vasWorkOrder: { findMany: jest.fn().mockResolvedValue([]) },
+      receivingOrder: { findMany: jest.fn().mockResolvedValue([]) },
+      manualCharge: { findMany: jest.fn().mockResolvedValue([]) },
+    } as any;
+
+    const svc = new ProfitabilityService(prisma);
+    const pnl = await svc.customerPnl({ period: '2026-12' });
+
+    expect(carrierBillLineFindMany).toHaveBeenCalledTimes(2);
+    expect(carrierBillLineFindMany.mock.calls[0][0].where.OR[0].outboundOrderId.in).toHaveLength(5_000);
+    expect(carrierBillLineFindMany.mock.calls[1][0].where.outboundOrderId.in).toHaveLength(1_200);
+    expect(pnl.summary.totalCarrierCost).toBe(25);
+  });
+
+  it('OutboundPackingService.pack() serializes boxNo creation via advisory lock, handles P2002 race fallback, and rejects cross-order box hijacking', async () => {
+    const executeRaw = jest.fn().mockResolvedValue(1);
+    const boxUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const baseOrder = {
+      id: 'ord_1',
+      orderNo: 'OB-1',
+      warehouseId: 'wh1',
+      status: 'PACKING',
+      carrier: 'UPS',
+      items: [{ id: 'it1', requiredQty: 5, packedQty: 0, product: { sku: 'SKU-1' } }],
+    };
+
+    // Case 1: Box already belongs to another order -> ConflictException
+    const txCrossOrder = {
+      $executeRaw: executeRaw,
+      outboundOrder: { findUnique: jest.fn().mockResolvedValue(baseOrder) },
+      outboundItem: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ packedQty: 1 }),
+      },
+      box: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'box_other', outboundOrderId: 'ord_OTHER' }),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+    };
+    const svc1 = new OutboundPackingService(
+      { $transaction: jest.fn(async (fn) => fn(txCrossOrder)) } as any,
+      { log: jest.fn() } as any,
+    );
+    await expect(svc1.pack('ord_1', { sku: 'SKU-1', qty: 1, boxNo: 'BOX-SHARED' } as any)).rejects.toThrow(
+      ConflictException,
+    );
+    expect(executeRaw).toHaveBeenCalledTimes(1);
+
+    // Case 2: Concurrent P2002 unique violation on create falls back to atomic increment for same order
+    const txRace = {
+      outboundOrder: { findUnique: jest.fn().mockResolvedValue(baseOrder) },
+      outboundItem: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ packedQty: 2 }),
+      },
+      box: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockRejectedValue({ code: 'P2002' }),
+        updateMany: boxUpdateMany,
+      },
+    };
+    const svc2 = new OutboundPackingService(
+      { $transaction: jest.fn(async (fn) => fn(txRace)) } as any,
+      { log: jest.fn() } as any,
+    );
+    const res = await svc2.pack('ord_1', { sku: 'SKU-1', qty: 2, boxNo: 'BOX-NEW' } as any);
+    expect(res.boxNo).toBe('BOX-NEW');
+    expect(boxUpdateMany).toHaveBeenCalledWith({
+      where: { boxNo: 'BOX-NEW', outboundOrderId: 'ord_1' },
+      data: { pieces: { increment: 2 } },
+    });
   });
 });
