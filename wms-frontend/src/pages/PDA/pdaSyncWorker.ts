@@ -110,8 +110,8 @@ export async function retryConflictAction(id: string): Promise<PdaSyncSummary> {
 }
 
 export async function dismissConflictAction(id: string): Promise<void> {
-  // PRD-403: Roll back localPickedQty in cached wave bundle when dismissing a rejected WAVE_PICK
-  // so the operator's PDA UI accurately reflects that the rejected pick was NOT committed on the server.
+  // PRD-403: Roll back localPickedQty in cached wave bundle when dismissing a rejected WAVE_PICK,
+  // or restore shortPickedOrderIds when dismissing a rejected SHORT_PICK.
   const items = await listOutboxItems();
   const target = items.find((i) => i.id === id);
   if (target?.kind === 'WAVE_PICK' && target.waveId && target.stepId) {
@@ -124,6 +124,12 @@ export async function dismissConflictAction(id: string): Promise<void> {
           : s,
       );
       await saveWaveBundle({ ...bundle, steps: updatedSteps });
+    }
+  } else if (target?.kind === 'SHORT_PICK' && target.waveId && target.outboundOrderId) {
+    const bundle = await getWaveBundle(target.waveId);
+    if (bundle && Array.isArray(bundle.shortPickedOrderIds)) {
+      const nextShortOrders = bundle.shortPickedOrderIds.filter((oid) => oid !== target.outboundOrderId);
+      await saveWaveBundle({ ...bundle, shortPickedOrderIds: nextShortOrders });
     }
   }
   await deleteOutboxItem(id);

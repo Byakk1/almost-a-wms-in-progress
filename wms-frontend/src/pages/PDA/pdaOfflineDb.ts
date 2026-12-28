@@ -46,6 +46,9 @@ export interface PdaWaveBundle {
   totalRemainingUnits: number;
   steps: PdaWaveStep[];
   barcodeDict: Record<string, { sku: string; productName: string; productId: string }>;
+  /** PRD-403: Orders marked SHORT_PICK locally — persisted in IndexedDB so all steps for the
+   * exceptioned order stay skipped across page reloads. */
+  shortPickedOrderIds?: string[];
 }
 
 export type PdaOutboxKind =
@@ -68,6 +71,7 @@ export interface PdaOutboxItem {
   summary: string;
   waveId?: string;
   stepId?: string;
+  outboundOrderId?: string;
   status: PdaOutboxStatus;
   attempts: number;
   httpStatus?: number | null;
@@ -259,6 +263,7 @@ export async function enqueueOutboxAction(
     summary: draft.summary,
     waveId: draft.waveId,
     stepId: draft.stepId,
+    outboundOrderId: draft.outboundOrderId,
     status: 'PENDING',
     attempts: 0,
     httpStatus: null,

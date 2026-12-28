@@ -81,7 +81,6 @@ const PdaWorkbench: React.FC = () => {
   const [cachedBundles, setCachedBundles] = useState<PdaWaveBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<PdaWaveBundle | null>(null);
   const [deferredStepIds, setDeferredStepIds] = useState<string[]>([]);
-  const [shortPickedStepIds, setShortPickedStepIds] = useState<string[]>([]);
   const [shortPickModalOpen, setShortPickModalOpen] = useState(false);
   const [shortPickReason, setShortPickReason] = useState('');
   const [reportingShortPick, setReportingShortPick] = useState(false);
@@ -176,7 +175,6 @@ const PdaWorkbench: React.FC = () => {
   useEffect(() => {
     setActiveBundle(null);
     setDeferredStepIds([]);
-    setShortPickedStepIds([]);
     void refreshLocalState();
     void loadOnlineLists();
     void triggerSync(false);
@@ -240,14 +238,15 @@ const PdaWorkbench: React.FC = () => {
     }
   };
 
-  // Derive active wave progress & current target step (honoring short-picked & skipped stops)
+  // Derive active wave progress & current target step (honoring persisted short-picked orders & skipped stops)
   const waveStats = useMemo(() => {
     if (!activeBundle) {
       return { totalSteps: 0, doneSteps: 0, totalUnits: 0, doneUnits: 0, currentStep: null as PdaWaveStep | null, upcoming: [] as PdaWaveStep[] };
     }
-    const shortSet = new Set(shortPickedStepIds);
-    const remainingRaw = activeBundle.steps.filter(
-      (s) => !shortSet.has(s.stepId) && s.remainingQty - (s.localPickedQty ?? 0) > 0,
+    const shortOrderSet = new Set(activeBundle.shortPickedOrderIds ?? []);
+    const activeSteps = activeBundle.steps.filter((s) => !shortOrderSet.has(s.outboundOrderId));
+    const remainingRaw = activeSteps.filter(
+      (s) => s.remainingQty - (s.localPickedQty ?? 0) > 0,
     );
     const deferredOrder = new Map(deferredStepIds.map((id, idx) => [id, idx]));
     const remainingSteps = [...remainingRaw].sort((a, b) => {
@@ -257,20 +256,20 @@ const PdaWorkbench: React.FC = () => {
       if (aDef === 1) return (deferredOrder.get(a.stepId) ?? 0) - (deferredOrder.get(b.stepId) ?? 0);
       return 0;
     });
-    const totalUnits = activeBundle.steps.reduce((acc, s) => acc + s.remainingQty, 0);
-    const doneUnits = activeBundle.steps.reduce(
+    const totalUnits = activeSteps.reduce((acc, s) => acc + s.remainingQty, 0);
+    const doneUnits = activeSteps.reduce(
       (acc, s) => acc + Math.min(s.remainingQty, s.localPickedQty ?? 0),
       0,
     );
     return {
-      totalSteps: activeBundle.steps.length,
-      doneSteps: activeBundle.steps.length - remainingSteps.length,
+      totalSteps: activeSteps.length,
+      doneSteps: activeSteps.length - remainingSteps.length,
       totalUnits,
       doneUnits,
       currentStep: remainingSteps[0] ?? null,
       upcoming: remainingSteps.slice(1, 5),
     };
-  }, [activeBundle, deferredStepIds, shortPickedStepIds]);
+  }, [activeBundle, deferredStepIds]);
 
   // ─── GS1-128 Helper & Camera Scan Handler ─────────────────────────────
 
@@ -332,8 +331,26 @@ const PdaWorkbench: React.FC = () => {
         summary: `ShortPick [${activeBundle.waveNo}] ${step.orderNo} · ${step.locationCode} · ${step.sku}`,
         waveId: activeBundle.waveId,
         stepId: step.stepId,
+        outboundOrderId: step.outboundOrderId,
       });
-      setShortPickedStepIds((prev) => (prev.includes(step.stepId) ? prev : [...prev, step.stepId]));
+
+      // PRD-403: Backend SHORT_PICK transitions the entire OutboundOrder to EXCEPTION and releases
+      // all its allocations, so persist shortPickedOrderIds in IndexedDB to skip all remaining steps
+      // of this order immediately and across page reloads.
+      const prevShortOrders = activeBundle.shortPickedOrderIds ?? [];
+      const nextShortOrders = prevShortOrders.includes(step.outboundOrderId)
+        ? prevShortOrders
+        : [...prevShortOrders, step.outboundOrderId];
+      const skippedCount = activeBundle.steps.filter(
+        (s) => s.outboundOrderId === step.outboundOrderId && s.remainingQty - (s.localPickedQty ?? 0) > 0,
+      ).length;
+      const updatedBundle: PdaWaveBundle = {
+        ...activeBundle,
+        shortPickedOrderIds: nextShortOrders,
+      };
+      await saveWaveBundle(updatedBundle);
+      setActiveBundle(updatedBundle);
+
       setShortPickModalOpen(false);
       setShortPickReason('');
       setBinConfirmed(null);
@@ -343,8 +360,8 @@ const PdaWorkbench: React.FC = () => {
       setScanBanner({
         type: 'info',
         text: tr(
-          `Short-pick reported for ${step.locationCode} (${step.sku}) — bin frozen & spot cycle count triggered. Advancing to next stop.`,
-          `已上报库位 ${step.locationCode}（${step.sku}）缺货报缺：系统已冻结异常库位并触发抽盘任务，已切换至下一拣货点。`,
+          `Short-pick reported for order ${step.orderNo} at ${step.locationCode} (${step.sku}) — bin frozen, spot cycle count triggered, and ${skippedCount} remaining stop(s) for this order skipped.`,
+          `已上报订单 ${step.orderNo} 在库位 ${step.locationCode}（${step.sku}）缺货报缺：已冻结库位并触发抽盘，同时持久化跳过该异常单的其余 ${skippedCount} 个待拣步骤。`,
         ),
       });
       await refreshLocalState();
@@ -469,10 +486,11 @@ const PdaWorkbench: React.FC = () => {
     setSkuScan('');
     setWaveQty(1);
 
+    const shortOrderSet = new Set(updatedBundle.shortPickedOrderIds ?? []);
     const stepDoneNow = (step.localPickedQty ?? 0) + pickQty >= step.remainingQty;
-    const waveAllDone = updatedBundle.steps.every(
-      (s) => (s.localPickedQty ?? 0) >= s.remainingQty,
-    );
+    const waveAllDone = updatedBundle.steps
+      .filter((s) => !shortOrderSet.has(s.outboundOrderId))
+      .every((s) => (s.localPickedQty ?? 0) >= s.remainingQty);
 
     if (waveAllDone) {
       playWaveDoneChime(soundEnabled);
@@ -618,12 +636,15 @@ const PdaWorkbench: React.FC = () => {
 
       if (navigator.onLine) {
         const res = await flushPdaOutbox();
+        const latestItems = await listOutboxItems();
         await refreshLocalState();
-        if (res.conflictCount > 0 && res.syncedCount === 0) {
+        // PRD-403: Check THIS exact queued.id in the outbox instead of aggregate res.syncedCount === 0,
+        // so flushing an older PENDING item never masks a CONFLICT or over-receipt rejection on the new scan.
+        const failedItem = latestItems.find((i) => i.id === queued.id && i.status === 'CONFLICT');
+        const stillPending = latestItems.some((i) => i.id === queued.id && i.status === 'PENDING');
+        if (failedItem) {
           playErrorBuzz(soundEnabled);
-          const latestItems = await listOutboxItems();
-          const failedItem = latestItems.find((i) => i.id === queued.id && i.status === 'CONFLICT');
-          const errText = String(failedItem?.lastError ?? '');
+          const errText = String(failedItem.lastError ?? '');
           // PRD-403: Prompt explicit confirmation when receiving exceeds expectedQty instead of silently auto-allowing
           if (
             mode === 'RECEIVE' &&
@@ -640,7 +661,7 @@ const PdaWorkbench: React.FC = () => {
               okText: tr('Approve Over-Receipt', '确认超收入库'),
               cancelText: tr('Cancel', '取消'),
               onOk: async () => {
-                if (failedItem) await dismissConflictAction(failedItem.id);
+                await dismissConflictAction(failedItem.id);
                 await refreshLocalState();
                 await handleLegacyModeSubmit(true);
               },
@@ -648,13 +669,15 @@ const PdaWorkbench: React.FC = () => {
           } else {
             setFeedback({
               type: 'error',
-              text: tr(
-                'Action rejected by server — check the Conflict badge above for details.',
-                '服务端校验未通过，请点击右上角「异常待确认」查看详情。',
-              ),
+              text: errText
+                ? tr(`Rejected by server: ${errText}`, `服务端校验未通过：${errText}`)
+                : tr(
+                    'Action rejected by server — check the Conflict badge above for details.',
+                    '服务端校验未通过，请点击右上角「异常待确认」查看详情。',
+                  ),
             });
           }
-        } else if (res.pausedByNetwork) {
+        } else if (stillPending || res.pausedByNetwork) {
           setSku('');
           setFeedback({
             type: 'info',
