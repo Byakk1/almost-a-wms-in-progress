@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
@@ -12,8 +13,10 @@ import {
 } from './safe-http.util';
 import { runAsActor } from './actor-context';
 import { VasService } from '../vas/vas.service';
-import { OperationLogService } from './operation-log.service';
+import { computeOperationLogHash, OperationLogService } from './operation-log.service';
 import { CustomersController } from '../customers/customers.controller';
+import { CustomersService } from '../customers/customers.service';
+import { AuthController } from '../auth/auth.controller';
 import { AuthService } from '../auth/auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { PublicIpThrottlerGuard } from './guards/principal-throttler.guard';
@@ -213,26 +216,68 @@ describe('PRD-401 Zero-Trust Security Hardening Regression Suite', () => {
     });
   });
 
-  describe('3. CustomersController Finance-Only SoD', () => {
-    it('blocks WAREHOUSE_ADMIN and CUSTOMER_SERVICE from mutating creditLimit or enforcePrepaidHold', async () => {
-      const update = jest.fn().mockResolvedValue({ id: 'c1' });
-      const ctrl = new CustomersController({ update, create: jest.fn() } as any);
+  describe('3. CustomersController & CustomersService Finance-Only SoD (Diff-Checked)', () => {
+    it('allows non-Finance full-form edits when financial fields are unchanged, and blocks actual mutations', async () => {
+      const existingCustomer = {
+        id: 'c1',
+        code: 'CUST001',
+        name: 'Alpha',
+        contactName: 'Old',
+        phone: '123',
+        status: 'ACTIVE',
+        settlementType: 'prepaid',
+        billingCurrency: 'CAD',
+        creditLimit: 5000,
+        balance: 0,
+        frozenBalance: 0,
+        customDimDivisor: 5000,
+        enforcePrepaidHold: true,
+        minMonthlyCharge: 100,
+        freeStorageDays: 30,
+        invoiceLocale: 'en-US',
+        salesOwnerId: null,
+        departmentId: null,
+        createdAt: new Date(),
+      };
+      const tx = {
+        customer: {
+          findUnique: jest.fn().mockResolvedValue(existingCustomer),
+          update: jest.fn().mockImplementation(async ({ data }) => ({ ...existingCustomer, ...data })),
+        },
+      };
+      const prisma = { $transaction: jest.fn(async (fn) => fn(tx)) } as any;
+      const svc = new CustomersService(prisma, { log: jest.fn() } as any);
+      const ctrl = new CustomersController(svc);
 
+      // P1-2: Non-Finance submitting full form with unchanged creditLimit/enforcePrepaidHold succeeds
+      await ctrl.update(
+        'c1',
+        {
+          phone: '999-8888',
+          creditLimit: 5000,
+          enforcePrepaidHold: true,
+          minMonthlyCharge: 100,
+          freeStorageDays: 30,
+          billingCurrency: 'CAD',
+          customDimDivisor: 5000,
+        },
+        { user: { role: 'WAREHOUSE_ADMIN' } },
+      );
+      expect(tx.customer.update).toHaveBeenCalledTimes(1);
+
+      // Actual change to creditLimit by WAREHOUSE_ADMIN is blocked (403)
       await expect(
         ctrl.update('c1', { creditLimit: 50000 }, { user: { role: 'WAREHOUSE_ADMIN' } }),
       ).rejects.toThrow(ForbiddenException);
 
+      // Actual change to enforcePrepaidHold by CUSTOMER_SERVICE is blocked (403)
       await expect(
         ctrl.update('c1', { enforcePrepaidHold: false }, { user: { role: 'CUSTOMER_SERVICE' } }),
       ).rejects.toThrow(ForbiddenException);
 
-      // Non-financial contact fields remain editable by CUSTOMER_SERVICE
-      await ctrl.update('c1', { contactName: 'Alice' }, { user: { role: 'CUSTOMER_SERVICE' } });
-      expect(update).toHaveBeenCalledWith('c1', { contactName: 'Alice' });
-
-      // FINANCE is allowed to edit financial fields
+      // FINANCE is allowed to mutate financial fields
       await ctrl.update('c1', { creditLimit: 25000 }, { user: { role: 'FINANCE' } });
-      expect(update).toHaveBeenCalledWith('c1', { creditLimit: 25000 });
+      expect(tx.customer.update).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -401,6 +446,192 @@ describe('PRD-401 Zero-Trust Security Hardening Regression Suite', () => {
         expect(superHandle).not.toHaveBeenCalled();
       } finally {
         superHandle.mockRestore();
+      }
+    });
+
+    it('[P1-1] sets Secure cookie based on request HTTPS / X-Forwarded-Proto instead of hardcoding NODE_ENV=production', async () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevSecure = process.env.COOKIE_SECURE;
+      process.env.NODE_ENV = 'production';
+      delete process.env.COOKIE_SECURE;
+      try {
+        const ctrl = new AuthController({
+          login: jest.fn().mockResolvedValue({
+            accessToken: 'a',
+            refreshToken: 'r',
+            user: { id: 'u1' },
+          }),
+        } as any);
+
+        const httpRes = { cookie: jest.fn() } as any;
+        await ctrl.login(
+          { email: 'a@b.com', password: 'pw' },
+          { secure: false, headers: {} } as any,
+          httpRes,
+        );
+        expect(httpRes.cookie).toHaveBeenCalledWith(
+          'cherry_refresh_token',
+          'r',
+          expect.objectContaining({ httpOnly: true, secure: false }),
+        );
+
+        const httpsRes = { cookie: jest.fn() } as any;
+        await ctrl.login(
+          { email: 'a@b.com', password: 'pw' },
+          { secure: false, headers: { 'x-forwarded-proto': 'https' } } as any,
+          httpsRes,
+        );
+        expect(httpsRes.cookie).toHaveBeenCalledWith(
+          'cherry_refresh_token',
+          'r',
+          expect.objectContaining({ httpOnly: true, secure: true }),
+        );
+      } finally {
+        if (prevEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevEnv;
+        if (prevSecure === undefined) delete process.env.COOKIE_SECURE;
+        else process.env.COOKIE_SECURE = prevSecure;
+      }
+    });
+
+    it('[P1-3] resets failedLoginAttempts to 1 after lockout expiry instead of immediately re-locking', async () => {
+      const jwt = new JwtService();
+      const pwHash = await bcrypt.hash('CorrectPass123!', 4);
+      const userRow: any = {
+        id: 'u_lock',
+        email: 'lock@example.com',
+        name: 'Lock',
+        role: 'OPERATOR',
+        warehouseId: 'WH_A',
+        customerId: null,
+        isActive: true,
+        mustChangePassword: false,
+        passwordHash: pwHash,
+        tokenVersion: 0,
+        failedLoginAttempts: 5,
+        lockedUntil: new Date(Date.now() - 60_000), // Lockout expired 1 minute ago
+      };
+      const txMock = {
+        $executeRaw: jest.fn().mockResolvedValue(1),
+        user: {
+          findUnique: jest.fn().mockImplementation(async () => ({
+            failedLoginAttempts: userRow.failedLoginAttempts,
+            lockedUntil: userRow.lockedUntil,
+          })),
+          update: jest.fn().mockImplementation(async ({ data }) => {
+            if (typeof data.failedLoginAttempts === 'number') {
+              userRow.failedLoginAttempts = data.failedLoginAttempts;
+            } else if (data.failedLoginAttempts?.increment) {
+              userRow.failedLoginAttempts += data.failedLoginAttempts.increment;
+            }
+            if ('lockedUntil' in data) userRow.lockedUntil = data.lockedUntil;
+            return { failedLoginAttempts: userRow.failedLoginAttempts };
+          }),
+        },
+      };
+      const prisma = {
+        user: { findUnique: jest.fn().mockResolvedValue(userRow) },
+        $transaction: jest.fn(async (fn) => fn(txMock)),
+      } as any;
+      const auth = new AuthService(jwt, prisma, { log: jest.fn() } as any);
+
+      await expect(auth.login('lock@example.com', 'WrongPass')).rejects.toThrow();
+      expect(userRow.failedLoginAttempts).toBe(1);
+      expect(userRow.lockedUntil).toBeNull();
+    });
+
+    it('[P2-2] logout() refuses to revoke another user refresh token family', async () => {
+      const updateMany = jest.fn().mockResolvedValue({ count: 0 });
+      const prisma = {
+        refreshToken: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'rt_victim',
+            userId: 'u_victim',
+            familyId: 'fam_victim',
+          }),
+        },
+        $transaction: jest.fn(async (fn) =>
+          fn({
+            refreshToken: { updateMany },
+            user: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+          }),
+        ),
+      } as any;
+      const auth = new AuthService(new JwtService(), prisma, { log: jest.fn() } as any);
+
+      await runAsActor(
+        { sub: 'u_attacker', email: 'atk@example.com', role: 'OPERATOR', warehouseId: 'WH_A' },
+        () => auth.logout('victims-refresh-token'),
+      );
+      // Victim's family MUST NOT be touched
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+
+    it('[P2-1] verifyHashChain() rejects silent downgrade from hmac: to unkeyed SHA-256 when AUDIT_HMAC_KEY is active', async () => {
+      const prevKey = process.env.AUDIT_HMAC_KEY;
+      process.env.AUDIT_HMAC_KEY = 'audit_hmac_secret_key_for_prd401_test';
+      try {
+        const t1 = new Date('2026-12-28T01:00:00.000Z');
+        const t2 = new Date('2026-12-28T01:01:00.000Z');
+        const h1 = computeOperationLogHash({
+          prevHash: 'GENESIS',
+          entityType: 'ORDER',
+          entityId: 'o1',
+          action: 'CREATE',
+          beforeData: null,
+          afterData: null,
+          description: 'first',
+          operatorId: 'u1',
+          createdAtIso: t1.toISOString(),
+        });
+        expect(h1.startsWith('hmac:')).toBe(true);
+
+        // Attacker tampers row 2 and writes an unkeyed SHA-256 digest without knowing AUDIT_HMAC_KEY
+        const downgradedH2 = createHash('sha256')
+          .update(JSON.stringify([h1, 'ORDER', 'o1', 'TAMPER', null, null, 'hacked', 'u1', t2.toISOString()]))
+          .digest('hex');
+
+        const prisma = {
+          operationLog: {
+            count: jest.fn().mockResolvedValue(0),
+            // verifyHashChain queries desc and reverses
+            findMany: jest.fn().mockResolvedValue([
+              {
+                id: 'row2',
+                entityType: 'ORDER',
+                entityId: 'o1',
+                action: 'TAMPER',
+                beforeData: null,
+                afterData: null,
+                description: 'hacked',
+                operatorId: 'u1',
+                prevHash: h1,
+                entryHash: downgradedH2,
+                createdAt: t2,
+              },
+              {
+                id: 'row1',
+                entityType: 'ORDER',
+                entityId: 'o1',
+                action: 'CREATE',
+                beforeData: null,
+                afterData: null,
+                description: 'first',
+                operatorId: 'u1',
+                prevHash: 'GENESIS',
+                entryHash: h1,
+                createdAt: t1,
+              },
+            ]),
+          },
+        } as any;
+        const opLog = new OperationLogService(prisma);
+        const res = await opLog.verifyHashChain(100);
+        expect(res.valid).toBe(false);
+        expect(res.brokenRows).toContain('row2');
+      } finally {
+        if (prevKey === undefined) delete process.env.AUDIT_HMAC_KEY;
+        else process.env.AUDIT_HMAC_KEY = prevKey;
       }
     });
   });

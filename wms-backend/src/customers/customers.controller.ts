@@ -20,15 +20,6 @@ import {
   UpdateCustomerDto,
 } from './dto/customer.dto';
 
-const FINANCE_SOD_FIELDS = [
-  'creditLimit',
-  'enforcePrepaidHold',
-  'minMonthlyCharge',
-  'freeStorageDays',
-  'billingCurrency',
-  'customDimDivisor',
-] as const;
-
 function isFinancePrivileged(role?: string): boolean {
   return role === 'SUPER_ADMIN' || role === 'FINANCE';
 }
@@ -94,17 +85,14 @@ export class CustomersController {
     @Body() body: UpdateCustomerDto,
     @Req() req?: { user?: { role?: string } },
   ) {
-    if (!isFinancePrivileged(req?.user?.role)) {
-      const attempted = FINANCE_SOD_FIELDS.filter(
-        (field) => body[field] !== undefined,
-      );
-      if (attempted.length > 0) {
-        throw new ForbiddenException(
-          `职责分离（SoD）：仅财务或超级管理员允许修改以下计费与信用字段：${attempted.join(', ')}`,
-        );
-      }
-    }
-    return ok(await this.customersService.update(id, body));
+    // PRD-401 [P1-2]: Diff-check sensitive financial fields against the persisted customer row
+    // so non-Finance roles editing contact info via full-form submission are only blocked if
+    // a financial/credit field's actual value changes.
+    return ok(
+      await this.customersService.update(id, body, {
+        actorRole: req?.user?.role,
+      }),
+    );
   }
 
   @Roles('SUPER_ADMIN')

@@ -179,6 +179,11 @@ export class OperationLogService {
     const missingLinks: string[] = [];
     const externalRefsToCheck: Array<{ id: string; prevHash: string }> = [];
 
+    const hmacKeyConfigured = Boolean(
+      process.env.AUDIT_HMAC_KEY?.trim() && process.env.AUDIT_HMAC_KEY.trim().length >= 16,
+    );
+    let hmacChainActive = false;
+
     for (const r of rows) {
       const hashFields: OperationLogHashFields = {
         prevHash: r.prevHash ?? 'GENESIS',
@@ -194,11 +199,20 @@ export class OperationLogService {
       const expectedCurrent = computeOperationLogHash(hashFields);
       const expectedUnkeyedV2 = computeOperationLogHashUnkeyedV2(hashFields);
       const expectedV1 = computeOperationLogHashLegacyV1(hashFields);
-      if (
-        expectedCurrent !== r.entryHash &&
-        expectedUnkeyedV2 !== r.entryHash &&
-        expectedV1 !== r.entryHash
-      ) {
+
+      if (r.entryHash?.startsWith('hmac:')) {
+        hmacChainActive = true;
+      }
+
+      // PRD-401 [P2-1]: Once AUDIT_HMAC_KEY is configured and HMAC signing has started
+      // in chronological order, forbid silent downgrade back to unkeyed SHA-256.
+      const isRowValid =
+        hmacKeyConfigured && hmacChainActive
+          ? expectedCurrent === r.entryHash
+          : expectedCurrent === r.entryHash ||
+            expectedUnkeyedV2 === r.entryHash ||
+            expectedV1 === r.entryHash;
+      if (!isRowValid) {
         brokenRows.push(r.id);
       }
       if (!r.prevHash) {

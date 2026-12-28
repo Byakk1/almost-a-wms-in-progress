@@ -68,7 +68,8 @@ export class AuthService {
     // telling an attacker "this account exists / is locked" is a free hint.
     // bcrypt.compare still runs against a fixed dummy digest when there is no user or locked,
     // so response timing does not reveal account existence either.
-    const isLocked = Boolean(user?.lockedUntil && user.lockedUntil > new Date());
+    const now = new Date();
+    const isLocked = Boolean(user?.lockedUntil && user.lockedUntil > now);
     const hash = !user || isLocked ? DUMMY_HASH : user.passwordHash;
     const passwordOk = await bcrypt.compare(cleanPassword, hash);
     if (!user || !user.isActive || isLocked || !passwordOk) {
@@ -80,15 +81,33 @@ export class AuthService {
             ? 'ACCOUNT_LOCKED'
             : 'INVALID_PASSWORD';
       if (user && user.isActive && !isLocked && !passwordOk) {
-        const nextAttempts = (user.failedLoginAttempts ?? 0) + 1;
-        const lockNow = nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS;
-        await this.prisma.user
-          .update({
-            where: { id: user.id },
-            data: {
-              failedLoginAttempts: nextAttempts,
-              ...(lockNow ? { lockedUntil: new Date(Date.now() + LOCKOUT_DURATION_MS) } : {}),
-            },
+        // PRD-401 [P1-3]: Atomic failed-attempt accounting + clean reset after an expired lockout window.
+        await this.prisma
+          .$transaction(async (tx) => {
+            const lockKey = `user_auth:${user.id}`;
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+            const fresh = await tx.user.findUnique({
+              where: { id: user.id },
+              select: { failedLoginAttempts: true, lockedUntil: true },
+            });
+            if (!fresh) return;
+            const txNow = new Date();
+            if (fresh.lockedUntil && fresh.lockedUntil > txNow) return;
+
+            const lockoutExpired = Boolean(fresh.lockedUntil && fresh.lockedUntil <= txNow);
+            const updated = await tx.user.update({
+              where: { id: user.id },
+              data: lockoutExpired
+                ? { failedLoginAttempts: 1, lockedUntil: null }
+                : { failedLoginAttempts: { increment: 1 } },
+              select: { failedLoginAttempts: true },
+            });
+            if (updated.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+              await tx.user.update({
+                where: { id: user.id },
+                data: { lockedUntil: new Date(txNow.getTime() + LOCKOUT_DURATION_MS) },
+              });
+            }
           })
           .catch(() => {});
       }
@@ -273,6 +292,7 @@ export class AuthService {
   }
 
   async logout(refreshToken?: string) {
+    const actor = currentActor();
     let tokenUserId: string | undefined;
     let storedFamilyId: string | null = null;
     let storedId: string | undefined;
@@ -282,24 +302,25 @@ export class AuthService {
         where: { tokenHash },
         select: { id: true, userId: true, familyId: true },
       });
-      if (stored) {
+      // PRD-401 [P2-2]: Only honor a refresh token belonging to the authenticated caller
+      // (preventing cross-user refresh-family revocation via a foreign token).
+      if (stored && (!actor?.sub || stored.userId === actor.sub)) {
         tokenUserId = stored.userId;
         storedFamilyId = stored.familyId;
         storedId = stored.id;
       }
     }
-    const actor = currentActor();
     const userId = actor?.sub ?? tokenUserId;
     if (userId) {
       await this.prisma.$transaction(async (tx) => {
         if (storedFamilyId) {
           await tx.refreshToken.updateMany({
-            where: { familyId: storedFamilyId, revokedAt: null },
+            where: { familyId: storedFamilyId, userId, revokedAt: null },
             data: { revokedAt: new Date() },
           });
         } else if (storedId) {
           await tx.refreshToken.updateMany({
-            where: { id: storedId, revokedAt: null },
+            where: { id: storedId, userId, revokedAt: null },
             data: { revokedAt: new Date() },
           });
         }

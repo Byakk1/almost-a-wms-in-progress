@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { CustomerStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
@@ -199,11 +199,73 @@ export class CustomersService {
       salesOwnerId: string | null;
       departmentId: string | null;
     }>,
+    options?: { actorRole?: string },
   ) {
     const row = await this.prisma.$transaction(async (tx) => {
       const exists = await tx.customer.findUnique({ where: { id } });
       if (!exists) {
         throw new NotFoundException('客户不存在');
+      }
+
+      // PRD-401 [P1-2]: Enforce Finance-only SoD strictly when sensitive values actually change.
+      const actorRole = options?.actorRole;
+      if (actorRole && actorRole !== 'SUPER_ADMIN' && actorRole !== 'FINANCE') {
+        const changedSodFields: string[] = [];
+        if (
+          body.creditLimit !== undefined &&
+          Number(body.creditLimit) !== Number(exists.creditLimit)
+        ) {
+          changedSodFields.push('creditLimit');
+        }
+        if (
+          body.enforcePrepaidHold !== undefined &&
+          Boolean(body.enforcePrepaidHold) !== Boolean(exists.enforcePrepaidHold)
+        ) {
+          changedSodFields.push('enforcePrepaidHold');
+        }
+        if (body.minMonthlyCharge !== undefined) {
+          const nextMin =
+            body.minMonthlyCharge !== null && Number(body.minMonthlyCharge) >= 0
+              ? Number(body.minMonthlyCharge)
+              : null;
+          const prevMin =
+            exists.minMonthlyCharge !== null && exists.minMonthlyCharge !== undefined
+              ? Number(exists.minMonthlyCharge)
+              : null;
+          if (nextMin !== prevMin) changedSodFields.push('minMonthlyCharge');
+        }
+        if (body.freeStorageDays !== undefined) {
+          const nextFree =
+            body.freeStorageDays !== null && Number(body.freeStorageDays) >= 0
+              ? Math.trunc(Number(body.freeStorageDays))
+              : null;
+          const prevFree =
+            exists.freeStorageDays !== null && exists.freeStorageDays !== undefined
+              ? Math.trunc(Number(exists.freeStorageDays))
+              : null;
+          if (nextFree !== prevFree) changedSodFields.push('freeStorageDays');
+        }
+        if (body.billingCurrency !== undefined) {
+          const nextCurr = body.billingCurrency.trim().toUpperCase();
+          const prevCurr = String(exists.billingCurrency || 'CAD').trim().toUpperCase();
+          if (nextCurr !== prevCurr) changedSodFields.push('billingCurrency');
+        }
+        if (body.customDimDivisor !== undefined) {
+          const nextDiv =
+            body.customDimDivisor !== null && Number(body.customDimDivisor) > 0
+              ? Math.trunc(Number(body.customDimDivisor))
+              : null;
+          const prevDiv =
+            exists.customDimDivisor !== null && exists.customDimDivisor !== undefined
+              ? Math.trunc(Number(exists.customDimDivisor))
+              : null;
+          if (nextDiv !== prevDiv) changedSodFields.push('customDimDivisor');
+        }
+        if (changedSodFields.length > 0) {
+          throw new ForbiddenException(
+            `职责分离（SoD）：仅财务或超级管理员允许修改以下计费与信用字段：${changedSodFields.join(', ')}`,
+          );
+        }
       }
 
       const updated = await tx.customer.update({

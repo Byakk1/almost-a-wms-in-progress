@@ -25,27 +25,32 @@ function readCookie(req: Request, name: string): string | undefined {
   return undefined;
 }
 
-function setRefreshCookie(res: Response, token: string): void {
-  const secure =
-    process.env.COOKIE_SECURE === 'true' ||
-    (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
+function shouldUseSecureCookie(req: Request): boolean {
+  const explicit = process.env.COOKIE_SECURE?.trim().toLowerCase();
+  if (explicit === 'true') return true;
+  if (explicit === 'false') return false;
+  const fwdProto = String(req.headers?.['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return Boolean(req.secure || fwdProto === 'https');
+}
+
+function setRefreshCookie(req: Request, res: Response, token: string): void {
   res.cookie(REFRESH_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure,
+    secure: shouldUseSecureCookie(req),
     path: '/api/v1/auth',
     maxAge: REFRESH_COOKIE_MAX_AGE_MS,
   });
 }
 
-function clearRefreshCookie(res: Response): void {
-  const secure =
-    process.env.COOKIE_SECURE === 'true' ||
-    (process.env.NODE_ENV === 'production' && process.env.COOKIE_SECURE !== 'false');
+function clearRefreshCookie(req: Request, res: Response): void {
   res.clearCookie(REFRESH_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'lax',
-    secure,
+    secure: shouldUseSecureCookie(req),
     path: '/api/v1/auth',
   });
 }
@@ -57,9 +62,13 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: () => Number(process.env.LOGIN_THROTTLE_LIMIT) || 20, ttl: 60_000 } })
   @Post('login')
-  async login(@Body() body: LoginDto, @Res({ passthrough: true }) res: Response) {
+  async login(
+    @Body() body: LoginDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
     const result = await this.authService.login(body.email, body.password);
-    setRefreshCookie(res, result.refreshToken);
+    setRefreshCookie(req, res, result.refreshToken);
     return ok(result);
   }
 
@@ -72,7 +81,7 @@ export class AuthController {
   ) {
     const token = body?.refreshToken?.trim() || readCookie(req, REFRESH_COOKIE_NAME) || '';
     const result = await this.authService.refresh(token);
-    setRefreshCookie(res, result.refreshToken);
+    setRefreshCookie(req, res, result.refreshToken);
     return ok(result);
   }
 
@@ -86,7 +95,7 @@ export class AuthController {
   ) {
     const token = body?.refreshToken?.trim() || readCookie(req, REFRESH_COOKIE_NAME);
     const result = await this.authService.logout(token);
-    clearRefreshCookie(res);
+    clearRefreshCookie(req, res);
     return ok(result);
   }
 
