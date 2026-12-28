@@ -100,17 +100,61 @@ export class OutboundPackingService {
         await this.serials.bindToOutboundOrderInTx(tx, id, body.serialNos, item.productId);
       }
 
-      const updatedItem = await tx.outboundItem.update({
-        where: { id: item.id },
-        data: { packedQty: item.packedQty + qty },
-      });
+      // PRD-402: Atomic CAS increment prevents lost-update races under concurrent pack scans.
+      let nextPackedQty = item.packedQty + qty;
+      if (typeof tx.outboundItem.updateMany === 'function') {
+        const cas = await tx.outboundItem.updateMany({
+          where: { id: item.id, packedQty: { lte: item.requiredQty - qty } },
+          data: { packedQty: { increment: qty } },
+        });
+        if (cas.count === 0) {
+          throw new StaleStateException('该 SKU 打包数量已被并发更新或超出需求，请刷新页面重试。');
+        }
+        const refreshed = await tx.outboundItem.findUnique?.({
+          where: { id: item.id },
+          select: { packedQty: true },
+        });
+        if (refreshed && typeof refreshed.packedQty === 'number') {
+          nextPackedQty = refreshed.packedQty;
+        }
+      } else {
+        const updatedItem = await tx.outboundItem.update({
+          where: { id: item.id },
+          data: { packedQty: nextPackedQty },
+        });
+        nextPackedQty = updatedItem.packedQty;
+      }
+
+      const cleanBoxNo = body.boxNo?.trim() || null;
+      if (cleanBoxNo && typeof tx.box?.findFirst === 'function' && typeof tx.box?.create === 'function') {
+        const existingBox = await tx.box.findFirst({
+          where: { outboundOrderId: order.id, boxNo: cleanBoxNo },
+          select: { id: true },
+        });
+        if (!existingBox) {
+          await tx.box.create({
+            data: {
+              boxNo: cleanBoxNo,
+              outboundOrderId: order.id,
+              pieces: qty,
+              status: 'PENDING',
+              courier: order.carrier,
+            },
+          });
+        } else if (typeof tx.box.update === 'function') {
+          await tx.box.update({
+            where: { id: existingBox.id },
+            data: { pieces: { increment: qty } },
+          });
+        }
+      }
 
       await this.opLog.log(
         {
           entityType: 'OUTBOUND_ORDER', entityId: id, action: 'PACK',
           beforeData: { sku: body.sku, packedQty: item.packedQty },
-          afterData: { sku: body.sku, packedQty: updatedItem.packedQty, requiredQty: item.requiredQty },
-          description: `出库单 ${order.orderNo} 打包 ${body.sku} × ${qty}（${updatedItem.packedQty}/${item.requiredQty}）`,
+          afterData: { sku: body.sku, qty, packedQty: nextPackedQty, requiredQty: item.requiredQty, boxNo: cleanBoxNo },
+          description: `出库单 ${order.orderNo} 打包 ${body.sku} × ${qty}（${nextPackedQty}/${item.requiredQty}）`,
         },
         tx,
       );
@@ -119,9 +163,9 @@ export class OutboundPackingService {
         orderId: order.id,
         orderNo: order.orderNo,
         sku: body.sku,
-        packedQty: updatedItem.packedQty,
+        packedQty: nextPackedQty,
         requiredQty: item.requiredQty,
-        boxNo: body.boxNo ?? null,
+        boxNo: cleanBoxNo,
         status: order.status,
       };
     });
@@ -567,172 +611,192 @@ export class OutboundPackingService {
       throw new NotFoundException(`暂无匹配 SKU/条码「${code}」的待打包单品订单`);
     }
 
-    const target = queue[0];
-
     // Never fabricate a fallback weight (0.5kg / 0.1kg) — billing depends on actual weight.
     const explicitWeight =
       dto.weightKg !== undefined && dto.weightKg !== null ? Number(dto.weightKg) : null;
     if (explicitWeight !== null && (!Number.isFinite(explicitWeight) || explicitWeight <= 0)) {
       throw new BadRequestException('包裹实重（weightKg）必须大于 0');
     }
-    const resolvedWeight =
-      explicitWeight !== null
-        ? round3(explicitWeight)
-        : target.unitWeightKg !== null
-          ? round3(target.unitWeightKg * target.requiredQty)
-          : null;
-    if (resolvedWeight === null || !Number.isFinite(resolvedWeight) || resolvedWeight <= 0) {
-      throw new BadRequestException(
-        `SKU ${target.sku} 未维护有效单件重量，请称重并录入实际重量（weightKg）后再打包`,
-      );
+
+    // PRD-402: Claim candidate orders with FOR UPDATE SKIP LOCKED / CAS so parallel
+    // packing stations scanning the same SKU advance cleanly to distinct orders.
+    let completed: any = null;
+    let claimedTarget: (typeof queue)[number] | null = null;
+    for (const target of queue) {
+      const resolvedWeight =
+        explicitWeight !== null
+          ? round3(explicitWeight)
+          : target.unitWeightKg !== null
+            ? round3(target.unitWeightKg * target.requiredQty)
+            : null;
+      if (resolvedWeight === null || !Number.isFinite(resolvedWeight) || resolvedWeight <= 0) {
+        throw new BadRequestException(
+          `SKU ${target.sku} 未维护有效单件重量，请称重并录入实际重量（weightKg）后再打包`,
+        );
+      }
+
+      for (let attempt = 1; ; attempt++) {
+        try {
+          completed = await this.prisma.$transaction(async (tx) => {
+            if (typeof tx.$queryRaw === 'function') {
+              const locked = await tx.$queryRaw<Array<{ id: string }>>`
+                SELECT "id" FROM "OutboundOrder"
+                WHERE "id" = ${target.orderId}
+                  AND "status" IN ('PICKED', 'PACKING')
+                FOR UPDATE SKIP LOCKED
+              `;
+              if (locked.length === 0) return null;
+            }
+
+            const order = await tx.outboundOrder.findUnique({
+              where: { id: target.orderId },
+              include: { items: { include: { product: true } } },
+            });
+            if (!order) return null;
+            assertWarehouseAccess(order.warehouseId);
+            await this.assertNoActiveIntercept(tx, order.id);
+
+            if (order.status === 'PICKED') {
+              assertTransition(order.status, 'PACKING', OUTBOUND_TRANSITIONS, '出库单');
+              assertTransition('PACKING', 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
+            } else if (order.status === 'PACKING') {
+              assertTransition(order.status, 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
+            } else {
+              return null;
+            }
+
+            if (order.items.length !== 1) {
+              throw new BadRequestException('按 SKU 极速打包仅支持单品订单');
+            }
+            const item = order.items[0];
+            if (item.product?.hasSerialNumber) {
+              throw new BadRequestException(
+                `商品 ${item.product.sku} 开启了序列号强控，请使用标准打包台逐件扫码绑定序列号`,
+              );
+            }
+
+            const now = new Date();
+            const claimed = await tx.outboundOrder.updateMany({
+              where: { id: order.id, status: { in: ['PICKED', 'PACKING'] } },
+              data: {
+                status: 'PACKED',
+                packingStartedAt: order.packingStartedAt ?? now,
+                packedAt: now,
+                multiPackage: false,
+                packageActualWeight: resolvedWeight,
+                packageBillingWeight: null,
+                packageLength: null,
+                packageWidth: null,
+                packageHeight: null,
+              },
+            });
+            if (claimed.count === 0) {
+              return null;
+            }
+
+            await tx.outboundItem.update({
+              where: { id: item.id },
+              data: { packedQty: item.requiredQty },
+            });
+
+            const staleBoxes = await tx.box.findMany({
+              where: { outboundOrderId: order.id, status: { not: 'SIGNED_OUT' } },
+            });
+            if (staleBoxes.length > 0) {
+              await tx.box.deleteMany({
+                where: { id: { in: staleBoxes.map((b) => b.id) } },
+              });
+            }
+
+            const prefix = dailyPrefix('BOX');
+            const last = await tx.box.findFirst({
+              where: { boxNo: { startsWith: prefix } },
+              orderBy: { boxNo: 'desc' },
+              select: { boxNo: true },
+            });
+            const boxNo = nextDocNo(prefix, last?.boxNo ?? null);
+            const destination =
+              [order.recipientCountry, order.recipientProvince].filter(Boolean).join('/') || null;
+            const box = await tx.box.create({
+              data: {
+                boxNo,
+                outboundOrderId: order.id,
+                pieces: item.requiredQty,
+                actualWeight: resolvedWeight,
+                volWeight: null,
+                chargeWeight: resolvedWeight,
+                status: 'MEASURED',
+                measuredAt: now,
+                destination,
+                courier: order.carrier,
+              },
+            });
+
+            await this.opLog.log(
+              {
+                entityType: 'BOX',
+                entityId: box.id,
+                action: 'CREATE',
+                beforeData: {},
+                afterData: {
+                  boxNo: box.boxNo,
+                  status: 'MEASURED',
+                  actualWeight: resolvedWeight,
+                  chargeWeight: resolvedWeight,
+                },
+                description: `箱子 ${box.boxNo} 创建于出库单 ${order.orderNo} 极速打包完成`,
+                operatorId: actor?.sub,
+              },
+              tx,
+            );
+
+            await this.opLog.log(
+              {
+                entityType: 'OUTBOUND_ORDER',
+                entityId: order.id,
+                action: 'PACK_BY_SKU',
+                beforeData: { status: order.status },
+                afterData: {
+                  status: 'PACKED',
+                  sku: target.sku,
+                  qty: item.requiredQty,
+                  actualWeight: resolvedWeight,
+                  boxNo: box.boxNo,
+                },
+                description: `按SKU极速打包完成 ${order.orderNo}（${target.sku} × ${item.requiredQty}，实重 ${resolvedWeight} kg）`,
+                operatorId: actor?.sub,
+              },
+              tx,
+            );
+
+            const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
+            return {
+              ...updated,
+              boxNo: box.boxNo,
+              boxNos: [box.boxNo],
+              boxes: [box],
+            };
+          });
+          if (completed) claimedTarget = target;
+          break;
+        } catch (e) {
+          if (!isUniqueViolation(e) || attempt >= 5) throw e;
+        }
+      }
+      if (claimedTarget) break;
     }
 
-    // Execute PICKED/PACKING -> PACKED + box creation atomically in one transaction so a failure
-    // never leaves the order half-packed.
-    let completed: any;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        completed = await this.prisma.$transaction(async (tx) => {
-          const order = await tx.outboundOrder.findUnique({
-            where: { id: target.orderId },
-            include: { items: { include: { product: true } } },
-          });
-          if (!order) throw new NotFoundException('出库单不存在');
-          assertWarehouseAccess(order.warehouseId);
-          await this.assertNoActiveIntercept(tx, order.id);
-
-          if (order.status === 'PICKED') {
-            assertTransition(order.status, 'PACKING', OUTBOUND_TRANSITIONS, '出库单');
-            assertTransition('PACKING', 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
-          } else {
-            assertTransition(order.status, 'PACKED', OUTBOUND_TRANSITIONS, '出库单');
-          }
-
-          if (order.items.length !== 1) {
-            throw new BadRequestException('按 SKU 极速打包仅支持单品订单');
-          }
-          const item = order.items[0];
-          if (item.product?.hasSerialNumber) {
-            throw new BadRequestException(
-              `商品 ${item.product.sku} 开启了序列号强控，请使用标准打包台逐件扫码绑定序列号`,
-            );
-          }
-
-          const now = new Date();
-          const claimed = await tx.outboundOrder.updateMany({
-            where: { id: order.id, status: { in: ['PICKED', 'PACKING'] } },
-            data: {
-              status: 'PACKED',
-              packingStartedAt: order.packingStartedAt ?? now,
-              packedAt: now,
-              multiPackage: false,
-              packageActualWeight: resolvedWeight,
-              packageBillingWeight: null,
-              packageLength: null,
-              packageWidth: null,
-              packageHeight: null,
-            },
-          });
-          if (claimed.count === 0) {
-            throw new StaleStateException('出库单当前状态已变更，无法极速打包。请刷新页面。');
-          }
-
-          await tx.outboundItem.update({
-            where: { id: item.id },
-            data: { packedQty: item.requiredQty },
-          });
-
-          const staleBoxes = await tx.box.findMany({
-            where: { outboundOrderId: order.id, status: { not: 'SIGNED_OUT' } },
-          });
-          if (staleBoxes.length > 0) {
-            await tx.box.deleteMany({
-              where: { id: { in: staleBoxes.map((b) => b.id) } },
-            });
-          }
-
-          const prefix = dailyPrefix('BOX');
-          const last = await tx.box.findFirst({
-            where: { boxNo: { startsWith: prefix } },
-            orderBy: { boxNo: 'desc' },
-            select: { boxNo: true },
-          });
-          const boxNo = nextDocNo(prefix, last?.boxNo ?? null);
-          const destination =
-            [order.recipientCountry, order.recipientProvince].filter(Boolean).join('/') || null;
-          const box = await tx.box.create({
-            data: {
-              boxNo,
-              outboundOrderId: order.id,
-              pieces: item.requiredQty,
-              actualWeight: resolvedWeight,
-              volWeight: null,
-              chargeWeight: resolvedWeight,
-              status: 'MEASURED',
-              measuredAt: now,
-              destination,
-              courier: order.carrier,
-            },
-          });
-
-          await this.opLog.log(
-            {
-              entityType: 'BOX',
-              entityId: box.id,
-              action: 'CREATE',
-              beforeData: {},
-              afterData: {
-                boxNo: box.boxNo,
-                status: 'MEASURED',
-                actualWeight: resolvedWeight,
-                chargeWeight: resolvedWeight,
-              },
-              description: `箱子 ${box.boxNo} 创建于出库单 ${order.orderNo} 极速打包完成`,
-              operatorId: actor?.sub,
-            },
-            tx,
-          );
-
-          await this.opLog.log(
-            {
-              entityType: 'OUTBOUND_ORDER',
-              entityId: order.id,
-              action: 'PACK_BY_SKU',
-              beforeData: { status: order.status },
-              afterData: {
-                status: 'PACKED',
-                sku: target.sku,
-                qty: item.requiredQty,
-                actualWeight: resolvedWeight,
-                boxNo: box.boxNo,
-              },
-              description: `按SKU极速打包完成 ${order.orderNo}（${target.sku} × ${item.requiredQty}，实重 ${resolvedWeight} kg）`,
-              operatorId: actor?.sub,
-            },
-            tx,
-          );
-
-          const updated = await tx.outboundOrder.findUniqueOrThrow({ where: { id: order.id } });
-          return {
-            ...updated,
-            boxNo: box.boxNo,
-            boxNos: [box.boxNo],
-            boxes: [box],
-          };
-        });
-        break;
-      } catch (e) {
-        if (!isUniqueViolation(e) || attempt >= 5) throw e;
-      }
+    if (!completed || !claimedTarget) {
+      throw new StaleStateException('该 SKU 队列中的待打包订单已被其他工位领走，请刷新队列。');
     }
 
     return {
-      orderId: target.orderId,
-      orderNo: target.orderNo,
-      warehouseId: completed?.warehouseId ?? target.warehouseId ?? null,
-      sku: target.sku,
-      packedQty: target.requiredQty,
-      remainingInQueue: queue.length - 1,
+      orderId: claimedTarget.orderId,
+      orderNo: claimedTarget.orderNo,
+      warehouseId: completed?.warehouseId ?? claimedTarget.warehouseId ?? null,
+      sku: claimedTarget.sku,
+      packedQty: claimedTarget.requiredQty,
+      remainingInQueue: Math.max(0, queue.length - 1),
       order: completed,
     };
   }

@@ -321,13 +321,15 @@ export class ReturnsService {
     if (!locationId?.trim()) {
       throw new BadRequestException(`请选择${label}`);
     }
+    // PRD-402: Scope Location.code lookup strictly by warehouseId so identical bin codes
+    // across warehouses never resolve the wrong warehouse.
     const loc = await tx.location.findFirst({
-      where: { OR: [{ id: locationId.trim() }, { code: locationId.trim() }] },
+      where: {
+        warehouseId,
+        OR: [{ id: locationId.trim() }, { code: locationId.trim() }],
+      },
     });
-    if (!loc) throw new NotFoundException(`${label}不存在：${locationId}`);
-    if (loc.warehouseId !== warehouseId) {
-      throw new BadRequestException(`${label}不属于退货单所属仓库`);
-    }
+    if (!loc) throw new NotFoundException(`${label}不存在或不属于当前仓库：${locationId}`);
     if (loc.status === 'DISABLED' || loc.status === 'RESERVED') {
       throw new BadRequestException(`${label}（${loc.code}）当前状态为 ${loc.status}，不可上架`);
     }
@@ -509,14 +511,23 @@ export class ReturnsService {
       },
     });
 
+    // PRD-402: DAMAGED returns must be quarantined in frozenQty (availableQty=0, freezeReason='DAMAGED_RETURN')
+    // consistent with PutawayTasksService, never inflating sellable availableQty.
+    const isDamaged = args.inventoryStatus === 'DAMAGED';
     let stock: any;
     if (existing) {
       stock = await tx.inventory.update({
         where: { id: existing.id },
-        data: {
-          availableQty: { increment: args.qty },
-          totalQty: { increment: args.qty },
-        },
+        data: isDamaged
+          ? {
+              frozenQty: { increment: args.qty },
+              totalQty: { increment: args.qty },
+              freezeReason: 'DAMAGED_RETURN',
+            }
+          : {
+              availableQty: { increment: args.qty },
+              totalQty: { increment: args.qty },
+            },
       });
     } else {
       const batchNo = `RTN-${now.toISOString().slice(2, 10).replace(/-/g, '')}-${args.returnOrder.id.slice(-4)}`;
@@ -527,29 +538,34 @@ export class ReturnsService {
           productId: args.productId,
           locationId: args.locationId,
           batchNo,
-          availableQty: args.qty,
+          availableQty: isDamaged ? 0 : args.qty,
+          frozenQty: isDamaged ? args.qty : 0,
           totalQty: args.qty,
           inboundDate: now,
           inventoryStatus: args.inventoryStatus,
+          ...(isDamaged ? { freezeReason: 'DAMAGED_RETURN' } : {}),
           storageType: args.storageType,
         },
       });
     }
 
+    const trackedAfter = isDamaged ? stock.frozenQty : stock.availableQty;
     await this.invTx.record(
       {
         warehouseId: stock.warehouseId,
         customerId: stock.customerId,
+        inventoryId: stock.id,
         productId: stock.productId,
         locationId: stock.locationId,
         batchNo: stock.batchNo ?? undefined,
         type: 'RETURN_IN',
-        qtyBefore: stock.availableQty - args.qty,
+        qtyBefore: trackedAfter - args.qty,
         qtyChange: args.qty,
-        qtyAfter: stock.availableQty,
+        qtyAfter: trackedAfter,
         refType: 'RETURN_ORDER',
         refId: args.returnOrder.id,
         refNo: args.returnOrder.returnNo,
+        sourceKey: `RETURN_IN:${args.returnOrder.id}:${args.productId}:${args.locationId}:${args.inventoryStatus}`,
         reason: args.reason,
         operatorId: args.actor?.sub,
       },

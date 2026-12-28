@@ -1014,113 +1014,142 @@ export class InventoryService {
     const now = new Date();
     const touchedLocationIds = [...new Set(valid.map((v) => v.locationId))];
 
-    await this.prisma.$transaction(async (tx) => {
-      const priorImport = await (tx as any)?.inventoryTransaction?.findFirst?.({
-        where: { warehouseId, refType: 'OPENING_STOCK', refNo: referenceNo },
-        select: { id: true },
-      });
-      if (priorImport) {
-        throw new ConflictException(
-          `期初批次号「${referenceNo}」在仓库 ${warehouse.code} 中已导入过，已拦截重复入库以防库存翻倍。如需追加期初库存，请更换新的批次号。`,
-        );
-      }
-
-      for (const v of valid) {
-        const existing = await tx.inventory.findFirst({
-          where: {
-            warehouseId,
-            customerId: v.customerId,
-            productId: v.productId,
-            locationId: v.locationId,
-            batchNo: v.batchNo,
-            inventoryStatus: v.inventoryStatus,
-          },
-          orderBy: { createdAt: 'asc' },
-        });
-
-        let invId: string;
-        let qtyBefore: number;
-        let qtyAfter: number;
-
-        if (existing) {
-          const updated = await tx.inventory.update({
-            where: { id: existing.id },
-            data: {
-              availableQty: { increment: v.qty },
-              totalQty: { increment: v.qty },
-              ...(v.expiryDate && !existing.expiryDate ? { expiryDate: v.expiryDate } : {}),
-              ...(!existing.storageType ? { storageType: v.storageType } : {}),
-            },
-          });
-          invId = updated.id;
-          qtyBefore = updated.availableQty - v.qty;
-          qtyAfter = updated.availableQty;
-        } else {
-          const created = await tx.inventory.create({
-            data: {
-              warehouseId,
-              customerId: v.customerId,
-              productId: v.productId,
-              locationId: v.locationId,
-              batchNo: v.batchNo,
-              expiryDate: v.expiryDate,
-              availableQty: v.qty,
-              frozenQty: 0,
-              totalQty: v.qty,
-              unit: v.unit,
-              inventoryStatus: v.inventoryStatus,
-              storageType: v.storageType,
-              inboundDate: now,
-            },
-          });
-          invId = created.id;
-          qtyBefore = 0;
-          qtyAfter = created.availableQty;
-        }
-
-        await this.invTx.record(
-          {
-            warehouseId,
-            customerId: v.customerId,
-            productId: v.productId,
-            locationId: v.locationId,
-            batchNo: v.batchNo ?? undefined,
-            type: 'INBOUND',
-            qtyBefore,
-            qtyChange: v.qty,
-            qtyAfter,
-            refType: 'OPENING_STOCK',
-            refId: invId,
-            refNo: referenceNo,
-            reason: `期初库存导入 (${referenceNo})`,
-          },
-          tx,
-        );
-      }
-
-      if (touchedLocationIds.length > 0) {
-        await tx.location.updateMany({
-          where: { id: { in: touchedLocationIds }, status: 'EMPTY' },
-          data: { status: 'OCCUPIED' },
-        });
-      }
-
-      await this.opLog.log(
-        {
-          entityType: 'INVENTORY',
-          entityId: warehouseId,
-          action: 'OPENING_STOCK_IMPORT',
-          afterData: {
-            warehouseCode: warehouse.code,
-            referenceNo,
-            importedRows: valid.length,
-            totalQtyImported: totalQtyPlanned,
-          },
-          description: `期初库存批量导入（仓库 ${warehouse.code} / ${referenceNo}）：${valid.length} 行，合计 +${totalQtyPlanned} 件`,
-        },
-        tx,
-      );
+    // PRD-402: Atomic duplicate-batch guard + chunked 250-row transactions prevent 5s TX timeout
+    // on 5,000-row CSV imports, match exact (expiryDate, storageType, batchNo), and enforce sourceKey idempotency.
+    const priorImport = await (this.prisma as any)?.inventoryTransaction?.findFirst?.({
+      where: { warehouseId, refType: 'OPENING_STOCK', refNo: referenceNo },
+      select: { id: true },
     });
+    if (priorImport) {
+      throw new ConflictException(
+        `期初批次号「${referenceNo}」在仓库 ${warehouse.code} 中已导入过，已拦截重复入库以防库存翻倍。如需追加期初库存，请更换新的批次号。`,
+      );
+    }
+
+    const CHUNK_SIZE = 250;
+    for (let offset = 0; offset < valid.length; offset += CHUNK_SIZE) {
+      const chunk = valid.slice(offset, offset + CHUNK_SIZE);
+      await this.prisma.$transaction(
+        async (tx) => {
+          if (offset === 0 && typeof tx.$executeRaw === 'function') {
+            const lockKey = `opening_stock:${warehouseId}:${referenceNo}`;
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+            const dupCheck = await (tx as any)?.inventoryTransaction?.findFirst?.({
+              where: { warehouseId, refType: 'OPENING_STOCK', refNo: referenceNo },
+              select: { id: true },
+            });
+            if (dupCheck) {
+              throw new ConflictException(
+                `期初批次号「${referenceNo}」在仓库 ${warehouse.code} 中已导入过，已拦截重复入库以防库存翻倍。如需追加期初库存，请更换新的批次号。`,
+              );
+            }
+          }
+
+          for (let i = 0; i < chunk.length; i += 1) {
+            const v = chunk[i];
+            const globalIdx = offset + i;
+            const existing = await tx.inventory.findFirst({
+              where: {
+                warehouseId,
+                customerId: v.customerId,
+                productId: v.productId,
+                locationId: v.locationId,
+                batchNo: v.batchNo,
+                expiryDate: v.expiryDate ?? null,
+                storageType: v.storageType,
+                inventoryStatus: v.inventoryStatus,
+              },
+              orderBy: { createdAt: 'asc' },
+            });
+
+            let invId: string;
+            let qtyBefore: number;
+            let qtyAfter: number;
+
+            if (existing) {
+              const updated = await tx.inventory.update({
+                where: { id: existing.id },
+                data: {
+                  availableQty: { increment: v.qty },
+                  totalQty: { increment: v.qty },
+                },
+              });
+              invId = updated.id;
+              qtyBefore = updated.availableQty - v.qty;
+              qtyAfter = updated.availableQty;
+            } else {
+              const created = await tx.inventory.create({
+                data: {
+                  warehouseId,
+                  customerId: v.customerId,
+                  productId: v.productId,
+                  locationId: v.locationId,
+                  batchNo: v.batchNo,
+                  expiryDate: v.expiryDate,
+                  availableQty: v.qty,
+                  frozenQty: 0,
+                  totalQty: v.qty,
+                  unit: v.unit,
+                  inventoryStatus: v.inventoryStatus,
+                  storageType: v.storageType,
+                  inboundDate: now,
+                },
+              });
+              invId = created.id;
+              qtyBefore = 0;
+              qtyAfter = created.availableQty;
+            }
+
+            await this.invTx.record(
+              {
+                warehouseId,
+                customerId: v.customerId,
+                inventoryId: invId,
+                productId: v.productId,
+                locationId: v.locationId,
+                batchNo: v.batchNo ?? undefined,
+                type: 'INBOUND',
+                qtyBefore,
+                qtyChange: v.qty,
+                qtyAfter,
+                refType: 'OPENING_STOCK',
+                refId: invId,
+                refNo: referenceNo,
+                sourceKey: `OPEN_STOCK:${warehouseId}:${referenceNo}:${globalIdx}`,
+                reason: `期初库存导入 (${referenceNo})`,
+              },
+              tx,
+            );
+          }
+
+          if (offset + chunk.length >= valid.length) {
+            if (touchedLocationIds.length > 0) {
+              await tx.location.updateMany({
+                where: { id: { in: touchedLocationIds }, status: 'EMPTY' },
+                data: { status: 'OCCUPIED' },
+              });
+            }
+
+            await this.opLog.log(
+              {
+                entityType: 'INVENTORY',
+                entityId: warehouseId,
+                action: 'OPENING_STOCK_IMPORT',
+                afterData: {
+                  warehouseCode: warehouse.code,
+                  referenceNo,
+                  importedRows: valid.length,
+                  totalQtyImported: totalQtyPlanned,
+                },
+                description: `期初库存批量导入（仓库 ${warehouse.code} / ${referenceNo}）：${valid.length} 行，合计 +${totalQtyPlanned} 件`,
+              },
+              tx,
+            );
+          }
+        },
+        { timeout: 30_000 },
+      );
+    }
 
     return {
       dryRun: false,

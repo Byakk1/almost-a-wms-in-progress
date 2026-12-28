@@ -502,7 +502,13 @@ export class ReplenishmentService {
         ledgerSourceAfter = postSource.availableQty;
       }
 
-      // Move into destination PICK bin (preserving storageType, inboundDate, expiryDate, batchNo)
+      // PRD-402: Move into destination PICK bin strictly matching (storageType, inboundDate day, expiryDate, batchNo)
+      // so distinct expiry/inbound-age lots NEVER merge and corrupt FEFO or storage-age billing.
+      const srcInbound = source.inboundDate ?? new Date();
+      const srcDayStart = new Date(
+        Date.UTC(srcInbound.getUTCFullYear(), srcInbound.getUTCMonth(), srcInbound.getUTCDate()),
+      );
+      const srcDayEnd = new Date(srcDayStart.getTime() + 24 * 60 * 60 * 1000);
       const destExisting = await tx.inventory.findFirst({
         where: {
           warehouseId: task.warehouseId,
@@ -512,6 +518,8 @@ export class ReplenishmentService {
           inventoryStatus: 'QUALIFIED',
           storageType: source.storageType,
           batchNo: source.batchNo,
+          expiryDate: source.expiryDate ?? null,
+          inboundDate: { gte: srcDayStart, lt: srcDayEnd },
         },
       });
       let postDest;
@@ -551,6 +559,7 @@ export class ReplenishmentService {
         {
           warehouseId: task.warehouseId,
           customerId: task.customerId,
+          inventoryId: source.id,
           productId: task.productId,
           locationId: task.fromLocationId,
           batchNo: source.batchNo ?? undefined,
@@ -561,6 +570,7 @@ export class ReplenishmentService {
           refType: 'REPLENISHMENT_TASK',
           refId: task.id,
           refNo: task.taskNo,
+          sourceKey: `REPLENISH_OUT:${task.id}`,
           reason: `补货移出至 ${task.toLocation.code}`,
           operatorId: actor?.sub,
         },

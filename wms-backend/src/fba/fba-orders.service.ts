@@ -8,6 +8,8 @@ import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { assertTransition, FBA_ORDER_TRANSITIONS } from '../common/state-machine';
 import { dailyPrefix, nextDocNo } from '../common/doc-no';
+import { releaseLocationIfEmpty } from '../common/location-status.util';
+import { StaleStateException } from '../common/stale-state.exception';
 import {
   assertWarehouseAccess,
   NO_WAREHOUSE_SENTINEL,
@@ -201,6 +203,18 @@ export class FbaOrdersService {
       assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'ALLOCATED', FBA_ORDER_TRANSITIONS, 'FBA 订单');
 
+      // PRD-402: Atomically claim PENDING -> ALLOCATED before mutating Inventory so
+      // concurrent allocate() calls can never double-freeze stock or duplicate allocations.
+      if (typeof tx.fbaOrder.updateMany === 'function') {
+        const claimed = await tx.fbaOrder.updateMany({
+          where: { id, status: order.status },
+          data: { status: 'ALLOCATED' },
+        });
+        if (claimed.count === 0) {
+          throw new StaleStateException('FBA 订单状态已并发变更，请刷新后重试。');
+        }
+      }
+
       const now = new Date();
       const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
@@ -236,13 +250,14 @@ export class FbaOrdersService {
           });
           if (reserved.count === 0) continue;
 
-          await tx.fbaOrderAllocation.create({
+          const createdAlloc = await tx.fbaOrderAllocation.create({
             data: { fbaOrderItemId: item.id, inventoryId: inv.id, qty: take },
           });
           await this.invTx.record(
             {
               warehouseId: inv.warehouseId,
               customerId: inv.customerId,
+              inventoryId: inv.id,
               productId: inv.productId,
               locationId: inv.locationId,
               batchNo: inv.batchNo ?? undefined,
@@ -253,6 +268,7 @@ export class FbaOrdersService {
               refType: 'FBA_ORDER',
               refId: order.id,
               refNo: order.orderNo,
+              sourceKey: createdAlloc?.id ? `FBA_ALLOC:${createdAlloc.id}` : undefined,
               reason: `FBA 订单预占库存 ${order.orderNo}`,
             },
             tx,
@@ -267,10 +283,13 @@ export class FbaOrdersService {
         }
       }
 
-      const updated = await tx.fbaOrder.update({
-        where: { id },
-        data: { status: 'ALLOCATED' },
-      });
+      const updated =
+        typeof tx.fbaOrder.updateMany === 'function'
+          ? await tx.fbaOrder.findUniqueOrThrow({ where: { id } })
+          : await tx.fbaOrder.update({
+              where: { id },
+              data: { status: 'ALLOCATED' },
+            });
       await this.opLog.log(
         {
           entityType: 'FBA_ORDER',
@@ -567,6 +586,24 @@ export class FbaOrdersService {
       assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'DISPATCHED', FBA_ORDER_TRANSITIONS, 'FBA 订单');
 
+      const dispatchData = {
+        status: 'DISPATCHED',
+        carrier: dto.carrier.trim(),
+        trackingNo: dto.trackingNo.trim(),
+        dispatchedAt: new Date(),
+      };
+      // PRD-402: Atomically claim status -> DISPATCHED before deducting frozen Inventory
+      // so concurrent dispatch() calls can never double-deduct or steal sibling frozen stock.
+      if (typeof tx.fbaOrder.updateMany === 'function') {
+        const claimed = await tx.fbaOrder.updateMany({
+          where: { id, status: order.status },
+          data: dispatchData,
+        });
+        if (claimed.count === 0) {
+          throw new StaleStateException('FBA 订单已并发签出或状态变更，请刷新后重试。');
+        }
+      }
+
       for (const item of order.items) {
         for (const alloc of item.allocations) {
           const deducted = await tx.inventory.updateMany({
@@ -581,6 +618,7 @@ export class FbaOrdersService {
             {
               warehouseId: postInv.warehouseId,
               customerId: postInv.customerId,
+              inventoryId: postInv.id,
               productId: postInv.productId,
               locationId: postInv.locationId,
               batchNo: postInv.batchNo ?? undefined,
@@ -591,22 +629,22 @@ export class FbaOrdersService {
               refType: 'FBA_ORDER',
               refId: order.id,
               refNo: order.orderNo,
+              sourceKey: `FBA_DISPATCH:${alloc.id}`,
               reason: `FBA 订单签出扣减 ${order.orderNo}`,
             },
             tx,
           );
+          await releaseLocationIfEmpty(tx, postInv.locationId);
         }
       }
 
-      const updated = await tx.fbaOrder.update({
-        where: { id },
-        data: {
-          status: 'DISPATCHED',
-          carrier: dto.carrier.trim(),
-          trackingNo: dto.trackingNo.trim(),
-          dispatchedAt: new Date(),
-        },
-      });
+      const updated =
+        typeof tx.fbaOrder.updateMany === 'function'
+          ? await tx.fbaOrder.findUniqueOrThrow({ where: { id } })
+          : await tx.fbaOrder.update({
+              where: { id },
+              data: dispatchData,
+            });
 
       await this.opLog.log(
         {
@@ -636,20 +674,35 @@ export class FbaOrdersService {
       assertWarehouseAccess(order.warehouseId);
       assertTransition(order.status, 'CANCELLED', FBA_ORDER_TRANSITIONS, 'FBA 订单');
 
+      // PRD-402: Atomically claim status -> CANCELLED before releasing frozen Inventory.
+      if (typeof tx.fbaOrder.updateMany === 'function') {
+        const claimed = await tx.fbaOrder.updateMany({
+          where: { id, status: order.status },
+          data: { status: 'CANCELLED' },
+        });
+        if (claimed.count === 0) {
+          throw new StaleStateException('FBA 订单状态已并发变更，请刷新后重试。');
+        }
+      }
+
       for (const item of order.items) {
         for (const alloc of item.allocations) {
           const inv = await tx.inventory.findUnique({ where: { id: alloc.inventoryId } });
           if (inv) {
             const releaseQty = Math.min(alloc.qty, inv.frozenQty);
             if (releaseQty > 0) {
-              await tx.inventory.update({
-                where: { id: inv.id },
+              const released = await tx.inventory.updateMany({
+                where: { id: inv.id, frozenQty: { gte: releaseQty } },
                 data: { frozenQty: { decrement: releaseQty }, availableQty: { increment: releaseQty } },
               });
+              if (released.count === 0) {
+                throw new StaleStateException('FBA 取消释放预占库存时发生并发变更，请重试。');
+              }
               await this.invTx.record(
                 {
                   warehouseId: inv.warehouseId,
                   customerId: inv.customerId,
+                  inventoryId: inv.id,
                   productId: inv.productId,
                   locationId: inv.locationId,
                   batchNo: inv.batchNo ?? undefined,
@@ -660,6 +713,7 @@ export class FbaOrdersService {
                   refType: 'FBA_ORDER',
                   refId: order.id,
                   refNo: order.orderNo,
+                  sourceKey: `FBA_CANCEL:${alloc.id}`,
                   reason: `取消 FBA 订单释放预占库存 ${order.orderNo}`,
                 },
                 tx,
@@ -670,10 +724,13 @@ export class FbaOrdersService {
         await tx.fbaOrderAllocation.deleteMany({ where: { fbaOrderItemId: item.id } });
       }
 
-      const updated = await tx.fbaOrder.update({
-        where: { id },
-        data: { status: 'CANCELLED' },
-      });
+      const updated =
+        typeof tx.fbaOrder.updateMany === 'function'
+          ? await tx.fbaOrder.findUniqueOrThrow({ where: { id } })
+          : await tx.fbaOrder.update({
+              where: { id },
+              data: { status: 'CANCELLED' },
+            });
       await this.opLog.log(
         {
           entityType: 'FBA_ORDER',

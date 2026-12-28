@@ -770,11 +770,31 @@ export class OutboundOrdersService {
             availableQty: { gt: 0 },
             OR: [{ expiryDate: null }, { expiryDate: { gte: minExpiryUtc } }],
           },
+          include: {
+            location: { select: { locationType: true } },
+          },
           orderBy: [
             { expiryDate: { sort: 'asc', nulls: 'last' } },
             { inboundDate: 'asc' },
             { createdAt: 'asc' },
           ],
+        });
+
+        // PRD-402: Strict FEFO (expiryDate) first for expiry-tracked lots; for non-expiring
+        // or equal-expiry lots, prioritize PICK faces ahead of high-bay STORAGE racks.
+        candidates.sort((a, b) => {
+          const aExp = a.expiryDate ? new Date(a.expiryDate).getTime() : Number.POSITIVE_INFINITY;
+          const bExp = b.expiryDate ? new Date(b.expiryDate).getTime() : Number.POSITIVE_INFINITY;
+          if (aExp !== bExp) return aExp - bExp;
+          const aLocRank = a.location?.locationType === 'PICK' ? 0 : 1;
+          const bLocRank = b.location?.locationType === 'PICK' ? 0 : 1;
+          if (aLocRank !== bLocRank) return aLocRank - bLocRank;
+          const aIn = a.inboundDate ? new Date(a.inboundDate).getTime() : Number.POSITIVE_INFINITY;
+          const bIn = b.inboundDate ? new Date(b.inboundDate).getTime() : Number.POSITIVE_INFINITY;
+          if (aIn !== bIn) return aIn - bIn;
+          const aCr = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+          const bCr = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+          return aCr - bCr;
         });
 
         const MAX_LOT_RETRIES = 3;
@@ -815,6 +835,7 @@ export class OutboundOrdersService {
               {
                 warehouseId: order.warehouseId,
                 customerId: order.customerId,
+                inventoryId: inv.id,
                 productId: item.productId,
                 locationId: inv.locationId,
                 batchNo: inv.batchNo ?? undefined,
@@ -1049,24 +1070,45 @@ export class OutboundOrdersService {
         }
       }
 
-      const newPickedQty = item.pickedQty + Number(body.qty);
+      const pickDelta = Number(body.qty);
+      const newPickedQty = item.pickedQty + pickDelta;
       if (newPickedQty > item.requiredQty) {
         throw new BadRequestException(
           `拣货数量超出需求：已拣 ${item.pickedQty}，本次 ${body.qty}，需求 ${item.requiredQty}`,
         );
       }
 
-      const updated = await tx.outboundItem.update({
-        where: { id: item.id },
-        data: { pickedQty: newPickedQty },
-      });
+      // PRD-402: Atomic CAS increment prevents lost-update races under concurrent pick scans.
+      let updatedPickedQty = newPickedQty;
+      if (typeof tx.outboundItem.updateMany === 'function') {
+        const cas = await tx.outboundItem.updateMany({
+          where: { id: item.id, pickedQty: { lte: item.requiredQty - pickDelta } },
+          data: { pickedQty: { increment: pickDelta } },
+        });
+        if (cas.count === 0) {
+          throw new StaleStateException('该 SKU 拣货数量已被并发更新或超出需求，请刷新页面重试。');
+        }
+        const refreshed = await tx.outboundItem.findUnique?.({
+          where: { id: item.id },
+          select: { pickedQty: true },
+        });
+        if (refreshed && typeof refreshed.pickedQty === 'number') {
+          updatedPickedQty = refreshed.pickedQty;
+        }
+      } else {
+        const updated = await tx.outboundItem.update({
+          where: { id: item.id },
+          data: { pickedQty: newPickedQty },
+        });
+        updatedPickedQty = updated.pickedQty;
+      }
 
       await this.opLog.log(
         {
           entityType: 'OUTBOUND_ORDER', entityId: id, action: 'PICK',
           beforeData: { sku: body.sku, pickedQty: item.pickedQty },
-          afterData: { sku: body.sku, pickedQty: newPickedQty, requiredQty: item.requiredQty },
-          description: `出库单 ${order.orderNo} 拣货 ${body.sku} × ${body.qty}（${newPickedQty}/${item.requiredQty}）`,
+          afterData: { sku: body.sku, qty: pickDelta, pickedQty: updatedPickedQty, requiredQty: item.requiredQty },
+          description: `出库单 ${order.orderNo} 拣货 ${body.sku} × ${body.qty}（${updatedPickedQty}/${item.requiredQty}）`,
         },
         tx,
       );
@@ -1074,14 +1116,14 @@ export class OutboundOrdersService {
       // Recomputed over the freshly written row so the caller can tell, in one
       // round trip, whether completePicking will now be accepted.
       const allPicked = order.items.every((i) =>
-        i.id === item.id ? newPickedQty >= i.requiredQty : i.pickedQty >= i.requiredQty,
+        i.id === item.id ? updatedPickedQty >= i.requiredQty : i.pickedQty >= i.requiredQty,
       );
 
       return {
         orderId: order.id,
         orderNo: order.orderNo,
         sku: body.sku,
-        pickedQty: updated.pickedQty,
+        pickedQty: updatedPickedQty,
         requiredQty: item.requiredQty,
         allPicked,
         status: order.status,

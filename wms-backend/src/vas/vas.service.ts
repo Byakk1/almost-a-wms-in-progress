@@ -17,6 +17,8 @@ import {
   scopedWarehouseId,
 } from '../common/warehouse-scope';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
+import { releaseLocationIfEmpty } from '../common/location-status.util';
+import { StaleStateException } from '../common/stale-state.exception';
 import {
   CancelVasDto,
   CreateVasFeeItemDto,
@@ -33,6 +35,7 @@ interface LockedBatchSlice {
   batchNo: string | null;
   qty: number;
   inboundDate: string | null;
+  expiryDate?: string | null;
   storageType: string | null;
   inventoryStatus: string;
 }
@@ -467,6 +470,7 @@ export class VasService {
           batchNo: inv.batchNo ?? null,
           qty: take,
           inboundDate: inv.inboundDate ? new Date(inv.inboundDate).toISOString() : null,
+          expiryDate: inv.expiryDate ? new Date(inv.expiryDate).toISOString() : null,
           storageType: inv.storageType ?? null,
           inventoryStatus: inv.inventoryStatus,
         });
@@ -475,6 +479,7 @@ export class VasService {
           {
             warehouseId: vas.warehouseId,
             customerId: vas.customerId,
+            inventoryId: inv.id,
             productId: line.productId,
             locationId: inv.locationId,
             batchNo: inv.batchNo ?? undefined,
@@ -765,10 +770,12 @@ export class VasService {
         throw new ConflictException('VAS 工单状态已变更或已完工，请刷新页面');
       }
 
-      // 1. Consume frozen source inventory & preserve earliest inboundDate + storageType
+      // 1. Consume frozen source inventory & preserve earliest inboundDate, expiryDate + storageType
       let earliestInboundDate: Date | null = null;
+      let earliestExpiryDate: Date | null = null;
       let inheritedStorageType: string | null = null;
       let fallbackLocationId: string | null = null;
+      const touchedSourceLocations = new Set<string>();
 
       const consumeLines = existing.lines.filter((l) => l.direction === 'CONSUME_SOURCE');
       for (const line of consumeLines) {
@@ -780,12 +787,20 @@ export class VasService {
         );
         let toConsume = usedQty;
 
-        for (const sl of slices) {
+        for (let slIdx = 0; slIdx < slices.length; slIdx += 1) {
+          const sl = slices[slIdx];
           if (!fallbackLocationId) fallbackLocationId = sl.locationId;
+          touchedSourceLocations.add(sl.locationId);
           if (sl.inboundDate) {
             const d = new Date(sl.inboundDate);
             if (!Number.isNaN(d.getTime()) && (!earliestInboundDate || d < earliestInboundDate)) {
               earliestInboundDate = d;
+            }
+          }
+          if (sl.expiryDate) {
+            const exp = new Date(sl.expiryDate);
+            if (!Number.isNaN(exp.getTime()) && (!earliestExpiryDate || exp < earliestExpiryDate)) {
+              earliestExpiryDate = exp;
             }
           }
           if (!inheritedStorageType && sl.storageType) {
@@ -801,17 +816,35 @@ export class VasService {
 
           if (consumeTake > 0) {
             const beforeTotal = Number(invRow.totalQty);
-            await tx.inventory.update({
-              where: { id: sl.inventoryId },
-              data: {
-                frozenQty: { decrement: consumeTake },
-                totalQty: { decrement: consumeTake },
-              },
-            });
+            if (typeof tx.inventory.updateMany === 'function') {
+              const dec = await tx.inventory.updateMany({
+                where: {
+                  id: sl.inventoryId,
+                  frozenQty: { gte: consumeTake },
+                  totalQty: { gte: consumeTake },
+                },
+                data: {
+                  frozenQty: { decrement: consumeTake },
+                  totalQty: { decrement: consumeTake },
+                },
+              });
+              if (dec.count === 0) {
+                throw new StaleStateException('VAS 完工扣减源库存时冻结量不足，请刷新重试。');
+              }
+            } else {
+              await tx.inventory.update({
+                where: { id: sl.inventoryId },
+                data: {
+                  frozenQty: { decrement: consumeTake },
+                  totalQty: { decrement: consumeTake },
+                },
+              });
+            }
             await this.invTx.record(
               {
                 warehouseId: existing.warehouseId,
                 customerId: existing.customerId,
+                inventoryId: sl.inventoryId,
                 productId: line.productId,
                 locationId: sl.locationId,
                 batchNo: sl.batchNo ?? undefined,
@@ -822,6 +855,7 @@ export class VasService {
                 refType: 'VAS_WORK_ORDER',
                 refId: existing.id,
                 refNo: existing.vasNo,
+                sourceKey: `VAS_CONSUME:${existing.id}:${line.id}:${slIdx}`,
                 reason: `VAS 工单 ${existing.vasNo} 完工扣减源库存（${existing.vasType}）`,
                 operatorId: actor?.sub,
               },
@@ -831,17 +865,31 @@ export class VasService {
 
           if (unfreezeTake > 0) {
             const beforeAvail = Number(invRow.availableQty);
-            await tx.inventory.update({
-              where: { id: sl.inventoryId },
-              data: {
-                frozenQty: { decrement: unfreezeTake },
-                availableQty: { increment: unfreezeTake },
-              },
-            });
+            if (typeof tx.inventory.updateMany === 'function') {
+              const unf = await tx.inventory.updateMany({
+                where: { id: sl.inventoryId, frozenQty: { gte: unfreezeTake } },
+                data: {
+                  frozenQty: { decrement: unfreezeTake },
+                  availableQty: { increment: unfreezeTake },
+                },
+              });
+              if (unf.count === 0) {
+                throw new StaleStateException('VAS 退回未消耗冻结余量时库存并发变更，请刷新重试。');
+              }
+            } else {
+              await tx.inventory.update({
+                where: { id: sl.inventoryId },
+                data: {
+                  frozenQty: { decrement: unfreezeTake },
+                  availableQty: { increment: unfreezeTake },
+                },
+              });
+            }
             await this.invTx.record(
               {
                 warehouseId: existing.warehouseId,
                 customerId: existing.customerId,
+                inventoryId: sl.inventoryId,
                 productId: line.productId,
                 locationId: sl.locationId,
                 batchNo: sl.batchNo ?? undefined,
@@ -852,6 +900,7 @@ export class VasService {
                 refType: 'VAS_WORK_ORDER',
                 refId: existing.id,
                 refNo: existing.vasNo,
+                sourceKey: `VAS_UNFREEZE:${existing.id}:${line.id}:${slIdx}`,
                 reason: `VAS 工单 ${existing.vasNo} 退回未消耗锁库余量`,
                 operatorId: actor?.sub,
               },
@@ -861,7 +910,7 @@ export class VasService {
         }
       }
 
-      // 2. Produce target inventory (inheriting earliestInboundDate & storageType — NEVER resetting storage age!)
+      // 2. Produce target inventory (inheriting earliestInboundDate, earliestExpiryDate & storageType)
       const produceLines = existing.lines.filter((l) => l.direction === 'PRODUCE_TARGET');
       for (const line of produceLines) {
         const produceQty = line.completedQty > 0 ? line.completedQty : line.plannedQty;
@@ -880,12 +929,15 @@ export class VasService {
             locationId: targetLocId,
             inventoryStatus: 'QUALIFIED',
             batchNo: existing.vasNo,
+            expiryDate: earliestExpiryDate,
           },
         });
 
         let qtyBefore = 0;
+        let targetInvId: string | undefined;
         if (existingTarget) {
           qtyBefore = Number(existingTarget.totalQty);
+          targetInvId = existingTarget.id;
           await tx.inventory.update({
             where: { id: existingTarget.id },
             data: {
@@ -894,13 +946,14 @@ export class VasService {
             },
           });
         } else {
-          await tx.inventory.create({
+          const createdTarget = await tx.inventory.create({
             data: {
               warehouseId: existing.warehouseId,
               customerId: existing.customerId,
               productId: line.productId,
               locationId: targetLocId,
               batchNo: existing.vasNo,
+              expiryDate: earliestExpiryDate,
               availableQty: produceQty,
               frozenQty: 0,
               totalQty: produceQty,
@@ -909,12 +962,21 @@ export class VasService {
               storageType: inheritedStorageType ?? 'DROPSHIP',
             },
           });
+          targetInvId = createdTarget?.id;
+        }
+
+        if (typeof tx.location?.updateMany === 'function') {
+          await tx.location.updateMany({
+            where: { id: targetLocId, status: 'EMPTY' },
+            data: { status: 'OCCUPIED' },
+          });
         }
 
         await this.invTx.record(
           {
             warehouseId: existing.warehouseId,
             customerId: existing.customerId,
+            inventoryId: targetInvId,
             productId: line.productId,
             locationId: targetLocId,
             batchNo: existing.vasNo,
@@ -925,11 +987,16 @@ export class VasService {
             refType: 'VAS_WORK_ORDER',
             refId: existing.id,
             refNo: existing.vasNo,
+            sourceKey: `VAS_PRODUCE:${existing.id}:${line.id}`,
             reason: `VAS 工单 ${existing.vasNo} 完工产出合格库存${line.newFnsku ? `（新 FNSKU: ${line.newFnsku}）` : ''}`,
             operatorId: actor?.sub,
           },
           tx,
         );
+      }
+
+      for (const srcLocId of touchedSourceLocations) {
+        await releaseLocationIfEmpty(tx, srcLocId);
       }
 
       await this.opLog.log(

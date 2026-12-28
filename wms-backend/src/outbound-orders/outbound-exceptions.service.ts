@@ -147,7 +147,7 @@ export class OutboundExceptionsService {
           if (isShortPick && frozenInventoryIds.length > 0) {
             await tx.inventory.updateMany({
               where: { id: { in: frozenInventoryIds } },
-              data: { inventoryStatus: 'FROZEN' },
+              data: { inventoryStatus: 'FROZEN', freezeReason: 'SHORT_PICK' },
             });
 
             if (typeof tx.stockCount?.create === 'function') {

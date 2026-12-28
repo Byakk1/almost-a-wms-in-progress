@@ -86,7 +86,7 @@ export class ProfitabilityService {
    *                       - Allocated Floor Labor Hours * Warehouse Hourly Rate
    *                       - Claims / Damage Compensation Credits
    */
-  async customerPnl(query: { period?: string; warehouseId?: string }) {
+  async customerPnl(query: { period?: string; warehouseId?: string; reportingCurrency?: string }) {
     const { period, start, end } = resolvePeriodRange(query.period);
     const scopedWh = scopedWarehouseId();
     if (scopedWh === NO_WAREHOUSE_SENTINEL) {
@@ -96,6 +96,7 @@ export class ProfitabilityService {
         summary: {
           customersCount: 0,
           lossMakingCount: 0,
+          summaryCurrency: (query.reportingCurrency?.trim() || 'CAD').toUpperCase(),
           totalRevenue: 0,
           totalCarrierCost: 0,
           totalPackagingCost: 0,
@@ -105,6 +106,7 @@ export class ProfitabilityService {
           overallMarginPct: null,
           avgHourlyLaborRate: DEFAULT_HOURLY_LABOR_RATE,
           warnings: [] as string[],
+          summaryFxWarnings: [] as string[],
         },
         rows: [] as CustomerPnlRow[],
       };
@@ -117,7 +119,6 @@ export class ProfitabilityService {
       currencies,
       bills,
       orders,
-      carrierLines,
       packagings,
       vasOrders,
       receivings,
@@ -166,20 +167,6 @@ export class ProfitabilityService {
           },
         },
       }),
-      this.prisma.carrierBillLine.findMany({
-        where: {
-          ...(targetWh ? { warehouseId: targetWh } : {}),
-          isByoa: false,
-          customerId: { not: null },
-          createdAt: { gte: start, lt: end },
-        },
-        select: {
-          outboundOrderId: true,
-          customerId: true,
-          carrierTotalCost: true,
-          importBatch: { select: { currency: true } },
-        },
-      }),
       this.prisma.packagingConsumption.findMany({
         where: {
           ...(targetWh ? { warehouseId: targetWh } : {}),
@@ -218,6 +205,31 @@ export class ProfitabilityService {
         select: { customerId: true, amount: true, currency: true },
       }),
     ]);
+
+    // PRD-402: Attribute carrier invoice costs to the order's actual ship period
+    // (`outboundOrderId IN periodOrderIds`), falling back to `importBatch.billingPeriod`
+    // for unmatched/ghost tracking lines — never to CSV upload `createdAt`.
+    const periodOrderIds = orders.map((o) => o.id);
+    const carrierLineOr: Array<Record<string, unknown>> = [
+      { outboundOrderId: null, importBatch: { billingPeriod: period } },
+    ];
+    if (periodOrderIds.length > 0) {
+      carrierLineOr.unshift({ outboundOrderId: { in: periodOrderIds } });
+    }
+    const carrierLines = await this.prisma.carrierBillLine.findMany({
+      where: {
+        ...(targetWh ? { warehouseId: targetWh } : {}),
+        isByoa: false,
+        customerId: { not: null },
+        OR: carrierLineOr,
+      },
+      select: {
+        outboundOrderId: true,
+        customerId: true,
+        carrierTotalCost: true,
+        importBatch: { select: { currency: true } },
+      },
+    });
 
     // When filtering by a single warehouse, prefer per-warehouse BillChargeDetail lines over whole-account CustomerBill totals.
     const targetWhCode = targetWh
@@ -523,12 +535,31 @@ export class ProfitabilityService {
     // Surface loss-making customers at the top so commercial teams can act immediately
     rows.sort((x, y) => x.contributionProfit - y.contributionProfit);
 
-    const totalRevenue = round2(rows.reduce((s, r) => s + r.billedRevenue, 0));
-    const totalCarrierCost = round2(rows.reduce((s, r) => s + r.carrierActualCost, 0));
-    const totalPackagingCost = round2(rows.reduce((s, r) => s + r.packagingCost, 0));
-    const totalLaborCost = round2(rows.reduce((s, r) => s + r.laborCost, 0));
-    const totalClaimsCost = round2(rows.reduce((s, r) => s + r.claimsCost, 0));
-    const totalContributionProfit = round2(rows.reduce((s, r) => s + r.contributionProfit, 0));
+    // PRD-402: Normalize cross-currency customer rows into a single summaryCurrency
+    // (defaulting to baseCurrency) so CAD + USD totals are never summed raw.
+    const summaryCurrency = (query.reportingCurrency?.trim() || baseCurrency).toUpperCase();
+    const summaryFxWarnings = new Set<string>();
+    const toSummary = (amount: number, fromCurr: string, label: string) =>
+      convertToCurrency(amount, fromCurr, summaryCurrency, summaryFxWarnings, label);
+
+    const totalRevenue = round2(
+      rows.reduce((s, r) => s + toSummary(r.billedRevenue, r.currency, 'summary revenue'), 0),
+    );
+    const totalCarrierCost = round2(
+      rows.reduce((s, r) => s + toSummary(r.carrierActualCost, r.currency, 'summary carrier cost'), 0),
+    );
+    const totalPackagingCost = round2(
+      rows.reduce((s, r) => s + toSummary(r.packagingCost, r.currency, 'summary packaging cost'), 0),
+    );
+    const totalLaborCost = round2(
+      rows.reduce((s, r) => s + toSummary(r.laborCost, r.currency, 'summary labor cost'), 0),
+    );
+    const totalClaimsCost = round2(
+      rows.reduce((s, r) => s + toSummary(r.claimsCost, r.currency, 'summary claims cost'), 0),
+    );
+    const totalContributionProfit = round2(
+      totalRevenue - totalCarrierCost - totalPackagingCost - totalLaborCost - totalClaimsCost,
+    );
 
     return {
       period,
@@ -536,6 +567,7 @@ export class ProfitabilityService {
       summary: {
         customersCount: rows.length,
         lossMakingCount: rows.filter((r) => r.isLossMaking).length,
+        summaryCurrency,
         totalRevenue,
         totalCarrierCost,
         totalPackagingCost,
@@ -546,6 +578,7 @@ export class ProfitabilityService {
           totalRevenue > 0 ? round2((totalContributionProfit / totalRevenue) * 100) : null,
         avgHourlyLaborRate,
         warnings: [...summaryWarnings],
+        summaryFxWarnings: [...summaryFxWarnings],
       },
       rows,
     };
@@ -646,8 +679,32 @@ export class ProfitabilityService {
       s.totalActions += 1;
       s.activeHourBuckets.add(log.createdAt.toISOString().slice(0, 13)); // YYYY-MM-DDTHH
 
-      const after = (log.afterData && typeof log.afterData === 'object' ? log.afterData : {}) as Record<string, unknown>;
-      const units = Number(after.qty ?? after.movedQty ?? after.scannedQty ?? after.pickedQty ?? after.packedQty ?? 1);
+      // PRD-402: OperationLog.afterData is persisted as a JSON string (`String?`).
+      // Parse safely so real unit quantities are counted instead of always falling back to 1.
+      let after: Record<string, unknown> = {};
+      if (log.afterData) {
+        if (typeof log.afterData === 'string') {
+          try {
+            const parsed = JSON.parse(log.afterData);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              after = parsed as Record<string, unknown>;
+            }
+          } catch {
+            after = {};
+          }
+        } else if (typeof log.afterData === 'object') {
+          after = log.afterData as Record<string, unknown>;
+        }
+      }
+      const units = Number(
+        after.qty ??
+          after.movedQty ??
+          after.scannedQty ??
+          after.receivedQty ??
+          after.pickedQty ??
+          after.packedQty ??
+          1,
+      );
       s.unitsProcessed += Number.isFinite(units) && units > 0 ? units : 1;
 
       if (log.action === 'PICK') s.pickActions += 1;

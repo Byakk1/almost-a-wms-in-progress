@@ -8,6 +8,7 @@ import { StaleStateException } from './stale-state.exception';
 export interface CreateInventoryTxDto {
   warehouseId: string;
   customerId?: string;
+  inventoryId?: string;
   productId: string;
   locationId?: string;
   batchNo?: string;

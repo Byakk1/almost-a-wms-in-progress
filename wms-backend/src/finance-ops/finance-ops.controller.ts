@@ -256,8 +256,12 @@ export class FinanceOpsController {
 
   @Roles('SUPER_ADMIN', 'FINANCE')
   @Get('customer-pnl')
-  async customerPnl(@Query('period') period?: string, @Query('warehouseId') warehouseId?: string) {
-    return ok(await this.profitability.customerPnl({ period, warehouseId }));
+  async customerPnl(
+    @Query('period') period?: string,
+    @Query('warehouseId') warehouseId?: string,
+    @Query('reportingCurrency') reportingCurrency?: string,
+  ) {
+    return ok(await this.profitability.customerPnl({ period, warehouseId, reportingCurrency }));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE', 'WAREHOUSE_ADMIN')
