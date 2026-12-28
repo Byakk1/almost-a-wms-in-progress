@@ -260,7 +260,21 @@ export class OutboundSplitMergeService {
         throw new StaleStateException('出库单状态已被并发变更，拆单失败，请刷新重试');
       }
 
-      // Create child orders in PENDING status
+      // Create child orders in PENDING status.
+      // Always preserve/seed sourceChannelOrderIds with the same shape as mergeOrders()
+      // so PRD-405 partial/multi-order shipment pushback can resolve the original channel order.
+      const inheritedSourceChannelOrderIds =
+        Array.isArray(order.sourceChannelOrderIds) && order.sourceChannelOrderIds.length > 0
+          ? order.sourceChannelOrderIds
+          : [
+              {
+                orderId: order.id,
+                orderNo: order.orderNo,
+                customerRef: order.customerRef ?? null,
+                platformChannel: order.platformChannel ?? null,
+              },
+            ];
+
       const children: any[] = [];
       for (let idx = 0; idx < resolvedGroups.length; idx++) {
         const g = resolvedGroups[idx];
@@ -300,7 +314,7 @@ export class OutboundSplitMergeService {
             remark: g.remark,
             parentOrderId: order.id,
             splitIndex,
-            sourceChannelOrderIds: order.sourceChannelOrderIds ?? undefined,
+            sourceChannelOrderIds: inheritedSourceChannelOrderIds as any,
             items: {
               create: g.items.map((gi) => {
                 const meta = sourceItemMeta.get(gi.productId);
@@ -538,8 +552,10 @@ export class OutboundSplitMergeService {
         }
       }
 
-      // Generate merged order number
+      // Generate merged order number under a transaction-scoped advisory lock
+      // so concurrent merges on the same day never collide on OutboundOrder_orderNo_key.
       const prefix = dailyPrefix('OBM');
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'docno:' + prefix}))`;
       const last = await tx.outboundOrder.findFirst({
         where: { orderNo: { startsWith: prefix } },
         orderBy: { orderNo: 'desc' },

@@ -100,6 +100,7 @@ describe('PRD-406 Smart Order Split/Merge, Partial Allocation & 3D Cartonization
     expect(bulk.strategy).toBe('VOLUME_FAST_PATH');
     expect(bulk.totalBoxes).toBeGreaterThanOrEqual(1);
     expect(bulk.totalPieces).toBe(500);
+    expect(bulk.boxes.every((b) => b.items.length === 0)).toBe(true);
   });
 
   // ─── 2. Order Split Guardrail #1 (Pre-Pick Safety + Partial Stock + Conservation) ──
@@ -208,9 +209,15 @@ describe('PRD-406 Smart Order Split/Merge, Partial Allocation & 3D Cartonization
     expect(res.children[0].items.create).toEqual([
       expect.objectContaining({ productId: 'p1', requiredQty: 6 }),
     ]);
+    expect(res.children[0].sourceChannelOrderIds).toEqual([
+      expect.objectContaining({ orderId: 'o-alloc', orderNo: 'OB-100' }),
+    ]);
     expect(res.children[1].orderNo).toBe('OB-100-S2');
     expect(res.children[1].items.create).toEqual([
       expect.objectContaining({ productId: 'p1', requiredQty: 4 }),
+    ]);
+    expect(res.children[1].sourceChannelOrderIds).toEqual([
+      expect.objectContaining({ orderId: 'o-alloc', orderNo: 'OB-100' }),
     ]);
   });
 
@@ -310,6 +317,10 @@ describe('PRD-406 Smart Order Split/Merge, Partial Allocation & 3D Cartonization
     ]);
     expect(merged.mergedOrder.sourceChannelOrderIds).toHaveLength(2);
     expect(txOk.outboundOrder.updateMany).toHaveBeenCalledTimes(2);
+    // 2x FOR UPDATE order locks (o1, o2) + 1x pg_advisory_xact_lock for OBM daily docNo serialization
+    expect(txOk.$executeRaw).toHaveBeenCalledTimes(3);
+    const lockSql = txOk.$executeRaw.mock.calls[2][0]?.join(' ') ?? '';
+    expect(lockSql).toContain('pg_advisory_xact_lock');
   });
 
   // ─── 4. Dim-Weight Divisor + BoxItem Persistence + Ship Per-Box Tracking Preservation ──

@@ -16,12 +16,19 @@ interface Props {
   onStale: () => void;
 }
 
+interface ParcelItemField {
+  outboundItemId?: string;
+  productId: string;
+  qty: number;
+}
+
 interface ParcelFields {
   actualWeightKg: number;
   lengthCm?: number | null;
   widthCm?: number | null;
   heightCm?: number | null;
   pieces?: number | null;
+  items?: ParcelItemField[];
 }
 
 interface MultiWeightForm {
@@ -154,8 +161,20 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
     setSubmitting(true);
     try {
       await hwRef.current?.capturePhotoIfReady();
+      const sanitizeItems = (items?: ParcelItemField[]) => {
+        if (!Array.isArray(items) || items.length === 0) return undefined;
+        const clean = items
+          .filter((it) => Boolean(it?.productId) && Number(it?.qty) > 0)
+          .map((it) => ({
+            ...(it.outboundItemId ? { outboundItemId: it.outboundItemId } : {}),
+            productId: it.productId,
+            qty: Math.trunc(Number(it.qty)),
+          }));
+        return clean.length > 0 ? clean : undefined;
+      };
+      const hasBoxItems = pkgs.some((p) => Boolean(sanitizeItems(p.items)));
       const body = {
-        ...(pkgs.length === 1
+        ...(pkgs.length === 1 && !hasBoxItems
           ? {
               actualWeightKg: pkgs[0].actualWeightKg,
               ...(pkgs[0].lengthCm != null
@@ -163,13 +182,17 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                 : {}),
             }
           : {
-              packages: pkgs.map((p) => ({
-                actualWeightKg: p.actualWeightKg,
-                ...(p.lengthCm != null
-                  ? { lengthCm: p.lengthCm, widthCm: p.widthCm, heightCm: p.heightCm }
-                  : {}),
-                ...(p.pieces != null ? { pieces: p.pieces } : {}),
-              })),
+              packages: pkgs.map((p) => {
+                const cleanItems = sanitizeItems(p.items);
+                return {
+                  actualWeightKg: p.actualWeightKg,
+                  ...(p.lengthCm != null
+                    ? { lengthCm: p.lengthCm, widthCm: p.widthCm, heightCm: p.heightCm }
+                    : {}),
+                  ...(p.pieces != null ? { pieces: p.pieces } : {}),
+                  ...(cleanItems ? { items: cleanItems } : {}),
+                };
+              }),
             }),
         ...(selectedMaterialId
           ? { packagingMaterials: [{ materialId: selectedMaterialId, qty: Math.max(1, materialQty) }] }
@@ -356,13 +379,23 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                 size="small"
                 type="primary"
                 onClick={() => {
-                  const nextPkgs = cartonPlan.boxes.map((b) => ({
-                    actualWeightKg: b.actualWeightKg > 0 ? b.actualWeightKg : undefined,
-                    lengthCm: b.lengthCm > 0 ? b.lengthCm : undefined,
-                    widthCm: b.widthCm > 0 ? b.widthCm : undefined,
-                    heightCm: b.heightCm > 0 ? b.heightCm : undefined,
-                    pieces: b.totalPieces > 0 ? b.totalPieces : undefined,
-                  }));
+                  const nextPkgs = cartonPlan.boxes.map((b) => {
+                    const boxItems = (b.items ?? [])
+                      .filter((it) => Boolean(it.productId) && it.qty > 0)
+                      .map((it) => ({
+                        ...(it.outboundItemId ? { outboundItemId: it.outboundItemId } : {}),
+                        productId: it.productId as string,
+                        qty: it.qty,
+                      }));
+                    return {
+                      actualWeightKg: b.actualWeightKg > 0 ? b.actualWeightKg : undefined,
+                      lengthCm: b.lengthCm > 0 ? b.lengthCm : undefined,
+                      widthCm: b.widthCm > 0 ? b.widthCm : undefined,
+                      heightCm: b.heightCm > 0 ? b.heightCm : undefined,
+                      pieces: b.totalPieces > 0 ? b.totalPieces : undefined,
+                      ...(boxItems.length > 0 ? { items: boxItems } : {}),
+                    };
+                  });
                   weightForm.setFieldsValue({ packages: nextPkgs as any });
                   const firstMatId = cartonPlan.boxes[0]?.materialId;
                   if (firstMatId) {
@@ -474,6 +507,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                           precision={1}
                         />
                       </Form.Item>
+                      <Form.Item name={[name, 'items']} hidden noStyle />
                     </Space>
                   </div>
                 ))}

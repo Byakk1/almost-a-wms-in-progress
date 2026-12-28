@@ -452,14 +452,8 @@ export function runCartonization(
       chargeableWeightKg: dimRes.chargeableWeightKg,
       fillRatioPct: Math.min(100, Math.round((totalVol / (boxCount * largest.innerLengthCm * largest.innerWidthCm * largest.innerHeightCm)) * 1000) / 10),
       totalPieces: idx === 0 ? totalPieces - Math.floor(totalPieces / boxCount) * (boxCount - 1) : Math.floor(totalPieces / boxCount),
-      items: idx === 0
-        ? validItems.map((it) => ({
-            outboundItemId: it.outboundItemId,
-            productId: it.productId,
-            sku: it.sku,
-            qty: it.qty,
-          }))
-        : [],
+      // Fast-path does not compute per-box SKU placement; keep items empty so BoxItem never contradicts totalPieces.
+      items: [],
     }));
     warnings.push(`单票件数 (${totalPieces}) 超过 3D 精算阈值 (${MAX_3D_UNITS})，已启用体积/承重快速分箱算法`);
     return {
