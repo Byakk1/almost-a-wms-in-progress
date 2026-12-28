@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Spin, Table, Tag } from 'antd';
 import request from '../../utils/request';
 import { message, modal } from '../../utils/feedback';
@@ -36,6 +36,10 @@ const CustomerPortal: React.FC = () => {
     bills: { page: 1, pageSize: 20, total: 0 },
     returns: { page: 1, pageSize: 20, total: 0 },
   });
+  const pageStateRef = useRef(pageState);
+  useEffect(() => {
+    pageStateRef.current = pageState;
+  }, [pageState]);
   const [summary, setSummary] = useState<PortalSummary | null>(null);
   const [announcements, setAnnouncements] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
@@ -105,8 +109,16 @@ const CustomerPortal: React.FC = () => {
       targetTab: typeof tab,
       opts?: { page?: number; pageSize?: number },
     ) => {
-      const curPage = opts?.page ?? pageState[targetTab]?.page ?? 1;
-      const curSize = opts?.pageSize ?? pageState[targetTab]?.pageSize ?? 20;
+      const cur = pageStateRef.current[targetTab];
+      const curPage = opts?.page ?? cur?.page ?? 1;
+      const curSize = opts?.pageSize ?? cur?.pageSize ?? 20;
+      const updateTabPage = (key: string, total: number) => {
+        setPageState((p) => {
+          const next = { ...p, [key]: { page: curPage, pageSize: curSize, total } };
+          pageStateRef.current = next;
+          return next;
+        });
+      };
       setTabLoading(true);
       try {
         if (targetTab === 'inventory') {
@@ -114,36 +126,24 @@ const CustomerPortal: React.FC = () => {
           const rows = Array.isArray(inv?.data) ? inv.data : [];
           setInventory(rows);
           setSelectedInventoryIds([]);
-          setPageState((p) => ({
-            ...p,
-            inventory: { page: curPage, pageSize: curSize, total: Number(inv?.pagination?.total ?? rows.length) },
-          }));
+          updateTabPage('inventory', Number(inv?.pagination?.total ?? rows.length));
         } else if (targetTab === 'orders') {
           const ord: any = await request.get('/portal/orders', { params: { page: curPage, pageSize: curSize } });
           const rows = Array.isArray(ord?.data) ? ord.data : [];
           setOrders(rows);
           setSelectedOrderIds([]);
-          setPageState((p) => ({
-            ...p,
-            orders: { page: curPage, pageSize: curSize, total: Number(ord?.pagination?.total ?? rows.length) },
-          }));
+          updateTabPage('orders', Number(ord?.pagination?.total ?? rows.length));
         } else if (targetTab === 'bills') {
           const bill: any = await request.get('/portal/bills', { params: { page: curPage, pageSize: curSize } });
           const rows = Array.isArray(bill?.data) ? bill.data : [];
           setBills(rows);
           setSelectedBillIds([]);
-          setPageState((p) => ({
-            ...p,
-            bills: { page: curPage, pageSize: curSize, total: Number(bill?.pagination?.total ?? rows.length) },
-          }));
+          updateTabPage('bills', Number(bill?.pagination?.total ?? rows.length));
         } else if (targetTab === 'returns') {
           const ret: any = await request.get('/portal/returns', { params: { page: curPage, pageSize: curSize } });
           const rows = Array.isArray(ret?.data) ? ret.data : [];
           setReturns(rows);
-          setPageState((p) => ({
-            ...p,
-            returns: { page: curPage, pageSize: curSize, total: Number(ret?.pagination?.total ?? rows.length) },
-          }));
+          updateTabPage('returns', Number(ret?.pagination?.total ?? rows.length));
         } else if (targetTab === 'discrepancies') {
           const discRes: any = await request.get('/portal/receiving-discrepancies', { params: { pageSize: 50 } }).catch(() => ({ data: [] }));
           setMyDiscrepancies(Array.isArray(discRes?.data) ? discRes.data : []);
@@ -182,7 +182,6 @@ const CustomerPortal: React.FC = () => {
         setTabLoading(false);
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
