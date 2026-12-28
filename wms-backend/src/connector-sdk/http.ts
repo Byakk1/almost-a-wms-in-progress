@@ -3,6 +3,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import net from 'node:net';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
+const MAX_BINARY_BYTES = 8 * 1024 * 1024;
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
@@ -29,13 +30,11 @@ function isPrivateIpv6(ip: string): boolean {
   ) {
     return true;
   }
-  // IPv4-mapped IPv6 in dotted form (e.g. ::ffff:172.16.0.1)
   if (lower.startsWith('::ffff:')) {
     const tail = lower.slice('::ffff:'.length);
     if (net.isIP(tail) === 4) {
       return isPrivateIpv4(tail);
     }
-    // IPv4-mapped IPv6 in hex form (e.g. ::ffff:ac10:0001 -> 172.16.0.1)
     const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
     if (hexMatch) {
       const hi = parseInt(hexMatch[1], 16);
@@ -109,6 +108,68 @@ export function verifyHmacSha256(
   return timingSafeEqual(a, b);
 }
 
+/**
+ * PRD-405: TikTok Shop Open API v202309 canonical HMAC-SHA256 request signing.
+ * Spec:
+ *   1. Sort all query parameters alphabetically by key, excluding `sign` and `access_token`.
+ *   2. Concatenate `key + value` for each parameter.
+ *   3. Build `input = appSecret + path + sortedParamsStr + rawBody + appSecret`.
+ *   4. Return lowercase hex `HMAC_SHA256(key=appSecret, data=input)`.
+ */
+export function signTikTokShopRequest(params: {
+  appSecret: string;
+  path: string;
+  queryParams: Record<string, string | number | boolean | undefined | null>;
+  body?: string;
+}): string {
+  const keys = Object.keys(params.queryParams)
+    .filter((k) => k !== 'sign' && k !== 'access_token' && params.queryParams[k] !== undefined && params.queryParams[k] !== null)
+    .sort();
+  const kvStr = keys.map((k) => `${k}${String(params.queryParams[k])}`).join('');
+  const rawBody = params.body ?? '';
+  const canonical = `${params.appSecret}${params.path}${kvStr}${rawBody}${params.appSecret}`;
+  return createHmac('sha256', params.appSecret).update(canonical, 'utf8').digest('hex');
+}
+
+/**
+ * PRD-405: Temu Semi-Managed Open API canonical MD5 upper-hex request signing.
+ * Spec:
+ *   1. Sort all top-level request parameters alphabetically by key, excluding `sign` and null/undefined.
+ *   2. Serialize objects/arrays with `JSON.stringify(val)`; primitives with `String(val)`.
+ *   3. Build `input = appSecret + sortedKvStr + appSecret`.
+ *   4. Return uppercase hex `MD5(input)`.
+ */
+export function signTemuRequest(params: {
+  appSecret: string;
+  payload: Record<string, unknown>;
+}): string {
+  const keys = Object.keys(params.payload)
+    .filter((k) => k !== 'sign' && params.payload[k] !== undefined && params.payload[k] !== null)
+    .sort();
+  const kvStr = keys
+    .map((k) => {
+      const v = params.payload[k];
+      const serialized = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      return `${k}${serialized}`;
+    })
+    .join('');
+  const canonical = `${params.appSecret}${kvStr}${params.appSecret}`;
+  return createHash('md5').update(canonical, 'utf8').digest('hex').toUpperCase();
+}
+
+export function tryParseJsonRecord(raw: string | undefined | null): Record<string, unknown> | null {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function deterministicToken(seed: string, length = 10): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, length).toUpperCase();
 }
@@ -138,14 +199,13 @@ export async function fetchJsonWithTimeout<T = any>(
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   allowedHostSuffixes?: string[],
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; headers: Headers }> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
   if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
     await assertSafeDnsResolution(safe.hostname);
   }
   const res = await fetch(safe.toString(), {
     ...init,
-    // Disallow automatic redirect following so a malicious 302 Location cannot bypass SSRF checks.
     redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -162,7 +222,36 @@ export async function fetchJsonWithTimeout<T = any>(
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} from ${safe.hostname}: ${text.slice(0, 240)}`);
   }
-  return { status: res.status, data };
+  return { status: res.status, data, headers: res.headers };
+}
+
+export async function fetchBinaryWithTimeout(
+  url: string,
+  init: RequestInit = { method: 'GET' },
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  allowedHostSuffixes?: string[],
+): Promise<Buffer> {
+  const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
+  if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
+    await assertSafeDnsResolution(safe.hostname);
+  }
+  const res = await fetch(safe.toString(), {
+    ...init,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
+  }
+  if (!res.ok) {
+    const errText = (await res.text()).slice(0, 200);
+    throw new Error(`HTTP ${res.status} binary download failed from ${safe.hostname}: ${errText}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.byteLength > MAX_BINARY_BYTES) {
+    throw new Error(`Connector binary payload exceeds ${MAX_BINARY_BYTES} bytes limit`);
+  }
+  return buf;
 }
 
 /**

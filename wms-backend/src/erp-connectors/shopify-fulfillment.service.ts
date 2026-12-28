@@ -52,9 +52,14 @@ export class ShopifyFulfillmentService {
         customerId: true,
         platformCode: true,
         platformRef: true,
+        sourceChannelOrderIds: true,
         carrier: true,
         trackingNo: true,
         status: true,
+        boxes: {
+          select: { trackingNo: true, courier: true },
+          orderBy: { createdAt: 'asc' },
+        },
       },
     });
     if (!order) {
@@ -62,12 +67,45 @@ export class ShopifyFulfillmentService {
     }
     assertWarehouseAccess(order.warehouseId);
     const platform = String(order.platformCode || '').trim().toUpperCase();
-    if (!platform || !order.platformRef) {
+    const sourceRefs = Array.isArray((order as any).sourceChannelOrderIds)
+      ? ((order as any).sourceChannelOrderIds as Array<{
+          orderId?: string;
+          orderNo?: string;
+          customerRef?: string | null;
+          platformRef?: string | null;
+          platformChannel?: string | null;
+        }>)
+      : [];
+    // Resolve all upstream external order IDs (supports PRD-406 merged multi-order & split child pushback)
+    const externalOrderIds = Array.from(
+      new Set(
+        [
+          ...(sourceRefs
+            .map((r) => String(r.platformRef || r.customerRef || '').trim())
+            .filter(Boolean)),
+          ...(order.platformRef ? [String(order.platformRef).trim()] : []),
+        ].filter(Boolean),
+      ),
+    );
+    if (!platform || externalOrderIds.length === 0) {
       return { pushed: false, skipped: true, reason: '非外部电商渠道订单，跳过回传' };
     }
-    if (!order.trackingNo) {
+    const rawBoxes = Array.isArray((order as any).boxes) ? (order as any).boxes : [];
+    const boxPackages = rawBoxes
+      .map((b: any, idx: number) => ({
+        trackingNo: String(b?.trackingNo ?? '').trim(),
+        carrier: String(b?.courier || order.carrier || 'Other').trim(),
+        packageReferenceId: String(idx + 1),
+      }))
+      .filter((b: any) => Boolean(b.trackingNo));
+    const effectiveTrackingNo = order.trackingNo || boxPackages[0]?.trackingNo || '';
+    if (!effectiveTrackingNo) {
       return { pushed: false, skipped: true, reason: '出库单缺少跟踪号' };
     }
+    const packages =
+      boxPackages.length > 0
+        ? boxPackages
+        : [{ trackingNo: effectiveTrackingNo, carrier: order.carrier || 'Other', packageReferenceId: '1' }];
 
     if (platform !== 'SHOPIFY') {
       return this.pushSdkChannelFulfillment(
@@ -76,9 +114,11 @@ export class ShopifyFulfillmentService {
           orderNo: order.orderNo,
           customerId: order.customerId,
           platform,
-          platformRef: order.platformRef,
+          platformRef: externalOrderIds[0],
+          externalOrderIds,
           carrier: order.carrier,
-          trackingNo: order.trackingNo,
+          trackingNo: effectiveTrackingNo,
+          packages,
         },
         actor,
       );
@@ -104,10 +144,12 @@ export class ShopifyFulfillmentService {
       'Content-Type': 'application/json',
     };
 
+    const primaryPlatformRef = externalOrderIds[0];
+
     try {
       // 1. Fetch open fulfillment orders for this Shopify order ID
       const foResp = await safeExternalFetch(
-        `${base}/orders/${encodeURIComponent(order.platformRef)}/fulfillment_orders.json`,
+        `${base}/orders/${encodeURIComponent(primaryPlatformRef)}/fulfillment_orders.json`,
         { method: 'GET', headers },
         { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
       );
@@ -215,8 +257,10 @@ export class ShopifyFulfillmentService {
       customerId: string;
       platform: string;
       platformRef: string;
+      externalOrderIds?: string[];
       carrier: string | null;
       trackingNo: string;
+      packages?: Array<{ trackingNo: string; carrier?: string; packageReferenceId?: string }>;
     },
     actor?: { sub?: string },
   ): Promise<ShopifyFulfillmentPushResult> {
@@ -252,21 +296,34 @@ export class ShopifyFulfillmentService {
     const webhookSecret = app.webhookSecretEncrypted
       ? decryptSecret(app.webhookSecretEncrypted)
       : undefined;
+    const targetExternalIds =
+      order.externalOrderIds && order.externalOrderIds.length > 0
+        ? order.externalOrderIds
+        : [order.platformRef];
 
     try {
-      const res = await connector.pushFulfillment(
-        {
-          shopDomainOrAppId: app.shopDomainOrAppId,
-          accessToken,
-          webhookSecret,
-        },
-        {
-          externalOrderId: order.platformRef,
-          trackingNo: order.trackingNo,
-          carrier: order.carrier || 'Other',
-          shippedAtIso: new Date().toISOString(),
-        },
-      );
+      const pushedRefs: string[] = [];
+      let lastMode: 'SANDBOX' | 'LIVE' = 'LIVE';
+      for (const extId of targetExternalIds) {
+        const res = await connector.pushFulfillment(
+          {
+            shopDomainOrAppId: app.shopDomainOrAppId,
+            accessToken,
+            webhookSecret,
+          },
+          {
+            externalOrderId: extId,
+            trackingNo: order.trackingNo,
+            carrier: order.carrier || 'Other',
+            shippedAtIso: new Date().toISOString(),
+            packages: order.packages,
+          },
+        );
+        lastMode = res.mode;
+        if (res.accepted) {
+          pushedRefs.push(res.externalRef ?? extId);
+        }
+      }
 
       await this.opLog.log({
         entityType: 'OUTBOUND_ORDER',
@@ -276,20 +333,22 @@ export class ShopifyFulfillmentService {
           platform: order.platform,
           shopDomain: app.shopDomainOrAppId,
           platformRef: order.platformRef,
+          targetExternalIds,
           trackingNo: order.trackingNo,
+          packageCount: order.packages?.length ?? 1,
           carrier: order.carrier,
-          externalRef: res.externalRef ?? null,
-          mode: res.mode,
+          externalRef: pushedRefs.join(',') || null,
+          mode: lastMode,
         },
-        description: `已回传运单号 ${order.trackingNo} 至 ${order.platform}（${app.shopDomainOrAppId}）`,
+        description: `已回传运单号 ${order.trackingNo}（${order.packages?.length ?? 1} 箱 / ${targetExternalIds.length} 张上游单）至 ${order.platform}（${app.shopDomainOrAppId}）`,
         operatorId: actor?.sub,
       });
 
       return {
-        pushed: Boolean(res.accepted),
+        pushed: pushedRefs.length > 0,
         platform: order.platform,
         shopDomain: app.shopDomainOrAppId,
-        externalRef: res.externalRef,
+        externalRef: pushedRefs[0],
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

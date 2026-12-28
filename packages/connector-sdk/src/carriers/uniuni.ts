@@ -30,6 +30,17 @@ export class UniUniCarrierConnector implements CarrierConnector {
     nameZh: 'UniUni 北美区域尾程',
     region: 'US / CA',
     capabilities: ['RATE_SHOP', 'BUY_LABEL', 'VOID_LABEL', 'PDF_LABEL', 'ZPL_LABEL'],
+    capabilityMatrix: {
+      protocolVersion: 'UniUni Partner REST v1',
+      authType: 'BEARER_API_KEY',
+      liveProtocolImplemented: true,
+      liveCredentialVerified: false,
+      sandboxSupported: true,
+      webhooksSupported: false,
+      multiParcelSupported: true,
+      platformLabelSupported: false,
+      rateShopBasis: 'LIVE_API',
+    },
     authFields: [
       { key: 'accountCode', label: 'Account Code', labelZh: '账号编码', required: true, placeholder: 'UNI-LAX-01' },
       { key: 'apiKey', label: 'API Key (or sandbox:uni)', labelZh: 'API Key（沙箱填 sandbox:uni）', required: true, secret: true },

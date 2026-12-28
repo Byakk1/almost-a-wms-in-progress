@@ -880,11 +880,14 @@ export class CarriersService {
       );
     }
 
+    const addressValidation = this.evaluateRecipientRdi(order);
+
     return {
       orderId: order.id,
       orderNo: order.orderNo,
       comparisonCurrency,
       fxWarnings: [...fxWarnings],
+      addressValidation,
       hasBatteryOrHazmat,
       effectiveMaxTransitDays,
       markupPct,
@@ -1815,5 +1818,370 @@ export class CarriersService {
       enforceWarehouseScope: true,
       actor,
     });
+  }
+
+  /**
+   * PRD-405: Lightweight Residential Delivery Indicator (RDI) & address completeness check
+   * surfaced in autoRateShop() so dispatchers see commercial vs residential surcharge signals.
+   */
+  private evaluateRecipientRdi(order: {
+    recipientCompany?: string | null;
+    recipientAddress1?: string | null;
+    recipientZip?: string | null;
+    recipientCountry?: string | null;
+    addressType?: string | null;
+  }): { rdi: 'RESIDENTIAL' | 'COMMERCIAL' | 'UNKNOWN'; warnings: string[] } {
+    const warnings: string[] = [];
+    const addr1 = String(order.recipientAddress1 ?? '').trim();
+    const zip = String(order.recipientZip ?? '').trim();
+    const country = String(order.recipientCountry ?? '').trim().toUpperCase();
+    if (!addr1 || addr1.length < 4) warnings.push('收件地址第一行不完整');
+    if (!zip) warnings.push('缺少邮编 (ZIP/Postal Code)');
+    if (country === 'US' && zip && !/^\d{5}(-\d{4})?$/.test(zip)) {
+      warnings.push(`美国邮编格式疑似异常: ${zip}`);
+    }
+    if (/\b(p\.?\s*o\.?\s*box|post\s+office\s+box)\b/i.test(addr1)) {
+      warnings.push('检测到 PO Box 地址，UPS/FedEx 商业件可能拒收');
+    }
+
+    const explicitType = String(order.addressType ?? '').trim().toUpperCase();
+    if (explicitType === 'COMMERCIAL' || explicitType === 'BUSINESS') {
+      return { rdi: 'COMMERCIAL', warnings };
+    }
+    if (explicitType === 'RESIDENTIAL') {
+      return { rdi: 'RESIDENTIAL', warnings };
+    }
+    const company = String(order.recipientCompany ?? '').trim();
+    if (company.length >= 2 || /\b(suite|ste|warehouse|dock|bldg|llc|inc|corp|ltd)\b/i.test(addr1)) {
+      return { rdi: 'COMMERCIAL', warnings };
+    }
+    return { rdi: addr1 ? 'RESIDENTIAL' : 'UNKNOWN', warnings };
+  }
+
+  /**
+   * PRD-405: Public inbound Shippo Tracking Webhook receiver (`track_updated`).
+   * Verifies HMAC-SHA256 or secret token against SHIPPO_WEBHOOK_SECRET, deduplicates by event ID,
+   * updates OutboundOrder.trackingTrace, auto-transitions SHIPPED -> SIGNED on DELIVERED,
+   * and records delivery status in InboundWebhookLog when available.
+   */
+  async handleShippoTrackingWebhook(params: {
+    rawBody: Buffer | string;
+    signatureHeader?: string;
+    tokenHeaderOrQuery?: string;
+    payload: {
+      event?: string;
+      test?: boolean;
+      data?: {
+        tracking_number?: string;
+        carrier?: string;
+        tracking_status?: {
+          object_id?: string;
+          status?: string;
+          status_details?: string;
+          status_date?: string;
+          location?: { city?: string; state?: string; country?: string };
+        };
+      };
+    };
+  }) {
+    const secret = String(process.env.SHIPPO_WEBHOOK_SECRET ?? '').trim();
+    if (!secret) {
+      throw new UnauthorizedException('尚未配置 SHIPPO_WEBHOOK_SECRET，拒绝未验签的 Shippo 回调');
+    }
+
+    const rawBuf = Buffer.isBuffer(params.rawBody)
+      ? params.rawBody
+      : Buffer.from(String(params.rawBody ?? ''), 'utf8');
+
+    const sigRaw = String(params.signatureHeader ?? '').trim().replace(/^sha256=/i, '');
+    const tokenRaw = String(params.tokenHeaderOrQuery ?? '').trim();
+    let verified = false;
+    if (sigRaw) {
+      const expected = createHmac('sha256', secret).update(rawBuf).digest('hex');
+      const a = Buffer.from(expected, 'utf8');
+      const b = Buffer.from(sigRaw, 'utf8');
+      verified = a.length === b.length && timingSafeEqual(a, b);
+    } else if (tokenRaw) {
+      const a = Buffer.from(secret, 'utf8');
+      const b = Buffer.from(tokenRaw, 'utf8');
+      verified = a.length === b.length && timingSafeEqual(a, b);
+    }
+
+    const payload = params.payload ?? {};
+    const bodyHash16 = createHash('sha256').update(rawBuf).digest('hex').slice(0, 16);
+    const trackingStatus = payload.data?.tracking_status;
+    const eventId = String(trackingStatus?.object_id ?? '').trim() || `shippo-sha256-${bodyHash16}`;
+
+    if (!verified) {
+      if ((this.prisma as any).inboundWebhookLog?.create) {
+        await (this.prisma as any).inboundWebhookLog
+          .create({
+            data: {
+              provider: 'SHIPPO',
+              eventType: String(payload.event ?? 'track_updated'),
+              externalEventId: eventId,
+              signatureValid: false,
+              status: 'FAILED',
+              payloadJson: payload as any,
+              errorMessage: 'Shippo webhook signature/token mismatch',
+            },
+          })
+          .catch(() => undefined);
+      }
+      throw new UnauthorizedException('Shippo Webhook 验签失败');
+    }
+
+    if (payload.event && payload.event !== 'track_updated') {
+      return { accepted: true, ignored: true, eventId, event: payload.event };
+    }
+    const trackingCode = String(payload.data?.tracking_number ?? '').trim();
+    if (!trackingCode) {
+      return { accepted: true, ignored: true, eventId, reason: 'missing_tracking_number' };
+    }
+
+    if (this.prisma.operationLog?.findFirst) {
+      const dup = await this.prisma.operationLog.findFirst({
+        where: { entityType: 'SHIPPO_WEBHOOK_EVENT', entityId: eventId, action: 'WEBHOOK_INGESTED' },
+        select: { id: true },
+      });
+      if (dup) return { accepted: true, duplicate: true, eventId, trackingCode };
+    }
+
+    let order = await this.prisma.outboundOrder.findFirst({
+      where: { trackingNo: trackingCode },
+      select: { id: true, orderNo: true, warehouseId: true, customerId: true, status: true, trackingNo: true },
+    });
+    if (!order && this.prisma.orderLabel?.findFirst) {
+      const lb = await this.prisma.orderLabel.findFirst({
+        where: { trackingNo: trackingCode },
+        select: { outboundOrderId: true },
+      });
+      if (lb?.outboundOrderId) {
+        order = await this.prisma.outboundOrder.findUnique({
+          where: { id: lb.outboundOrderId },
+          select: { id: true, orderNo: true, warehouseId: true, customerId: true, status: true, trackingNo: true },
+        });
+      }
+    }
+    if (!order) {
+      return { accepted: true, matched: false, eventId, trackingCode };
+    }
+
+    const shippoStatus = String(trackingStatus?.status ?? 'UNKNOWN').trim().toUpperCase();
+    const loc = [
+      trackingStatus?.location?.city,
+      trackingStatus?.location?.state,
+      trackingStatus?.location?.country,
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const traceText = [
+      `[${trackingStatus?.status_date || new Date().toISOString()}]`,
+      `Shippo:${shippoStatus}`,
+      trackingStatus?.status_details || '',
+      loc ? `(${loc})` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const isAlertStatus = shippoStatus === 'RETURNED' || shippoStatus === 'FAILURE';
+    let transitionedToSigned = false;
+
+    const txOutcome = await this.prisma.$transaction(async (tx) => {
+      const freshOrder = await tx.outboundOrder.findUnique({
+        where: { id: order!.id },
+        select: { id: true, orderNo: true, status: true, warehouseId: true, customerId: true },
+      });
+      if (!freshOrder) return { ignored: false };
+      if (freshOrder.status === 'SIGNED' || freshOrder.status === 'CANCELLED') {
+        return { ignored: true };
+      }
+
+      if (shippoStatus === 'DELIVERED' && freshOrder.status === 'SHIPPED') {
+        assertTransition(freshOrder.status, 'SIGNED', OUTBOUND_TRANSITIONS, '出库单');
+        const updated = await tx.outboundOrder.updateMany({
+          where: { id: freshOrder.id, status: 'SHIPPED' },
+          data: { status: 'SIGNED', trackingTrace: traceText },
+        });
+        transitionedToSigned = updated.count > 0;
+      } else {
+        await tx.outboundOrder.update({
+          where: { id: freshOrder.id },
+          data: { trackingTrace: traceText },
+        });
+      }
+
+      await this.opLog.log(
+        {
+          entityType: 'SHIPPO_WEBHOOK_EVENT',
+          entityId: eventId,
+          action: 'WEBHOOK_INGESTED',
+          afterData: {
+            orderId: freshOrder.id,
+            orderNo: freshOrder.orderNo,
+            trackingCode,
+            shippoStatus,
+            transitionedToSigned,
+            isAlertStatus,
+          },
+          description: `Shippo 轨迹回调 ${freshOrder.orderNo}：${shippoStatus}${transitionedToSigned ? '（已自动签收 SIGNED）' : ''}`,
+        },
+        tx,
+      );
+
+      if (transitionedToSigned) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'ORDER_DELIVERED',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: freshOrder.id,
+            warehouseId: freshOrder.warehouseId,
+            customerId: freshOrder.customerId,
+            payload: {
+              orderNo: freshOrder.orderNo,
+              trackingNo: trackingCode,
+              carrier: payload.data?.carrier ?? null,
+              eventId,
+              deliveredAt: trackingStatus?.status_date || new Date().toISOString(),
+            },
+          },
+          tx,
+        );
+      } else if (isAlertStatus) {
+        await this.integrations.enqueueEvent(
+          {
+            eventType: 'CARRIER_TRACKING_ALERT',
+            entityType: 'OUTBOUND_ORDER',
+            entityId: freshOrder.id,
+            warehouseId: freshOrder.warehouseId,
+            customerId: freshOrder.customerId,
+            payload: {
+              orderNo: freshOrder.orderNo,
+              trackingNo: trackingCode,
+              status: shippoStatus,
+              detail: traceText,
+              eventId,
+            },
+          },
+          tx,
+        );
+      }
+      return { ignored: false };
+    });
+
+    if ((this.prisma as any).inboundWebhookLog?.create) {
+      await (this.prisma as any).inboundWebhookLog
+        .create({
+          data: {
+            provider: 'SHIPPO',
+            eventType: String(payload.event ?? 'track_updated'),
+            externalEventId: eventId,
+            warehouseId: order.warehouseId,
+            customerId: order.customerId,
+            signatureValid: true,
+            status: 'PROCESSED',
+            payloadJson: payload as any,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    return {
+      accepted: true,
+      matched: true,
+      ignored: txOutcome.ignored,
+      eventId,
+      orderId: order.id,
+      orderNo: order.orderNo,
+      trackingCode,
+      shippoStatus,
+      transitionedToSigned,
+      isAlertStatus,
+      trackingTrace: traceText,
+    };
+  }
+
+  /**
+   * PRD-405: Generate a carrier batch handover SCAN Form (EasyPost live `/scan_forms`
+   * or deterministic Sandbox manifest PDF).
+   */
+  async createScanForm(
+    dto: { carrierAccountId?: string; orderIds?: string[]; trackingNos?: string[] },
+    actor?: { sub?: string },
+  ) {
+    const orderIds = Array.isArray(dto?.orderIds) ? dto.orderIds.filter(Boolean) : [];
+    const trackingNos = Array.isArray(dto?.trackingNos) ? dto.trackingNos.filter(Boolean) : [];
+    if (orderIds.length === 0 && trackingNos.length === 0) {
+      throw new BadRequestException('请至少提供 1 个出库单 ID 或跟踪号以生成 SCAN Form');
+    }
+
+    const whScope = scopedWarehouseId();
+    const labels = await this.prisma.orderLabel.findMany({
+      where: {
+        status: 'ACTIVE',
+        ...(whScope ? { warehouseId: whScope } : {}),
+        ...(dto.carrierAccountId ? { carrierAccountId: dto.carrierAccountId } : {}),
+        ...(orderIds.length > 0
+          ? { outboundOrderId: { in: orderIds } }
+          : { trackingNo: { in: trackingNos } }),
+      },
+      select: {
+        id: true,
+        outboundOrderId: true,
+        warehouseId: true,
+        carrierAccountId: true,
+        carrier: true,
+        trackingNo: true,
+        externalShipmentId: true,
+      },
+    });
+    if (labels.length === 0) {
+      throw new NotFoundException('未找到匹配的有效面单记录');
+    }
+    for (const lb of labels) {
+      assertWarehouseAccess(lb.warehouseId);
+    }
+
+    const accountId = dto.carrierAccountId || labels[0].carrierAccountId;
+    const account = accountId
+      ? await this.prisma.carrierAccount.findUnique({ where: { id: accountId } })
+      : null;
+
+    if (account && account.adapterType === 'EASYPOST' && account.encryptedApiToken) {
+      const shipmentIds = labels
+        .map((l) => l.externalShipmentId)
+        .filter((s): s is string => Boolean(s));
+      if (shipmentIds.length === 0) {
+        throw new BadRequestException('所选面单缺少 EasyPost externalShipmentId');
+      }
+      const adapter = this.buildAdapterForAccount(account) as any;
+      if (typeof adapter.createScanForm === 'function') {
+        const form = await adapter.createScanForm(shipmentIds);
+        await this.opLog.log({
+          entityType: 'CARRIER_ACCOUNT',
+          entityId: account.id,
+          action: 'CREATE_SCAN_FORM',
+          afterData: { scanFormId: form.scanFormId, labelCount: labels.length },
+          description: `生成 EasyPost SCAN Form ${form.scanFormId}（含 ${labels.length} 票面单）`,
+          operatorId: actor?.sub,
+        });
+        return { mode: 'LIVE', labelCount: labels.length, ...form };
+      }
+    }
+
+    // Deterministic Sandbox SCAN Form summary
+    const scanFormId = `SF-SB-${createHash('sha256')
+      .update(labels.map((l) => l.trackingNo || l.id).sort().join('|'))
+      .digest('hex')
+      .slice(0, 10)
+      .toUpperCase()}`;
+    return {
+      mode: 'SANDBOX',
+      scanFormId,
+      status: 'created',
+      labelCount: labels.length,
+      trackingCodes: labels.map((l) => l.trackingNo).filter(Boolean),
+      formUrl: null,
+      formBase64: null,
+    };
   }
 }

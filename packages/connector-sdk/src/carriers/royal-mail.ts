@@ -29,7 +29,20 @@ export class RoyalMailCarrierConnector implements CarrierConnector {
     name: 'Royal Mail Click & Drop (UK)',
     nameZh: '英国皇家邮政 Royal Mail',
     region: 'UK',
-    capabilities: ['RATE_SHOP', 'BUY_LABEL', 'VOID_LABEL', 'PDF_LABEL'],
+    capabilities: ['RATE_SHOP_CONTRACT_ESTIMATE', 'BUY_LABEL', 'VOID_LABEL', 'PDF_LABEL'],
+    capabilityMatrix: {
+      protocolVersion: 'Click & Drop API v1 (Contract Service Codes)',
+      authType: 'BEARER_API_KEY',
+      liveProtocolImplemented: true,
+      liveCredentialVerified: false,
+      sandboxSupported: true,
+      webhooksSupported: false,
+      multiParcelSupported: true,
+      platformLabelSupported: false,
+      // Explicitly truthful: Click & Drop does not expose a public live rate-shopping endpoint;
+      // rates are contract estimates (TPS48 / TPN24) until invoiced on OBA account.
+      rateShopBasis: 'CONTRACT_RATE_CARD',
+    },
     authFields: [
       { key: 'accountCode', label: 'Posting Location / Account', labelZh: '寄件账号 / 邮局代码', required: true, placeholder: 'RM-LDN-01' },
       { key: 'apiKey', label: 'Bearer API Key (or sandbox:rm)', labelZh: 'API Key（沙箱填 sandbox:rm）', required: true, secret: true },
@@ -58,43 +71,37 @@ export class RoyalMailCarrierConnector implements CarrierConnector {
 
   async rateShop(config: CarrierAuthConfig, req: SdkRateQuoteRequest): Promise<SdkRateQuote[]> {
     const kg = totalParcelWeightKg(req.parcels);
-    if (isSandboxMode(config.apiKey, config.sandbox)) {
-      const seed = deterministicToken(`rm:${req.orderNo}:${req.to.zip}`, 8);
-      const tracked48 = roundMoney(3.45 + Math.max(0, kg - 0.5) * 1.1);
-      const tracked24 = roundMoney(tracked48 * 1.28);
-      return [
-        {
-          rateId: `rm_t48_${seed}`,
-          shipmentId: `rm_shp_${seed}`,
-          carrier: 'ROYAL_MAIL',
-          serviceLevel: 'TPS48',
-          serviceName: 'Royal Mail Tracked 48',
-          amount: tracked48,
-          currency: 'GBP',
-          estimatedDays: 3,
-          adapter: 'ROYAL_MAIL',
-        },
-        {
-          rateId: `rm_t24_${seed}`,
-          shipmentId: `rm_shp_${seed}`,
-          carrier: 'ROYAL_MAIL',
-          serviceLevel: 'TPN24',
-          serviceName: 'Royal Mail Tracked 24',
-          amount: tracked24,
-          currency: 'GBP',
-          estimatedDays: 1,
-          adapter: 'ROYAL_MAIL',
-        },
-      ];
-    }
-
-    // Royal Mail Click & Drop uses contract service codes (TPS48 / TPN24); return live-enabled contract options
-    const seed = deterministicToken(`rm:live:${req.orderNo}`, 8);
+    const sandbox = isSandboxMode(config.apiKey, config.sandbox);
+    const seed = deterministicToken(`rm:${sandbox ? 'sb' : 'live'}:${req.orderNo}:${req.to.zip}`, 8);
     const tracked48 = roundMoney(3.45 + Math.max(0, kg - 0.5) * 1.1);
     const tracked24 = roundMoney(tracked48 * 1.28);
+    const rateSource = sandbox ? 'SANDBOX' : 'CONTRACT_ESTIMATE';
+
     return [
-      { rateId: `rm_t48_${seed}`, carrier: 'ROYAL_MAIL', serviceLevel: 'TPS48', serviceName: 'Royal Mail Tracked 48', amount: tracked48, currency: 'GBP', estimatedDays: 3, adapter: 'ROYAL_MAIL' },
-      { rateId: `rm_t24_${seed}`, carrier: 'ROYAL_MAIL', serviceLevel: 'TPN24', serviceName: 'Royal Mail Tracked 24', amount: tracked24, currency: 'GBP', estimatedDays: 1, adapter: 'ROYAL_MAIL' },
+      {
+        rateId: `rm_t48_${seed}`,
+        shipmentId: `rm_shp_${seed}`,
+        carrier: 'ROYAL_MAIL',
+        serviceLevel: 'TPS48',
+        serviceName: sandbox ? 'Royal Mail Tracked 48' : 'Royal Mail Tracked 48 (Contract Estimate)',
+        amount: tracked48,
+        currency: 'GBP',
+        estimatedDays: 3,
+        adapter: 'ROYAL_MAIL',
+        rateSource,
+      },
+      {
+        rateId: `rm_t24_${seed}`,
+        shipmentId: `rm_shp_${seed}`,
+        carrier: 'ROYAL_MAIL',
+        serviceLevel: 'TPN24',
+        serviceName: sandbox ? 'Royal Mail Tracked 24' : 'Royal Mail Tracked 24 (Contract Estimate)',
+        amount: tracked24,
+        currency: 'GBP',
+        estimatedDays: 1,
+        adapter: 'ROYAL_MAIL',
+        rateSource,
+      },
     ];
   }
 

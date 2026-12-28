@@ -151,4 +151,13 @@ export class CarriersController {
   ) {
     return ok(await this.svc.replayEasyPostTrackingWebhook(body as any, req.user));
   }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR')
+  @Post('scan-forms')
+  async createScanForm(
+    @Body() body: { carrierAccountId?: string; orderIds?: string[]; trackingNos?: string[] },
+    @Req() req: { user: Actor },
+  ) {
+    return ok(await this.svc.createScanForm(body, req.user));
+  }
 }

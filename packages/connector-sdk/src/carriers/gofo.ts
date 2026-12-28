@@ -30,6 +30,17 @@ export class GoFoCarrierConnector implements CarrierConnector {
     nameZh: 'GoFo Express 美国区域尾程',
     region: 'US',
     capabilities: ['RATE_SHOP', 'BUY_LABEL', 'VOID_LABEL', 'PDF_LABEL', 'ZPL_LABEL'],
+    capabilityMatrix: {
+      protocolVersion: 'GoFo Express REST v1',
+      authType: 'HEADER_API_KEY',
+      liveProtocolImplemented: true,
+      liveCredentialVerified: false,
+      sandboxSupported: true,
+      webhooksSupported: false,
+      multiParcelSupported: true,
+      platformLabelSupported: false,
+      rateShopBasis: 'LIVE_API',
+    },
     authFields: [
       { key: 'accountCode', label: 'Account Code', labelZh: '账号编码', required: true, placeholder: 'GOFO-US-01' },
       { key: 'apiKey', label: 'API Key (or sandbox:gofo)', labelZh: 'API Key（沙箱填 sandbox:gofo）', required: true, secret: true },

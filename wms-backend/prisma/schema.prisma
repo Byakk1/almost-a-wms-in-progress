@@ -1641,6 +1641,31 @@ model ChannelSkuMapping {
   @@index([productId])
 }
 
+// ─── PRD-405: Inbound Webhook Dead-Letter Queue (DLQ) ───────────────────
+
+model InboundWebhookLog {
+  id              String   @id @default(cuid())
+  provider        String // SHOPIFY | WOOCOMMERCE | TIKTOK_SHOP | TEMU | EASYPOST | SHIPPO
+  eventType       String
+  externalEventId String?
+  appId           String?
+  warehouseId     String?
+  customerId      String?
+  signatureValid  Boolean  @default(true)
+  status          String   @default("RECEIVED") // RECEIVED | PROCESSED | FAILED | REPLAYED
+  payloadJson     Json
+  headersJson     Json?
+  errorMessage    String?
+  attempts        Int      @default(1)
+  lastAttemptAt   DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([provider, status, createdAt])
+  @@index([externalEventId])
+  @@index([warehouseId, status])
+}
+
 // ─── P1-1: Value-Added Service (VAS) Work Order Engine ──────────────────
 
 model VasWorkOrder {

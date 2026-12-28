@@ -4,11 +4,12 @@ import { BillsModule } from '../bills/bills.module';
 import { EvidenceModule } from '../evidence/evidence.module';
 import { CarriersController } from './carriers.controller';
 import { EasyPostWebhookController } from './easypost-webhook.controller';
+import { ShippoWebhookController } from './shippo-webhook.controller';
 import { CarriersService } from './carriers.service';
 
 @Module({
   imports: [IntegrationsModule, BillsModule, EvidenceModule],
-  controllers: [CarriersController, EasyPostWebhookController],
+  controllers: [CarriersController, EasyPostWebhookController, ShippoWebhookController],
   providers: [CarriersService],
   exports: [CarriersService],
 })

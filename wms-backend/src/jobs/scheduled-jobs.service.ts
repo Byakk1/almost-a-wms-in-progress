@@ -14,6 +14,8 @@ export const REGISTERED_JOBS = [
   'webhook.deliver',
   'shopify.pull',
   'shopify.inventory.push',
+  'channel.pull',
+  'channel.inventory.push',
   'storage.snapshot',
   'storage.snapshot.audit',
   'location.reservation.expire',
@@ -90,6 +92,18 @@ export class ScheduledJobsService implements OnModuleInit {
     await this.lock.runWithLock('shopify.inventory.push', 300, () =>
       this.erpConnectors.pushAllActiveShopifyInventory(true),
     );
+  }
+
+  @Cron('*/5 * * * *')
+  async tickChannelPull() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('channel.pull');
+  }
+
+  @Cron('*/5 * * * *')
+  async tickChannelInventoryPush() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('channel.inventory.push');
   }
 
   @Cron('5 0 * * *')
@@ -241,6 +255,14 @@ export class ScheduledJobsService implements OnModuleInit {
       case 'shopify.inventory.push':
         return this.lock.runWithLock('shopify.inventory.push', 180, () =>
           this.erpConnectors.pushAllActiveShopifyInventory(Boolean(opts?.fullSync)),
+        );
+      case 'channel.pull':
+        return this.lock.runWithLock('channel.pull', 240, () =>
+          this.erpConnectors.pullAllActiveChannelApps(),
+        );
+      case 'channel.inventory.push':
+        return this.lock.runWithLock('channel.inventory.push', 240, () =>
+          this.erpConnectors.pushAllActiveChannelInventory(Boolean(opts?.fullSync)),
         );
       case 'storage.snapshot':
         if (this.systemModules && !(await this.systemModules.isModuleEnabled('billing'))) {

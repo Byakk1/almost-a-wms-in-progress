@@ -4,6 +4,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -40,6 +41,7 @@ import {
   UpdateErpAppDto,
 } from './dto/erp-connectors.dto';
 import { ShopifyFulfillmentService } from './shopify-fulfillment.service';
+import { InboundWebhookLogService } from './inbound-webhook-log.service';
 import { createDefaultConnectorRegistry } from '../connector-sdk';
 
 const SHOPIFY_API_VERSION = '2025-01';
@@ -109,6 +111,7 @@ export class ErpConnectorsService {
     private readonly outboundOrders: OutboundOrdersService,
     private readonly integrations: IntegrationsService,
     private readonly shopifyFulfillment: ShopifyFulfillmentService,
+    @Optional() private readonly inboundWebhookLog?: InboundWebhookLogService,
   ) {}
 
   private formatApp(row: any) {
@@ -1713,7 +1716,12 @@ export class ErpConnectorsService {
     order: {
       externalOrderId: string;
       orderRef: string;
+      platformChannel?: string;
       currency?: string;
+      shipByDeadlineAt?: string | null;
+      carrier?: string | null;
+      trackingNo?: string | null;
+      platformLabelPdfBase64?: string | null;
       recipient: {
         name: string;
         phone?: string;
@@ -1766,6 +1774,48 @@ export class ErpConnectorsService {
       },
       { sub: `${channelId.toLowerCase()}:${app.shopDomainOrAppId}` },
     );
+
+    // PRD-405: Persist platformChannel, shipByDeadlineAt, carrier/trackingNo & auto-attach PLATFORM_PROVIDED PDF label when present
+    const createdOrderId = (res as any)?.orderId as string | undefined;
+    if (createdOrderId && !(res as any)?.duplicate) {
+      if (
+        (order.platformChannel || order.shipByDeadlineAt || order.carrier || order.trackingNo) &&
+        this.prisma.outboundOrder?.update
+      ) {
+        await this.prisma.outboundOrder
+          .update({
+            where: { id: createdOrderId },
+            data: {
+              ...(order.platformChannel ? { platformChannel: order.platformChannel } : {}),
+              ...(order.shipByDeadlineAt ? { shipByDeadlineAt: new Date(order.shipByDeadlineAt) } : {}),
+              ...(order.carrier ? { carrier: order.carrier } : {}),
+              ...(order.trackingNo ? { trackingNo: order.trackingNo } : {}),
+            },
+          })
+          .catch(() => undefined);
+      }
+      if (order.platformLabelPdfBase64 && this.prisma.orderLabel?.create) {
+        const cleanB64 = sanitizeBase64Payload(order.platformLabelPdfBase64);
+        if (cleanB64 && approxBase64Bytes(cleanB64) <= MAX_LABEL_BYTES) {
+          await this.prisma.orderLabel
+            .create({
+              data: {
+                outboundOrderId: createdOrderId,
+                warehouseId: app.defaultWarehouseId,
+                source: 'PLATFORM_PROVIDED',
+                format: 'PDF',
+                fileName: `${(res as any)?.orderNo ?? extId}-platform-label.pdf`,
+                contentBase64: cleanB64,
+                carrier: order.carrier ?? null,
+                trackingNo: order.trackingNo ?? null,
+                status: 'ACTIVE',
+                uploadedBy: `${channelId.toLowerCase()}:auto-attach`,
+              },
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
 
     return { skipped: false, externalOrderId: extId, ...res };
   }
@@ -1936,6 +1986,8 @@ export class ErpConnectorsService {
     topic?: string;
     rawBody: Buffer | string;
     payload: any;
+    skipSignature?: boolean;
+    existingLogId?: string;
   }) {
     const rawSource = String(params.sourceUrl ?? '').trim();
     const domain = rawSource ? this.normalizeDomain(rawSource) : '';
@@ -1962,21 +2014,36 @@ export class ErpConnectorsService {
     if (!app) {
       throw new NotFoundException(`未找到已启用的 WooCommerce 店铺连接器：${domain}`);
     }
-    if (!app.webhookSecretEncrypted) {
-      throw new UnauthorizedException('该 WooCommerce 店铺尚未配置 webhookSecret，拒绝未经验签的回调');
-    }
+    if (!params.skipSignature) {
+      if (!app.webhookSecretEncrypted) {
+        throw new UnauthorizedException('该 WooCommerce 店铺尚未配置 webhookSecret，拒绝未经验签的回调');
+      }
 
-    const connector = this.sdkRegistry.getChannel('WOOCOMMERCE');
-    const secret = decryptSecret(app.webhookSecretEncrypted);
-    const sig = String(params.signatureHeader ?? '').trim();
-    const verification = connector?.verifyWebhook
-      ? connector.verifyWebhook(params.rawBody, sig, secret)
-      : { valid: false, reason: 'WooCommerce connector unavailable' };
+      const connector = this.sdkRegistry.getChannel('WOOCOMMERCE');
+      const secret = decryptSecret(app.webhookSecretEncrypted);
+      const sig = String(params.signatureHeader ?? '').trim();
+      const verification = connector?.verifyWebhook
+        ? connector.verifyWebhook(params.rawBody, sig, secret)
+        : { valid: false, reason: 'WooCommerce connector unavailable' };
 
-    if (!verification.valid) {
-      throw new UnauthorizedException(
-        `WooCommerce Webhook HMAC-SHA256 验签失败：${verification.reason ?? 'signature mismatch'}`,
-      );
+      if (!verification.valid) {
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'WOOCOMMERCE',
+          eventType: params.topic || 'order.updated',
+          externalEventId: params.deliveryId ?? null,
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: false,
+          status: 'FAILED',
+          payload: params.payload,
+          headers: { 'x-wc-webhook-source': domain, 'x-wc-webhook-topic': params.topic },
+          errorMessage: verification.reason ?? 'signature mismatch',
+        });
+        throw new UnauthorizedException(
+          `WooCommerce Webhook HMAC-SHA256 验签失败：${verification.reason ?? 'signature mismatch'}`,
+        );
+      }
     }
 
     // Handle WooCommerce webhook activation ping (no order id / line_items)
@@ -2000,9 +2067,27 @@ export class ErpConnectorsService {
       };
     }
 
+    const logId =
+      params.existingLogId ??
+      (
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'WOOCOMMERCE',
+          eventType: params.topic || 'order.updated',
+          externalEventId: params.deliveryId || String(p.id ?? ''),
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: true,
+          payload: p,
+          headers: { 'x-wc-webhook-source': domain, 'x-wc-webhook-topic': params.topic },
+        })
+      )?.id ??
+      null;
+
     const canonical = {
       externalOrderId: String(p.id ?? '').trim(),
       orderRef: `WOO-${p.number ?? p.id}`,
+      platformChannel: 'WOOCOMMERCE',
       currency: String(p.currency ?? 'USD'),
       recipient: {
         name:
@@ -2028,29 +2113,360 @@ export class ErpConnectorsService {
         : [],
     };
 
-    const ingested = await this.ingestCanonicalChannelOrder(
-      app,
-      'WOOCOMMERCE',
-      canonical,
-      params.deliveryId ? `WEBHOOK:${params.deliveryId}` : 'WEBHOOK',
-    );
-    // Do NOT advance lastOrderSyncAt or clear lastError on single-order webhooks:
-    // keep the incremental polling cursor intact so failed batch orders are never skipped.
-    await this.opLog.log({
-      entityType: 'ERP_INTEGRATION_APP',
-      entityId: app.id,
-      action: 'WOOCOMMERCE_WEBHOOK_ORDER',
-      afterData: {
-        shopDomain: domain,
-        deliveryId: params.deliveryId ?? null,
-        externalOrderId: canonical.externalOrderId,
-        duplicate: Boolean((ingested as any).duplicate),
-        skipped: Boolean((ingested as any).skipped),
-      },
-      description: `接收 WooCommerce Webhook 订单回调（${domain}，单号 ${canonical.orderRef}）`,
-    });
+    try {
+      const ingested = await this.ingestCanonicalChannelOrder(
+        app,
+        'WOOCOMMERCE',
+        canonical,
+        params.deliveryId ? `WEBHOOK:${params.deliveryId}` : 'WEBHOOK',
+      );
+      await this.inboundWebhookLog?.markProcessed(logId, Boolean(params.existingLogId));
+      // Do NOT advance lastOrderSyncAt or clear lastError on single-order webhooks:
+      // keep the incremental polling cursor intact so failed batch orders are never skipped.
+      await this.opLog.log({
+        entityType: 'ERP_INTEGRATION_APP',
+        entityId: app.id,
+        action: 'WOOCOMMERCE_WEBHOOK_ORDER',
+        afterData: {
+          shopDomain: domain,
+          deliveryId: params.deliveryId ?? null,
+          externalOrderId: canonical.externalOrderId,
+          duplicate: Boolean((ingested as any).duplicate),
+          skipped: Boolean((ingested as any).skipped),
+          dlqLogId: logId,
+        },
+        description: `接收 WooCommerce Webhook 订单回调（${domain}，单号 ${canonical.orderRef}）`,
+      });
 
-    return { accepted: true, shopDomain: domain, deliveryId: params.deliveryId ?? null, ...ingested };
+      return { accepted: true, shopDomain: domain, deliveryId: params.deliveryId ?? null, dlqLogId: logId, ...ingested };
+    } catch (err) {
+      await this.inboundWebhookLog?.markFailed(logId, err);
+      throw err;
+    }
+  }
+
+  /**
+   * PRD-405: Public inbound TikTok Shop Webhook handler with HMAC-SHA256 verification & DLQ logging.
+   */
+  async handleTikTokShopWebhook(params: {
+    shopIdOrCipher?: string;
+    signatureHeader?: string;
+    eventId?: string;
+    rawBody: Buffer | string;
+    payload: any;
+    skipSignature?: boolean;
+    existingLogId?: string;
+  }) {
+    const shopRef = String(params.shopIdOrCipher ?? '').trim();
+    if (!shopRef) {
+      throw new UnauthorizedException('缺少 TikTok Shop 店铺标识 (x-tts-shop-id / shop_id)');
+    }
+
+    const app = await this.prisma.erpIntegrationApp.findFirst({
+      where: {
+        platform: 'TIKTOK_SHOP',
+        status: 'ACTIVE',
+        OR: [
+          { shopDomainOrAppId: { equals: shopRef, mode: 'insensitive' as const } },
+          { shopDomainOrAppId: { endsWith: `:${shopRef}`, mode: 'insensitive' as const } },
+        ],
+      },
+    });
+    if (!app) {
+      throw new NotFoundException(`未找到已启用的 TikTok Shop 连接器：${shopRef}`);
+    }
+
+    const eventType = String(params.payload?.type ?? params.payload?.event_type ?? 'ORDER_STATUS_CHANGE');
+    if (!params.skipSignature) {
+      if (!app.webhookSecretEncrypted) {
+        throw new UnauthorizedException('该 TikTok Shop 店铺尚未配置 webhookSecret，拒绝未经验签的回调');
+      }
+      const connector = this.sdkRegistry.getChannel('TIKTOK_SHOP');
+      const secret = decryptSecret(app.webhookSecretEncrypted);
+      const verification = connector?.verifyWebhook
+        ? connector.verifyWebhook(params.rawBody, String(params.signatureHeader ?? '').trim(), secret)
+        : { valid: false, reason: 'TikTok connector unavailable' };
+      if (!verification.valid) {
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'TIKTOK_SHOP',
+          eventType,
+          externalEventId: params.eventId ?? null,
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: false,
+          status: 'FAILED',
+          payload: params.payload,
+          headers: { 'x-tts-shop-id': shopRef },
+          errorMessage: verification.reason ?? 'HMAC mismatch',
+        });
+        throw new UnauthorizedException(
+          `TikTok Shop Webhook HMAC-SHA256 验签失败：${verification.reason ?? 'signature mismatch'}`,
+        );
+      }
+    }
+
+    const d = params.payload?.data ?? params.payload ?? {};
+    const extOrderId = String(d.order_id ?? d.id ?? '').trim();
+    const logId =
+      params.existingLogId ??
+      (
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'TIKTOK_SHOP',
+          eventType,
+          externalEventId: params.eventId || extOrderId || null,
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: true,
+          payload: params.payload,
+          headers: { 'x-tts-shop-id': shopRef },
+        })
+      )?.id ??
+      null;
+
+    if (!extOrderId) {
+      await this.inboundWebhookLog?.markProcessed(logId, Boolean(params.existingLogId));
+      return { accepted: true, skipped: true, reason: 'no_order_id_event', dlqLogId: logId };
+    }
+
+    const canonical = {
+      externalOrderId: extOrderId,
+      orderRef: `TTS-${extOrderId}`,
+      platformChannel: 'TIKTOK_SEMI',
+      currency: String(d.payment?.currency ?? d.currency ?? 'USD'),
+      shipByDeadlineAt: d.rts_sla_time ? new Date(Number(d.rts_sla_time) * 1000).toISOString() : null,
+      carrier: d.shipping_provider ?? null,
+      trackingNo: d.tracking_number ?? null,
+      platformLabelPdfBase64: d.platform_label_pdf_base64 ?? null,
+      recipient: {
+        name: String(d.recipient_address?.name ?? 'TikTok Buyer'),
+        phone: d.recipient_address?.phone_number ?? undefined,
+        address1: String(d.recipient_address?.address_line1 ?? 'N/A'),
+        address2: d.recipient_address?.address_line2 ?? undefined,
+        city: String(d.recipient_address?.city ?? d.recipient_address?.district_info?.[2]?.address_name ?? ''),
+        province: String(d.recipient_address?.state ?? d.recipient_address?.district_info?.[1]?.address_name ?? ''),
+        zip: String(d.recipient_address?.postal_code ?? ''),
+        country: String(d.recipient_address?.region_code ?? 'US'),
+      },
+      lines: Array.isArray(d.line_items)
+        ? d.line_items.map((it: any) => ({
+            channelSku: String(it.seller_sku ?? it.sku_id ?? '').trim(),
+            title: String(it.product_name ?? 'Item'),
+            quantity: Number(it.quantity ?? 1),
+            unitPrice: it.sale_price != null ? Number(it.sale_price) : undefined,
+          }))
+        : [],
+    };
+
+    try {
+      const ingested = await this.ingestCanonicalChannelOrder(
+        app,
+        'TIKTOK_SHOP',
+        canonical,
+        params.eventId ? `WEBHOOK:${params.eventId}` : 'WEBHOOK',
+      );
+      await this.inboundWebhookLog?.markProcessed(logId, Boolean(params.existingLogId));
+      return { accepted: true, provider: 'TIKTOK_SHOP', dlqLogId: logId, ...ingested };
+    } catch (err) {
+      await this.inboundWebhookLog?.markFailed(logId, err);
+      throw err;
+    }
+  }
+
+  /**
+   * PRD-405: Public inbound Temu Semi-Managed Webhook handler with HMAC verification & DLQ logging.
+   */
+  async handleTemuWebhook(params: {
+    appKeyOrMallId?: string;
+    signatureHeader?: string;
+    eventId?: string;
+    rawBody: Buffer | string;
+    payload: any;
+    skipSignature?: boolean;
+    existingLogId?: string;
+  }) {
+    const appRef = String(params.appKeyOrMallId ?? '').trim();
+    if (!appRef) {
+      throw new UnauthorizedException('缺少 Temu 应用/店铺标识 (x-temu-app-key / mall_id)');
+    }
+
+    const app = await this.prisma.erpIntegrationApp.findFirst({
+      where: {
+        platform: { in: ['TEMU', 'TEMU_SEMI'] },
+        status: 'ACTIVE',
+        shopDomainOrAppId: { equals: appRef, mode: 'insensitive' as const },
+      },
+    });
+    if (!app) {
+      throw new NotFoundException(`未找到已启用的 Temu 连接器：${appRef}`);
+    }
+
+    const eventType = String(params.payload?.type ?? params.payload?.eventType ?? 'ORDER_PENDING_SHIPMENT');
+    if (!params.skipSignature) {
+      if (!app.webhookSecretEncrypted) {
+        throw new UnauthorizedException('该 Temu 连接器尚未配置 webhookSecret，拒绝未经验签的回调');
+      }
+      const connector = this.sdkRegistry.getChannel('TEMU');
+      const secret = decryptSecret(app.webhookSecretEncrypted);
+      const verification = connector?.verifyWebhook
+        ? connector.verifyWebhook(params.rawBody, String(params.signatureHeader ?? '').trim(), secret)
+        : { valid: false, reason: 'Temu connector unavailable' };
+      if (!verification.valid) {
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'TEMU',
+          eventType,
+          externalEventId: params.eventId ?? null,
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: false,
+          status: 'FAILED',
+          payload: params.payload,
+          headers: { 'x-temu-app-key': appRef },
+          errorMessage: verification.reason ?? 'HMAC mismatch',
+        });
+        throw new UnauthorizedException(
+          `Temu Webhook 验签失败：${verification.reason ?? 'signature mismatch'}`,
+        );
+      }
+    }
+
+    const po = params.payload?.parentOrderMap ?? params.payload?.data ?? params.payload ?? {};
+    const orderList = params.payload?.orderList ?? po?.orderList ?? [];
+    const extOrderId = String(po.parentOrderSn ?? po.orderSn ?? '').trim();
+    const logId =
+      params.existingLogId ??
+      (
+        await this.inboundWebhookLog?.recordReceived({
+          provider: 'TEMU',
+          eventType,
+          externalEventId: params.eventId || extOrderId || null,
+          appId: app.id,
+          warehouseId: app.defaultWarehouseId,
+          customerId: app.customerId,
+          signatureValid: true,
+          payload: params.payload,
+          headers: { 'x-temu-app-key': appRef },
+        })
+      )?.id ??
+      null;
+
+    if (!extOrderId) {
+      await this.inboundWebhookLog?.markProcessed(logId, Boolean(params.existingLogId));
+      return { accepted: true, skipped: true, reason: 'no_parent_order_sn', dlqLogId: logId };
+    }
+
+    const canonical = {
+      externalOrderId: extOrderId,
+      orderRef: extOrderId,
+      platformChannel: 'TEMU_SEMI',
+      currency: String(po.currency ?? 'USD'),
+      shipByDeadlineAt: po.expectShipLatestTime
+        ? new Date(Number(po.expectShipLatestTime) * 1000).toISOString()
+        : null,
+      carrier: po.carrierName ?? null,
+      trackingNo: po.trackingNumber ?? null,
+      platformLabelPdfBase64: po.platformLabelPdfBase64 ?? null,
+      recipient: {
+        name: String(po.receiptName ?? 'Temu Buyer'),
+        phone: po.mobile ?? undefined,
+        address1: String(po.addressLine1 ?? 'N/A'),
+        address2: po.addressLine2 ?? undefined,
+        city: String(po.regionName3 ?? ''),
+        province: String(po.regionName2 ?? ''),
+        zip: String(po.postCode ?? ''),
+        country: String(po.regionCode1 ?? 'US'),
+      },
+      lines: Array.isArray(orderList)
+        ? orderList.map((ol: any) => ({
+            channelSku: String(ol.extCode ?? ol.skuId ?? '').trim(),
+            title: String(ol.goodsName ?? 'Item'),
+            quantity: Number(ol.quantity ?? 1),
+          }))
+        : [],
+    };
+
+    try {
+      const ingested = await this.ingestCanonicalChannelOrder(
+        app,
+        'TEMU',
+        canonical,
+        params.eventId ? `WEBHOOK:${params.eventId}` : 'WEBHOOK',
+      );
+      await this.inboundWebhookLog?.markProcessed(logId, Boolean(params.existingLogId));
+      return { accepted: true, provider: 'TEMU', dlqLogId: logId, ...ingested };
+    } catch (err) {
+      await this.inboundWebhookLog?.markFailed(logId, err);
+      throw err;
+    }
+  }
+
+  async listInboundWebhookLogs(query?: {
+    provider?: string;
+    status?: string;
+    warehouseId?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    if (!this.inboundWebhookLog) {
+      return { data: [], pagination: { page: 1, pageSize: 50, total: 0 } };
+    }
+    return this.inboundWebhookLog.listLogs(query);
+  }
+
+  async replayInboundWebhookLog(id: string, actor?: { sub?: string }) {
+    if (!this.inboundWebhookLog) {
+      throw new BadRequestException('InboundWebhookLog DLQ 服务未启用');
+    }
+    const row = await this.inboundWebhookLog.findByIdScoped(id);
+    await this.inboundWebhookLog.incrementAttempt(row.id);
+    const headers = (row.headersJson ?? {}) as Record<string, string>;
+    const payload = (row.payloadJson ?? {}) as Record<string, any>;
+    const rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
+
+    let result: any;
+    if (row.provider === 'WOOCOMMERCE') {
+      result = await this.handleWooCommerceOrderWebhook({
+        sourceUrl: headers['x-wc-webhook-source'] || (row.appId ? (await this.prisma.erpIntegrationApp.findUnique({ where: { id: row.appId }, select: { shopDomainOrAppId: true } }))?.shopDomainOrAppId : undefined),
+        topic: row.eventType,
+        deliveryId: row.externalEventId ?? undefined,
+        rawBody,
+        payload,
+        skipSignature: true,
+        existingLogId: row.id,
+      });
+    } else if (row.provider === 'TIKTOK_SHOP') {
+      result = await this.handleTikTokShopWebhook({
+        shopIdOrCipher: headers['x-tts-shop-id'] || (row.appId ? (await this.prisma.erpIntegrationApp.findUnique({ where: { id: row.appId }, select: { shopDomainOrAppId: true } }))?.shopDomainOrAppId : undefined),
+        eventId: row.externalEventId ?? undefined,
+        rawBody,
+        payload,
+        skipSignature: true,
+        existingLogId: row.id,
+      });
+    } else if (row.provider === 'TEMU') {
+      result = await this.handleTemuWebhook({
+        appKeyOrMallId: headers['x-temu-app-key'] || (row.appId ? (await this.prisma.erpIntegrationApp.findUnique({ where: { id: row.appId }, select: { shopDomainOrAppId: true } }))?.shopDomainOrAppId : undefined),
+        eventId: row.externalEventId ?? undefined,
+        rawBody,
+        payload,
+        skipSignature: true,
+        existingLogId: row.id,
+      });
+    } else {
+      throw new BadRequestException(`暂不支持自动重放 ${row.provider} 入站回调`);
+    }
+
+    await this.opLog.log({
+      entityType: 'INBOUND_WEBHOOK_LOG',
+      entityId: row.id,
+      action: 'INBOUND_WEBHOOK_REPLAYED',
+      afterData: { provider: row.provider, eventType: row.eventType, result },
+      description: `人工重放入站 Webhook 死信成功（${row.provider} / ${row.id}）`,
+      operatorId: actor?.sub,
+    });
+    return { replayed: true, id: row.id, provider: row.provider, result };
   }
 
   /**
@@ -2209,6 +2625,75 @@ export class ErpConnectorsService {
         const res = await this.pushShopifyInventory(app.id, {
           fullSync,
           actor: { sub: 'cron:shopify.inventory.push' },
+        });
+        if ((res as { skipped?: boolean }).skipped) skipped += 1;
+        else succeeded += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    return { totalApps: apps.length, fullSync, succeeded, skipped, failed };
+  }
+
+  /**
+   * PRD-405: Generalized scheduled channel order pull across all active channel connectors
+   * (SHOPIFY, WOOCOMMERCE, AMAZON_SP_API, TIKTOK_SHOP, TEMU, TEMU_SEMI).
+   */
+  async pullAllActiveChannelApps() {
+    const supportedPlatforms = ['SHOPIFY', 'WOOCOMMERCE', 'AMAZON_SP_API', 'TIKTOK_SHOP', 'TEMU', 'TEMU_SEMI'];
+    const apps = await this.prisma.erpIntegrationApp.findMany({
+      where: {
+        platform: { in: supportedPlatforms },
+        status: 'ACTIVE',
+        syncOrdersEnabled: true,
+        encryptedCredentials: { not: null },
+      },
+      select: { id: true, platform: true, shopDomainOrAppId: true },
+    });
+    let succeeded = 0;
+    let failed = 0;
+    const perPlatform: Record<string, { succeeded: number; failed: number }> = {};
+    for (const app of apps) {
+      const bucket = perPlatform[app.platform] ?? { succeeded: 0, failed: 0 };
+      try {
+        if (app.platform === 'SHOPIFY') {
+          await this.pullShopifyOrders(app.id, { sub: 'cron:channel.pull' });
+        } else {
+          await this.syncSdkChannelOrders(app.id, { sub: 'cron:channel.pull' }, { persist: true });
+        }
+        succeeded += 1;
+        bucket.succeeded += 1;
+      } catch {
+        failed += 1;
+        bucket.failed += 1;
+      }
+      perPlatform[app.platform] = bucket;
+    }
+    return { totalApps: apps.length, succeeded, failed, perPlatform };
+  }
+
+  /**
+   * PRD-405: Generalized scheduled channel inventory push across all active channel connectors.
+   */
+  async pushAllActiveChannelInventory(fullSync = false) {
+    const supportedPlatforms = ['SHOPIFY', 'WOOCOMMERCE', 'AMAZON_SP_API', 'TIKTOK_SHOP', 'TEMU', 'TEMU_SEMI'];
+    const apps = await this.prisma.erpIntegrationApp.findMany({
+      where: {
+        platform: { in: supportedPlatforms },
+        status: 'ACTIVE',
+        syncStockEnabled: true,
+        encryptedCredentials: { not: null },
+      },
+      select: { id: true, platform: true, shopDomainOrAppId: true },
+    });
+    let succeeded = 0;
+    let skipped = 0;
+    let failed = 0;
+    for (const app of apps) {
+      try {
+        const res = await this.pushInventoryForApp(app.id, {
+          fullSync,
+          actor: { sub: 'cron:channel.inventory.push' },
         });
         if ((res as { skipped?: boolean }).skipped) skipped += 1;
         else succeeded += 1;

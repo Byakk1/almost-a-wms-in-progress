@@ -609,13 +609,63 @@ export class EasyPostCarrierAdapter implements CarrierAdapterV2 {
     req: RateShopRequest,
     labelFormat?: CarrierLabelFormat,
   ): Promise<Record<string, unknown>> {
-    const primary = req.parcels[0] ?? { weightKg: 1, lengthCm: 20, widthCm: 15, heightCm: 10 };
-    const totalKg = sumParcelWeightKg(req.parcels);
-    const weightOz = round2(totalKg * 35.27396);
     const cmToIn = (cm: number) => round2(Math.max(1, cm) / 2.54);
     const isIntl =
       req.from.country.trim().toUpperCase() !== req.to.country.trim().toUpperCase();
     const externalAcc = req.externalAccountId || this.defaultExternalAccountId;
+
+    const customsInfo =
+      isIntl && req.customsItems && req.customsItems.length > 0
+        ? {
+            contents_type: 'merchandise',
+            customs_certify: true,
+            customs_signer: req.from.name || 'Warehouse Manager',
+            non_delivery_option: 'return',
+            customs_items: req.customsItems.map((it) => ({
+              description: it.description.slice(0, 100),
+              quantity: Math.max(1, Math.round(it.quantity)),
+              weight: round2(Math.max(0.01, it.unitWeightKg) * 35.27396),
+              value: round2(Math.max(0.01, it.unitValue) * Math.max(1, Math.round(it.quantity))),
+              hs_tariff_number: it.hsCode || undefined,
+              origin_country: (it.originCountry || 'CN').toUpperCase(),
+              currency: (it.currency || 'USD').toUpperCase(),
+            })),
+          }
+        : undefined;
+
+    // PRD-405: Multi-Parcel Shipment (MPS) uses EasyPost Orders API (`POST /orders`)
+    // instead of collapsing multiple boxes into parcels[0].
+    if (req.parcels.length > 1) {
+      const orderPayload: Record<string, unknown> = {
+        from_address: this.toEasyPostAddress(req.from),
+        to_address: this.toEasyPostAddress(req.to),
+        reference: req.orderNo,
+        shipments: req.parcels.map((p, idx) => ({
+          parcel: {
+            length: cmToIn(p.lengthCm),
+            width: cmToIn(p.widthCm),
+            height: cmToIn(p.heightCm),
+            weight: Math.max(0.1, round2(Math.max(0.05, p.weightKg) * 35.27396)),
+          },
+          reference: p.reference || `${req.orderNo}-P${idx + 1}`,
+          options: {
+            label_format: labelFormat === 'PDF' ? 'PDF' : 'ZPL',
+            label_size: '4x6',
+          },
+          ...(customsInfo ? { customs_info: customsInfo } : {}),
+        })),
+        ...(externalAcc ? { carrier_accounts: [{ id: externalAcc }] } : {}),
+      };
+      return fetchJsonWithTimeout(`${this.baseUrl}/orders`, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ order: orderPayload }),
+      });
+    }
+
+    const primary = req.parcels[0] ?? { weightKg: 1, lengthCm: 20, widthCm: 15, heightCm: 10 };
+    const totalKg = sumParcelWeightKg(req.parcels);
+    const weightOz = round2(totalKg * 35.27396);
 
     const shipmentPayload: Record<string, unknown> = {
       from_address: this.toEasyPostAddress(req.from),
@@ -632,31 +682,42 @@ export class EasyPostCarrierAdapter implements CarrierAdapterV2 {
         label_size: '4x6',
       },
       ...(externalAcc ? { carrier_accounts: [{ id: externalAcc }] } : {}),
+      ...(customsInfo ? { customs_info: customsInfo } : {}),
     };
-
-    if (isIntl && req.customsItems && req.customsItems.length > 0) {
-      shipmentPayload.customs_info = {
-        contents_type: 'merchandise',
-        customs_certify: true,
-        customs_signer: req.from.name || 'Warehouse Manager',
-        non_delivery_option: 'return',
-        customs_items: req.customsItems.map((it) => ({
-          description: it.description.slice(0, 100),
-          quantity: Math.max(1, Math.round(it.quantity)),
-          weight: round2(Math.max(0.01, it.unitWeightKg) * 35.27396),
-          value: round2(Math.max(0.01, it.unitValue) * Math.max(1, Math.round(it.quantity))),
-          hs_tariff_number: it.hsCode || undefined,
-          origin_country: (it.originCountry || 'CN').toUpperCase(),
-          currency: (it.currency || 'USD').toUpperCase(),
-        })),
-      };
-    }
 
     return fetchJsonWithTimeout(`${this.baseUrl}/shipments`, {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify({ shipment: shipmentPayload }),
     });
+  }
+
+  /**
+   * PRD-405: Generate an EasyPost USPS/carrier SCAN Form batch manifest (`POST /scan_forms`).
+   */
+  async createScanForm(externalShipmentIds: string[]): Promise<{
+    scanFormId: string;
+    status: string;
+    formUrl: string | null;
+    formBase64: string | null;
+    trackingCodes: string[];
+  }> {
+    const resp = await fetchJsonWithTimeout(`${this.baseUrl}/scan_forms`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({
+        shipments: externalShipmentIds.map((id) => ({ id })),
+      }),
+    });
+    const formUrl = typeof resp.form_url === 'string' && resp.form_url ? resp.form_url : null;
+    const formBase64 = formUrl ? await downloadAsBase64(formUrl).catch(() => null) : null;
+    return {
+      scanFormId: String(resp.id ?? ''),
+      status: String(resp.status ?? 'created'),
+      formUrl,
+      formBase64,
+      trackingCodes: Array.isArray(resp.tracking_codes) ? resp.tracking_codes.map(String) : [],
+    };
   }
 
   async rateShop(req: RateShopRequest): Promise<CarrierRateQuote[]> {
@@ -717,14 +778,27 @@ export class EasyPostCarrierAdapter implements CarrierAdapterV2 {
       throw new Error('EasyPost 购单缺少 shipmentId 或 rateId');
     }
 
-    const bought = await fetchJsonWithTimeout(`${this.baseUrl}/shipments/${shipmentId}/buy`, {
-      method: 'POST',
-      headers: this.headers(),
-      body: JSON.stringify({ rate: { id: rateId } }),
-    });
+    const isMultiParcelOrder = req.parcels.length > 1 || shipmentId.startsWith('order_');
+    const bought = isMultiParcelOrder
+      ? await fetchJsonWithTimeout(`${this.baseUrl}/orders/${encodeURIComponent(shipmentId)}/buy`, {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({
+            carrier: chosenQuote?.carrier ?? req.carrier ?? 'USPS',
+            service: chosenQuote?.serviceLevel ?? req.serviceLevel ?? 'Ground',
+          }),
+        })
+      : await fetchJsonWithTimeout(`${this.baseUrl}/shipments/${encodeURIComponent(shipmentId)}/buy`, {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({ rate: { id: rateId } }),
+        });
 
-    const postage = (bought.postage_label ?? {}) as Record<string, unknown>;
-    const selectedRate = (bought.selected_rate ?? {}) as Record<string, unknown>;
+    const primaryBought = isMultiParcelOrder && Array.isArray(bought.shipments) && bought.shipments.length > 0
+      ? (bought.shipments[0] as Record<string, unknown>)
+      : bought;
+    const postage = (primaryBought.postage_label ?? {}) as Record<string, unknown>;
+    const selectedRate = (primaryBought.selected_rate ?? bought.selected_rate ?? {}) as Record<string, unknown>;
     const labelUrl = String(
       (format === 'ZPL' ? postage.label_zpl_url || postage.label_url : postage.label_pdf_url || postage.label_url) ?? '',
     );
@@ -732,14 +806,14 @@ export class EasyPostCarrierAdapter implements CarrierAdapterV2 {
       throw new Error('EasyPost 购单成功但缺少面单下载地址');
     }
     const labelPayloadBase64 = await downloadAsBase64(labelUrl);
-    const trackingNo = String(bought.tracking_code ?? '').trim();
+    const trackingNo = String(primaryBought.tracking_code ?? '').trim();
     const quotedCost = Number(selectedRate.rate ?? chosenQuote?.amount);
 
     return {
       carrier: String(selectedRate.carrier ?? chosenQuote?.carrier ?? req.carrier ?? 'EASYPOST'),
       serviceLevel: String(selectedRate.service ?? chosenQuote?.serviceLevel ?? req.serviceLevel ?? ''),
       trackingNo,
-      externalShipmentId: String(bought.id ?? shipmentId),
+      externalShipmentId: String(primaryBought.id ?? bought.id ?? shipmentId),
       externalRateId: rateId,
       labelFormat: format,
       labelPayloadBase64,
