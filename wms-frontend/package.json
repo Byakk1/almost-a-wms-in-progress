@@ -19,6 +19,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@tailwindcss/postcss": "^4.2.1",
+    "@zxing/browser": "^0.2.1",
     "antd": "^5.29.3",
     "autoprefixer": "^10.4.27",
     "axios": "^1.13.6",

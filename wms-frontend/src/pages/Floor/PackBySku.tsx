@@ -1,12 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Input, InputNumber, Switch, Table, Tag } from 'antd';
-import { PrinterOutlined } from '@ant-design/icons';
+import { Button, Input, InputNumber, Select, Switch, Table, Tag } from 'antd';
+import { DownloadOutlined, PrinterOutlined } from '@ant-design/icons';
 import { FloorShell, playScanTone } from './FloorShell';
 import { V4Card, V4StatusPill } from '../../components/v4';
 import PackingHardwareBar, { type PackingHardwareBarHandle } from '../../components/v4/PackingHardwareBar';
 import { useI18n } from '../../i18n';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
+import {
+  dispatchPrintJob,
+  downloadZplFile,
+  loadWorkstationPrintConfig,
+} from '../../utils/silentPrint';
+
+interface PrinterOption {
+  id: string;
+  name: string;
+  printerType: string;
+  paperSize: string;
+  endpoint?: string | null;
+  isDefault: boolean;
+}
 
 interface SkuQueueItem {
   orderId: string;
@@ -40,6 +54,12 @@ const PackBySkuStation: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [packing, setPacking] = useState(false);
   const [printingLabel, setPrintingLabel] = useState(false);
+  const [printers, setPrinters] = useState<PrinterOption[]>([]);
+  const [selectedPrinterName, setSelectedPrinterName] = useState<string>('');
+  const [printFormat, setPrintFormat] = useState<'ZPL' | 'HTML' | 'PDF'>(() => {
+    const cfg = loadWorkstationPrintConfig();
+    return cfg.mode === 'BROWSER' ? 'PDF' : 'ZPL';
+  });
   const [lastPacked, setLastPacked] = useState<{
     orderId: string;
     orderNo: string;
@@ -52,6 +72,22 @@ const PackBySkuStation: React.FC = () => {
   const inputRef = useRef<any>(null);
   const hwRef = useRef<PackingHardwareBarHandle>(null);
   const [scaleLock, setScaleLock] = useState<{ locked: boolean; minKg: number | null }>({ locked: false, minKg: null });
+
+  useEffect(() => {
+    request
+      .get('/printing/printers')
+      .then((res: any) => {
+        const list: PrinterOption[] = Array.isArray(res?.data) ? res.data : [];
+        setPrinters(list);
+        const def = list.find((p) => p.isDefault) ?? list[0];
+        if (def) {
+          setSelectedPrinterName(def.name);
+          if (def.printerType === 'ZPL') setPrintFormat('ZPL');
+          else setPrintFormat('PDF');
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   const toggleAutoPrint = (checked: boolean) => {
     setAutoPrint(checked);
@@ -66,60 +102,42 @@ const PackBySkuStation: React.FC = () => {
     async (orderId: string, orderNo: string, isReprint = false) => {
       setPrintingLabel(true);
       try {
-        const printRes: any = await request.post('/printing/execute', {
+        const activePrinter = printers.find((p) => p.name === selectedPrinterName);
+        // PRD-403: Fix S7 404 — invoke POST /printing/print with PrintDocumentDto
+        const printRes: any = await request.post('/printing/print', {
           docType: 'SHIPPING_LABEL',
           entityId: orderId,
-          format: 'PDF',
+          queryCode: orderNo,
+          format: printFormat,
+          ...(selectedPrinterName ? { printerName: selectedPrinterName } : {}),
           ...(isReprint ? { reason: 'S7 Pack-by-SKU quick reprint' } : {}),
         });
         const p = printRes?.data;
-        const fmt = String(p?.format ?? '').toUpperCase();
+        const fmt = String(p?.format ?? printFormat).toUpperCase();
         const payload = String(p?.payload ?? '');
 
-        if (fmt === 'PDF' && payload) {
-          const bytes = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
-          const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-          const win = window.open(url, '_blank', 'noopener,noreferrer');
-          if (!win) {
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `${orderNo}-label.pdf`;
-            a.click();
-          }
-          setTimeout(() => URL.revokeObjectURL(url), 60_000);
-          return { printStatus: tr('PDF label opened for print', 'PDF 面单已触发打印') };
+        if (!payload) {
+          return { printStatus: tr('Print log recorded', '已记录打印任务') };
         }
-        if (fmt === 'HTML' && payload) {
-          const iframe = document.createElement('iframe');
-          iframe.style.position = 'fixed';
-          iframe.style.right = '0';
-          iframe.style.bottom = '0';
-          iframe.style.width = '0';
-          iframe.style.height = '0';
-          iframe.style.border = '0';
-          document.body.appendChild(iframe);
-          iframe.contentDocument?.open();
-          iframe.contentDocument?.write(payload);
-          iframe.contentDocument?.close();
-          iframe.contentWindow?.focus();
-          iframe.contentWindow?.print();
-          setTimeout(() => iframe.remove(), 5000);
-          return { printStatus: tr('Label sent to browser print dialog', '面单已送至打印窗口') };
-        }
-        if (fmt === 'ZPL' && payload) {
-          return {
-            printStatus: tr('ZPL thermal payload ready', 'ZPL 热敏指令已就绪'),
-            zplPayload: payload,
-          };
-        }
-        return { printStatus: tr('Print log recorded', '已记录打印任务') };
+
+        const dispatched = await dispatchPrintJob({
+          format: fmt,
+          payload,
+          docName: `${orderNo}-label`,
+          printerName: activePrinter?.name || selectedPrinterName || undefined,
+          endpoint: activePrinter?.endpoint || undefined,
+        });
+        return {
+          printStatus: dispatched.detail,
+          ...(dispatched.zplPayload ? { zplPayload: dispatched.zplPayload } : {}),
+        };
       } catch {
         return { printStatus: tr('Packed (label print skipped/unavailable)', '已打包（面单打印失败或未上传）') };
       } finally {
         setPrintingLabel(false);
       }
     },
-    [tr],
+    [printFormat, printers, selectedPrinterName, tr],
   );
 
   const loadQueue = useCallback(async (sku?: string) => {
@@ -143,16 +161,16 @@ const PackBySkuStation: React.FC = () => {
   const handleScan = async () => {
     const code = scanCode.trim();
     if (!code || packing) return;
+    // PRD-403: Reject BOTH manual under-weighing AND null-clearing bypass when scale lock is active.
     if (
       scaleLock.locked &&
       scaleLock.minKg != null &&
-      weightOverride != null &&
-      weightOverride < scaleLock.minKg - 0.005
+      (weightOverride == null || weightOverride < scaleLock.minKg - 0.005)
     ) {
       message.error(
         tr(
-          `Scale weight is locked at ${scaleLock.minKg.toFixed(3)} kg — manual under-weighing is blocked`,
-          `电子秤已锁定实重 ${scaleLock.minKg.toFixed(3)} kg，禁止手工改小重量`,
+          `Scale weight is locked at ${scaleLock.minKg.toFixed(3)} kg — clearing or under-weighing is blocked`,
+          `电子秤已锁定实重 ${scaleLock.minKg.toFixed(3)} kg，禁止清空或手工改小重量`,
         ),
       );
       return;
@@ -162,6 +180,7 @@ const PackBySkuStation: React.FC = () => {
       const res: any = await request.post('/outbound-orders/pack-by-sku/scan', {
         skuOrBarcode: code,
         ...(weightOverride && weightOverride > 0 ? { weightKg: weightOverride } : {}),
+        ...(scaleLock.locked && scaleLock.minKg != null ? { scaleWeightKg: scaleLock.minKg } : {}),
       });
       const data = res?.data;
       const packedWarehouseId = data?.warehouseId ?? data?.order?.warehouseId ?? (queue[0] as any)?.warehouseId ?? null;
@@ -216,6 +235,7 @@ const PackBySkuStation: React.FC = () => {
             orderId={lastPacked?.orderId ?? queue[0]?.orderId ?? null}
             orderNo={lastPacked?.orderNo ?? queue[0]?.orderNo ?? null}
             onWeightReading={(kg) => setWeightOverride(kg)}
+            onTareReset={() => setWeightOverride(null)}
             onScaleLockChange={(locked, minKg) => setScaleLock({ locked, minKg })}
           />
         </div>
@@ -243,9 +263,29 @@ const PackBySkuStation: React.FC = () => {
           <div className="flex items-center gap-2 rounded-lg border border-v4-border px-3 h-[40px]">
             <PrinterOutlined className="text-v4-muted" />
             <span className="text-[12.5px] font-medium text-v4-ink">
-              {tr('Auto-Print Label', '打包后自动打单')}
+              {tr('Auto-Print', '自动打单')}
             </span>
             <Switch size="small" checked={autoPrint} onChange={toggleAutoPrint} />
+            <Select
+              size="small"
+              value={printFormat}
+              onChange={(v) => setPrintFormat(v)}
+              style={{ width: 82 }}
+              options={[
+                { value: 'ZPL', label: 'ZPL' },
+                { value: 'PDF', label: 'PDF' },
+                { value: 'HTML', label: 'HTML' },
+              ]}
+            />
+            {printers.length > 0 && (
+              <Select
+                size="small"
+                value={selectedPrinterName}
+                onChange={setSelectedPrinterName}
+                style={{ width: 148 }}
+                options={printers.map((p) => ({ value: p.name, label: p.name }))}
+              />
+            )}
           </div>
           <button
             type="button"
@@ -271,15 +311,24 @@ const PackBySkuStation: React.FC = () => {
             </div>
             <div className="flex items-center gap-2">
               {lastPacked.zplPayload && (
-                <Button
-                  size="small"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(lastPacked.zplPayload ?? '');
-                    message.success(tr('ZPL copied to clipboard', 'ZPL 指令已复制到剪贴板'));
-                  }}
-                >
-                  {tr('Copy ZPL', '复制 ZPL')}
-                </Button>
+                <>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(lastPacked.zplPayload ?? '');
+                      message.success(tr('ZPL copied to clipboard', 'ZPL 指令已复制到剪贴板'));
+                    }}
+                  >
+                    {tr('Copy ZPL', '复制 ZPL')}
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<DownloadOutlined />}
+                    onClick={() => downloadZplFile(lastPacked.zplPayload ?? '', `${lastPacked.orderNo}-label`)}
+                  >
+                    .zpl
+                  </Button>
+                </>
               )}
               <Button
                 size="small"

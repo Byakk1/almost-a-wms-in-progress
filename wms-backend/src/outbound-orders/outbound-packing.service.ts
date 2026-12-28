@@ -251,6 +251,20 @@ export class OutboundPackingService {
       ];
     }
 
+    // PRD-403: Server-side USB scale anti-cheat — reject manual under-weighing below locked scale reading.
+    if (body?.scaleWeightKg !== undefined && body.scaleWeightKg !== null) {
+      const lockedScaleKg = Number(body.scaleWeightKg);
+      if (!Number.isFinite(lockedScaleKg) || lockedScaleKg <= 0) {
+        throw new BadRequestException('电子秤锁定重量无效');
+      }
+      const submittedTotalKg = parcels.reduce((sum, p) => sum + p.weight, 0);
+      if (submittedTotalKg < lockedScaleKg - 0.005) {
+        throw new BadRequestException(
+          `提交包裹总重 ${round3(submittedTotalKg)} kg 低于电子秤锁定实重 ${round3(lockedScaleKg)} kg，禁止手工改小重量`,
+        );
+      }
+    }
+
     // The box number is the one thing here that can collide with another request.
     // The whole transaction is retried: a retry inside it would run on an aborted one.
     const packagingMaterials = body?.packagingMaterials ?? [];
@@ -642,6 +656,19 @@ export class OutboundPackingService {
       dto.weightKg !== undefined && dto.weightKg !== null ? Number(dto.weightKg) : null;
     if (explicitWeight !== null && (!Number.isFinite(explicitWeight) || explicitWeight <= 0)) {
       throw new BadRequestException('包裹实重（weightKg）必须大于 0');
+    }
+
+    // PRD-403: Server-side USB scale anti-cheat — reject null bypass or manual under-weighing.
+    if (dto.scaleWeightKg !== undefined && dto.scaleWeightKg !== null) {
+      const lockedScaleKg = Number(dto.scaleWeightKg);
+      if (!Number.isFinite(lockedScaleKg) || lockedScaleKg <= 0) {
+        throw new BadRequestException('电子秤锁定重量无效');
+      }
+      if (explicitWeight === null || explicitWeight < lockedScaleKg - 0.005) {
+        throw new BadRequestException(
+          `电子秤已锁定实重 ${round3(lockedScaleKg)} kg，禁止清空或手工改小包裹重量`,
+        );
+      }
     }
 
     // PRD-402: Claim candidate orders with FOR UPDATE SKIP LOCKED / CAS so parallel

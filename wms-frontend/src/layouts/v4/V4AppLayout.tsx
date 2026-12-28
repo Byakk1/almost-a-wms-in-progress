@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/auth';
+import { clearCurrentUserPdaCache } from '../../pages/PDA/pdaOfflineDb';
 import { useTabStore } from '../../store/tabs';
 import { useUiStore } from '../../store/ui';
 import {
@@ -220,6 +221,7 @@ export const V4AppLayout: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    const authState = useAuthStore.getState();
     try {
       await request.post('/auth/logout', {
         refreshToken: refreshToken ?? undefined,
@@ -227,6 +229,7 @@ export const V4AppLayout: React.FC = () => {
     } catch {
       // Clear local session regardless
     } finally {
+      await clearCurrentUserPdaCache(authState.userInfo?.id, authState.warehouseId);
       logout();
       navigate('/login', { replace: true });
     }

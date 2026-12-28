@@ -141,6 +141,13 @@ export class PackBySkuScanDto {
   @IsNumber()
   @Min(0.001)
   weightKg?: number;
+
+  /** PRD-403: Optional locked USB scale reading (kg) for server-side under-weighing anti-cheat. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.001)
+  scaleWeightKg?: number;
 }
 
 export class AssignPlatformBatchDto {

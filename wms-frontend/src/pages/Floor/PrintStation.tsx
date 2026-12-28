@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Button, Input, Select, Space } from 'antd';
-import { FilePdfOutlined, PrinterOutlined } from '@ant-design/icons';
+import { CopyOutlined, DownloadOutlined, FilePdfOutlined, PrinterOutlined } from '@ant-design/icons';
 import { FloorShell, playScanTone } from './FloorShell';
 import { V4Card, V4StatusPill } from '../../components/v4';
 import BarcodeBatchModal from '../../components/v4/BarcodeBatchModal';
@@ -8,12 +8,14 @@ import { openBase64Pdf } from '../../utils/download';
 import { useI18n } from '../../i18n';
 import request from '../../utils/request';
 import { message } from '../../utils/feedback';
+import { dispatchPrintJob, downloadZplFile, printViaSandboxedBrowser } from '../../utils/silentPrint';
 
 interface PrinterOpt {
   id: string;
   name: string;
   printerType: string;
   paperSize: string;
+  endpoint?: string | null;
   isDefault: boolean;
 }
 
@@ -31,7 +33,13 @@ const PrintStation: React.FC = () => {
     open: false,
     targetType: 'LOCATION',
   });
-  const [preview, setPreview] = useState<{ format: string; payload: string; entityNo: string; reprintCount: number } | null>(null);
+  const [preview, setPreview] = useState<{
+    format: string;
+    payload: string;
+    entityNo: string;
+    reprintCount: number;
+    transportNote?: string;
+  } | null>(null);
   const inputRef = useRef<any>(null);
 
   const handleDemoBarcodeSheet = async () => {
@@ -67,14 +75,8 @@ const PrintStation: React.FC = () => {
       .catch(() => undefined);
   }, []);
 
-  const openBrowserPrint = (html: string) => {
-    const win = window.open('', '_blank', 'width=840,height=680');
-    if (!win) return;
-    win.document.open();
-    win.document.write(html);
-    win.document.close();
-    win.focus();
-    setTimeout(() => win.print(), 200);
+  const openBrowserPrint = (html: string, entityNo: string) => {
+    printViaSandboxedBrowser({ format: 'HTML', payload: html, docName: entityNo });
   };
 
   const handlePrint = async () => {
@@ -82,6 +84,7 @@ const PrintStation: React.FC = () => {
     if (!code || printing) return;
     setPrinting(true);
     try {
+      const activePrinter = printers.find((p) => p.name === printerName);
       const res: any = await request.post('/printing/print', {
         docType,
         queryCode: code,
@@ -91,21 +94,26 @@ const PrintStation: React.FC = () => {
       });
       const data = res?.data;
       playScanTone('ok');
+      const dispatched = await dispatchPrintJob({
+        format: data.format,
+        payload: data.payload,
+        docName: data.entityNo,
+        printerName: activePrinter?.name || printerName,
+        endpoint: activePrinter?.endpoint || undefined,
+      });
       setPreview({
         format: data.format,
         payload: data.payload,
         entityNo: data.entityNo,
         reprintCount: data.reprintCount,
+        transportNote: dispatched.detail,
       });
       message.success(
         tr(
-          `Printed ${data.entityNo} (Print #${data.reprintCount})`,
-          `已生成打印单据 ${data.entityNo}（第 ${data.reprintCount} 次打印）`,
+          `Printed ${data.entityNo} (Print #${data.reprintCount}) · ${dispatched.detail}`,
+          `已生成打印单据 ${data.entityNo}（第 ${data.reprintCount} 次）· ${dispatched.detail}`,
         ),
       );
-      if (data.format === 'HTML') {
-        openBrowserPrint(data.payload);
-      }
       setQueryCode('');
     } catch {
       playScanTone('err');
@@ -184,13 +192,35 @@ const PrintStation: React.FC = () => {
       {preview && (
         <V4Card
           title={`${preview.entityNo} (${preview.format})`}
+          subtitle={preview.transportNote}
           extra={
             <div className="flex items-center gap-2">
               <V4StatusPill label={`Print #${preview.reprintCount}`} tone={preview.reprintCount > 1 ? 'amber' : 'green'} />
               {preview.format === 'HTML' && (
-                <Button size="small" onClick={() => openBrowserPrint(preview.payload)}>
+                <Button size="small" onClick={() => openBrowserPrint(preview.payload, preview.entityNo)}>
                   {tr('Open Print Window', '再次弹出打印窗口')}
                 </Button>
+              )}
+              {preview.format === 'ZPL' && (
+                <>
+                  <Button
+                    size="small"
+                    icon={<CopyOutlined />}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(preview.payload);
+                      message.success(tr('ZPL copied', 'ZPL 已复制'));
+                    }}
+                  >
+                    {tr('Copy ZPL', '复制 ZPL')}
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<DownloadOutlined />}
+                    onClick={() => downloadZplFile(preview.payload, preview.entityNo)}
+                  >
+                    .zpl
+                  </Button>
+                </>
               )}
             </div>
           }
@@ -202,6 +232,7 @@ const PrintStation: React.FC = () => {
           ) : (
             <iframe
               title="print-preview"
+              sandbox="allow-same-origin"
               srcDoc={preview.payload}
               className="w-full h-[380px] rounded-xl border border-v4-border bg-white"
             />

@@ -32,6 +32,8 @@ interface PackingHardwareBarProps {
   orderId?: string | null;
   orderNo?: string | null;
   onWeightReading: (weightKg: number, reading: ScaleReading) => void;
+  /** PRD-403: Invoked when the parcel is removed from the USB scale (0.000 kg tare frame). */
+  onTareReset?: () => void;
   onScaleLockChange?: (locked: boolean, scaleWeightKg: number | null) => void;
   onEvidenceUploaded?: (file: { id: string; mediaType: string; fileName: string }) => void;
 }
@@ -45,7 +47,7 @@ async function sha256Hex(blob: Blob): Promise<string> {
 }
 
 const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHardwareBarProps>(
-  ({ warehouseId, orderId, orderNo, onWeightReading, onScaleLockChange, onEvidenceUploaded }, ref) => {
+  ({ warehouseId, orderId, orderNo, onWeightReading, onTareReset, onScaleLockChange, onEvidenceUploaded }, ref) => {
     const { tr } = useI18n();
 
     // WebSerial USB Scale state
@@ -56,22 +58,38 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
     const [lockWeight, setLockWeight] = useState<boolean>(false);
     const lockWeightRef = useRef<boolean>(false);
     const onWeightReadingRef = useRef(onWeightReading);
+    const onTareResetRef = useRef(onTareReset);
     const onScaleLockChangeRef = useRef(onScaleLockChange);
     lockWeightRef.current = lockWeight;
     onWeightReadingRef.current = onWeightReading;
+    onTareResetRef.current = onTareReset;
     onScaleLockChangeRef.current = onScaleLockChange;
+
+    const showSimControls =
+      !isWebSerialSupported() ||
+      import.meta.env.DEV ||
+      (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('sim') === '1');
 
     // WebRTC Camera state
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const streamRef = useRef<MediaStream | null>(null);
     const recorderRef = useRef<MediaRecorder | null>(null);
+    const recordTimerRef = useRef<number | null>(null);
     const [cameraOn, setCameraOn] = useState(false);
     const [autoSnapOnPack, setAutoSnapOnPack] = useState(true);
     const [uploadingEvidence, setUploadingEvidence] = useState(false);
     const [recordingSecs, setRecordingSecs] = useState<number | null>(null);
     const [capturedCount, setCapturedCount] = useState(0);
 
+    const clearRecordTimer = useCallback(() => {
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+    }, []);
+
     const stopCamera = useCallback(() => {
+      clearRecordTimer();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         recorderRef.current.stop();
       }
@@ -84,13 +102,55 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
       }
       setCameraOn(false);
       setRecordingSecs(null);
-    }, []);
+    }, [clearRecordTimer]);
+
+    const handleScaleCallbacks = useCallback(
+      () => ({
+        onReading: (reading: ScaleReading) => {
+          setLastReading(reading);
+          // PRD-403: Only push weight into form & lock when reading is stable (prevents locking transient motion)
+          if (reading.stable) {
+            onWeightReadingRef.current(reading.weightKg, reading);
+            if (lockWeightRef.current) {
+              onScaleLockChangeRef.current?.(true, reading.weightKg);
+            }
+          }
+        },
+        onTareReset: () => {
+          setLastReading(null);
+          onTareResetRef.current?.();
+          onScaleLockChangeRef.current?.(lockWeightRef.current, null);
+        },
+        onDisconnect: () => {
+          setScaleConnected(false);
+          setLastReading(null);
+          onScaleLockChangeRef.current?.(false, null);
+        },
+      }),
+      [],
+    );
 
     useEffect(() => {
+      // PRD-403: Silently reconnect previously authorized WebSerial scale port on page load.
+      let cancelled = false;
+      const session = new WebSerialScaleSession();
+      void session.autoReconnect(baudRate, handleScaleCallbacks()).then((ok) => {
+        if (cancelled) {
+          if (ok) void session.disconnect();
+          return;
+        }
+        if (ok) {
+          scaleSessionRef.current = session;
+          setScaleConnected(true);
+        }
+      });
       return () => {
+        cancelled = true;
         void scaleSessionRef.current?.disconnect();
+        scaleSessionRef.current = null;
         stopCamera();
       };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [stopCamera]);
 
     useEffect(() => {
@@ -105,24 +165,13 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
         await scaleSessionRef.current?.disconnect();
         scaleSessionRef.current = null;
         setScaleConnected(false);
+        setLastReading(null);
         onScaleLockChange?.(false, null);
         return;
       }
       try {
         const session = new WebSerialScaleSession();
-        await session.connect(
-          baudRate,
-          (reading) => {
-            setLastReading(reading);
-            onWeightReadingRef.current(reading.weightKg, reading);
-            if (lockWeightRef.current) {
-              onScaleLockChangeRef.current?.(true, reading.weightKg);
-            }
-          },
-          () => {
-            setScaleConnected(false);
-          },
-        );
+        await session.connect(baudRate, handleScaleCallbacks());
         scaleSessionRef.current = session;
         setScaleConnected(true);
         message.success(tr('USB scale connected via WebSerial', 'USB 电子秤已通过 WebSerial 连接'));
@@ -140,6 +189,7 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
         rawValue: simulatedKg,
         unit: 'kg',
         stable: true,
+        isZero: false,
         rawLine: `ST,GS,+ ${simulatedKg.toFixed(3)} kg`,
         timestamp: Date.now(),
       };
@@ -150,10 +200,16 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
       }
     };
 
+    const handleSimulateTare = () => {
+      setLastReading(null);
+      onTareResetRef.current?.();
+      onScaleLockChangeRef.current?.(lockWeightRef.current, null);
+    };
+
     const handleToggleLock = (checked: boolean) => {
       lockWeightRef.current = checked;
       setLockWeight(checked);
-      onScaleLockChangeRef.current?.(checked, lastReading?.weightKg ?? null);
+      onScaleLockChangeRef.current?.(checked, lastReading?.stable ? lastReading.weightKg : null);
     };
 
     const uploadEvidenceBlob = useCallback(
@@ -290,6 +346,7 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
     const handleRecord10sClip = async () => {
       if (!streamRef.current || !cameraOn) return;
       if (recordingSecs !== null) {
+        clearRecordTimer();
         recorderRef.current?.stop();
         return;
       }
@@ -305,6 +362,7 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
         if (ev.data.size > 0) chunks.push(ev.data);
       };
       rec.onstop = () => {
+        clearRecordTimer();
         setRecordingSecs(null);
         const blob = new Blob(chunks, { type: 'video/webm' });
         if (blob.size > 0) {
@@ -314,10 +372,11 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
       rec.start();
       setRecordingSecs(10);
       let left = 10;
-      const timer = window.setInterval(() => {
+      clearRecordTimer();
+      recordTimerRef.current = window.setInterval(() => {
         left -= 1;
         if (left <= 0) {
-          window.clearInterval(timer);
+          clearRecordTimer();
           if (rec.state !== 'inactive') rec.stop();
         } else {
           setRecordingSecs(left);
@@ -364,14 +423,22 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
             >
               {scaleConnected ? tr('Disconnect Scale', '断开电子秤') : tr('Connect USB Scale', '连接 USB 电子秤')}
             </Button>
-            {!isWebSerialSupported() && (
-              <Button size="small" onClick={handleSimulateScale}>
-                {tr('Simulate Scale', '模拟秤重')}
-              </Button>
+            {showSimControls && (
+              <>
+                <Button size="small" onClick={handleSimulateScale}>
+                  {tr('Simulate Scale', '模拟秤重')}
+                </Button>
+                {lastReading && (
+                  <Button size="small" onClick={handleSimulateTare}>
+                    {tr('Tare 0 kg', '去皮清零')}
+                  </Button>
+                )}
+              </>
             )}
             {lastReading && (
               <Tag color={lastReading.stable ? 'green' : 'gold'} className="v4-mono">
                 {lastReading.weightKg.toFixed(3)} kg / {lastReading.weightLb.toFixed(2)} lb
+                {!lastReading.stable ? ` (${tr('Stabilizing', '稳定中')}…)` : ''}
               </Tag>
             )}
             <Space size={4} className="text-[11.5px] text-v4-muted">

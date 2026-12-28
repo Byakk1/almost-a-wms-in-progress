@@ -112,7 +112,8 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
       }
     }
 
-    if (scaleLock.locked && scaleLock.minKg != null && pkgs[0]?.actualWeightKg < scaleLock.minKg - 0.005) {
+    const submittedTotalKg = pkgs.reduce((s, p) => s + (Number(p?.actualWeightKg) || 0), 0);
+    if (scaleLock.locked && scaleLock.minKg != null && submittedTotalKg < scaleLock.minKg - 0.005) {
       message.error(
         tr(
           `Scale weight is locked at ${scaleLock.minKg.toFixed(3)} kg — manual under-weighing is blocked`,
@@ -145,6 +146,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
         ...(selectedMaterialId
           ? { packagingMaterials: [{ materialId: selectedMaterialId, qty: Math.max(1, materialQty) }] }
           : {}),
+        ...(scaleLock.locked && scaleLock.minKg != null ? { scaleWeightKg: scaleLock.minKg } : {}),
       };
       await request.post(`/outbound-orders/${order.id}/complete-packing`, body);
       onCompleted(order.orderNo);
@@ -308,6 +310,11 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
             onWeightReading={(kg) => {
               const cur = weightForm.getFieldValue('packages') ?? [{}];
               const next = cur.length > 0 ? cur.map((p: any, i: number) => (i === 0 ? { ...p, actualWeightKg: kg } : p)) : [{ actualWeightKg: kg }];
+              weightForm.setFieldsValue({ packages: next });
+            }}
+            onTareReset={() => {
+              const cur = weightForm.getFieldValue('packages') ?? [{}];
+              const next = cur.length > 0 ? cur.map((p: any, i: number) => (i === 0 ? { ...p, actualWeightKg: undefined } : p)) : [{}];
               weightForm.setFieldsValue({ packages: next });
             }}
             onScaleLockChange={(locked, minKg) => setScaleLock({ locked, minKg })}

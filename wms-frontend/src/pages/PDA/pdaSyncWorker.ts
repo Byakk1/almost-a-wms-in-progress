@@ -6,7 +6,9 @@
 import request, { serverMessage } from '../../utils/request';
 import {
   deleteOutboxItem,
+  getWaveBundle,
   listOutboxItems,
+  saveWaveBundle,
   updateOutboxItem,
   type PdaOutboxItem,
 } from './pdaOfflineDb';
@@ -108,5 +110,21 @@ export async function retryConflictAction(id: string): Promise<PdaSyncSummary> {
 }
 
 export async function dismissConflictAction(id: string): Promise<void> {
+  // PRD-403: Roll back localPickedQty in cached wave bundle when dismissing a rejected WAVE_PICK
+  // so the operator's PDA UI accurately reflects that the rejected pick was NOT committed on the server.
+  const items = await listOutboxItems();
+  const target = items.find((i) => i.id === id);
+  if (target?.kind === 'WAVE_PICK' && target.waveId && target.stepId) {
+    const qtyToRollback = Math.max(1, Number(target.payload?.qty) || 1);
+    const bundle = await getWaveBundle(target.waveId);
+    if (bundle) {
+      const updatedSteps = bundle.steps.map((s) =>
+        s.stepId === target.stepId
+          ? { ...s, localPickedQty: Math.max(0, (s.localPickedQty ?? 0) - qtyToRollback) }
+          : s,
+      );
+      await saveWaveBundle({ ...bundle, steps: updatedSteps });
+    }
+  }
   await deleteOutboxItem(id);
 }

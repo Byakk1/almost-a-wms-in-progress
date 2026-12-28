@@ -7,6 +7,7 @@ import {
   Empty,
   Input,
   InputNumber,
+  Modal,
   Progress,
   Select,
   Space,
@@ -15,19 +16,25 @@ import {
 } from 'antd';
 import type { InputRef } from 'antd';
 import {
+  CameraOutlined,
   CheckCircleOutlined,
   CloudDownloadOutlined,
   CloudSyncOutlined,
   DisconnectOutlined,
   ExclamationCircleOutlined,
+  FastForwardOutlined,
   ScanOutlined,
   SoundOutlined,
+  WarningOutlined,
   WifiOutlined,
 } from '@ant-design/icons';
 import request from '../../utils/request';
-import { message } from '../../utils/feedback';
+import { message, modal } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
+import { useAuthStore } from '../../store/auth';
 import { V4Card, V4PageHeader, V4Segmented, V4StatusPill } from '../../components/v4';
+import CameraBarcodeModal from '../../components/v4/CameraBarcodeModal';
+import { parseGs1Barcode } from '../../utils/gs1Parser';
 import { playErrorBuzz, playSuccessBeep, playWaveDoneChime } from './pdaFeedback';
 import {
   deleteWaveBundle,
@@ -46,14 +53,18 @@ import {
 } from './pdaSyncWorker';
 
 type PdaMode = 'WAVE_PICK' | 'SINGLE_PICK' | 'PUTAWAY' | 'REPLENISH' | 'RECEIVE' | 'STOCK_COUNT';
+type CameraTarget = 'WAVE_BIN' | 'WAVE_SKU' | 'TARGET_ID' | 'LOCATION_CODE' | 'LEGACY_SKU' | null;
 
 const PdaWorkbench: React.FC = () => {
   const { tr } = useI18n();
+  const userId = useAuthStore((s) => s.userInfo?.id ?? null);
+  const warehouseId = useAuthStore((s) => s.warehouseId ?? null);
   const [mode, setMode] = useState<PdaMode>('WAVE_PICK');
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [cameraTarget, setCameraTarget] = useState<CameraTarget>(null);
 
   // Offline Queue & Sync state
   const [outboxItems, setOutboxItems] = useState<PdaOutboxItem[]>([]);
@@ -69,6 +80,11 @@ const PdaWorkbench: React.FC = () => {
   const [downloadingWave, setDownloadingWave] = useState(false);
   const [cachedBundles, setCachedBundles] = useState<PdaWaveBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<PdaWaveBundle | null>(null);
+  const [deferredStepIds, setDeferredStepIds] = useState<string[]>([]);
+  const [shortPickedStepIds, setShortPickedStepIds] = useState<string[]>([]);
+  const [shortPickModalOpen, setShortPickModalOpen] = useState(false);
+  const [shortPickReason, setShortPickReason] = useState('');
+  const [reportingShortPick, setReportingShortPick] = useState(false);
 
   // Active Wave step scanning inputs (2-stage: Bin -> SKU)
   const [binScan, setBinScan] = useState('');
@@ -84,7 +100,9 @@ const PdaWorkbench: React.FC = () => {
   const [locationCode, setLocationCode] = useState('');
   const [sku, setSku] = useState('');
   const [lotNo, setLotNo] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
   const [receiveCondition, setReceiveCondition] = useState<'GOOD' | 'DAMAGED'>('GOOD');
+  const [allowOverReceipt, setAllowOverReceipt] = useState<boolean>(false);
   const [qty, setQty] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -156,10 +174,13 @@ const PdaWorkbench: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setActiveBundle(null);
+    setDeferredStepIds([]);
+    setShortPickedStepIds([]);
     void refreshLocalState();
     void loadOnlineLists();
     void triggerSync(false);
-  }, [refreshLocalState, loadOnlineLists, triggerSync]);
+  }, [userId, warehouseId, refreshLocalState, loadOnlineLists, triggerSync]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -172,7 +193,7 @@ const PdaWorkbench: React.FC = () => {
     window.addEventListener('offline', onOffline);
 
     const timer = window.setInterval(() => {
-      if (navigator.onLine) {
+      if (navigator.onLine && !document.hidden) {
         void triggerSync(false);
       }
     }, 15_000);
@@ -219,14 +240,23 @@ const PdaWorkbench: React.FC = () => {
     }
   };
 
-  // Derive active wave progress & current target step
+  // Derive active wave progress & current target step (honoring short-picked & skipped stops)
   const waveStats = useMemo(() => {
     if (!activeBundle) {
       return { totalSteps: 0, doneSteps: 0, totalUnits: 0, doneUnits: 0, currentStep: null as PdaWaveStep | null, upcoming: [] as PdaWaveStep[] };
     }
-    const remainingSteps = activeBundle.steps.filter(
-      (s) => s.remainingQty - (s.localPickedQty ?? 0) > 0,
+    const shortSet = new Set(shortPickedStepIds);
+    const remainingRaw = activeBundle.steps.filter(
+      (s) => !shortSet.has(s.stepId) && s.remainingQty - (s.localPickedQty ?? 0) > 0,
     );
+    const deferredOrder = new Map(deferredStepIds.map((id, idx) => [id, idx]));
+    const remainingSteps = [...remainingRaw].sort((a, b) => {
+      const aDef = deferredOrder.has(a.stepId) ? 1 : 0;
+      const bDef = deferredOrder.has(b.stepId) ? 1 : 0;
+      if (aDef !== bDef) return aDef - bDef;
+      if (aDef === 1) return (deferredOrder.get(a.stepId) ?? 0) - (deferredOrder.get(b.stepId) ?? 0);
+      return 0;
+    });
     const totalUnits = activeBundle.steps.reduce((acc, s) => acc + s.remainingQty, 0);
     const doneUnits = activeBundle.steps.reduce(
       (acc, s) => acc + Math.min(s.remainingQty, s.localPickedQty ?? 0),
@@ -240,7 +270,92 @@ const PdaWorkbench: React.FC = () => {
       currentStep: remainingSteps[0] ?? null,
       upcoming: remainingSteps.slice(1, 5),
     };
-  }, [activeBundle]);
+  }, [activeBundle, deferredStepIds, shortPickedStepIds]);
+
+  // ─── GS1-128 Helper & Camera Scan Handler ─────────────────────────────
+
+  const applyGs1ToLegacyFields = useCallback(
+    (rawVal: string): string => {
+      const gs1 = parseGs1Barcode(rawVal);
+      if (!gs1.isGs1) return rawVal;
+      if (gs1.lotNo) setLotNo(gs1.lotNo);
+      if (gs1.expiryDate) setExpiryDate(gs1.expiryDate);
+      if (gs1.qty && gs1.qty > 0) setQty(gs1.qty);
+      const tags = [
+        gs1.gtin ? `GTIN ${gs1.gtin}` : null,
+        gs1.lotNo ? `Lot ${gs1.lotNo}` : null,
+        gs1.expiryDate ? `Exp ${gs1.expiryDate}` : null,
+        gs1.qty ? `Qty ${gs1.qty}` : null,
+      ].filter(Boolean);
+      if (tags.length > 0) {
+        message.info(tr(`GS1-128 parsed: ${tags.join(' · ')}`, `已解析 GS1-128：${tags.join(' · ')}`));
+      }
+      return gs1.primaryCode;
+    },
+    [tr],
+  );
+
+  const handleSkipCurrentBin = () => {
+    const step = waveStats.currentStep;
+    if (!step) return;
+    setDeferredStepIds((prev) => [...prev.filter((id) => id !== step.stepId), step.stepId]);
+    setBinConfirmed(null);
+    setBinScan('');
+    setSkuScan('');
+    setScanBanner({
+      type: 'info',
+      text: tr(
+        `Skipped bin ${step.locationCode} (${step.sku}) — moved to end of wave path.`,
+        `已暂时跳过库位 ${step.locationCode}（${step.sku}），已顺延至本波次末尾。`,
+      ),
+    });
+    setTimeout(() => binInputRef.current?.focus(), 40);
+  };
+
+  const handleSubmitShortPick = async () => {
+    const step = waveStats.currentStep;
+    if (!activeBundle || !step) return;
+    setReportingShortPick(true);
+    try {
+      const reason =
+        shortPickReason.trim() ||
+        `PDA short-pick at ${step.locationCode} for ${step.sku} (remaining ${step.remainingQty - (step.localPickedQty ?? 0)})`;
+      await enqueueOutboxAction({
+        kind: 'SHORT_PICK',
+        method: 'POST',
+        url: `/outbound-orders/${encodeURIComponent(step.outboundOrderId)}/exception`,
+        payload: {
+          type: 'SHORT_PICK',
+          locationCode: step.locationCode,
+          reason,
+        },
+        summary: `ShortPick [${activeBundle.waveNo}] ${step.orderNo} · ${step.locationCode} · ${step.sku}`,
+        waveId: activeBundle.waveId,
+        stepId: step.stepId,
+      });
+      setShortPickedStepIds((prev) => (prev.includes(step.stepId) ? prev : [...prev, step.stepId]));
+      setShortPickModalOpen(false);
+      setShortPickReason('');
+      setBinConfirmed(null);
+      setBinScan('');
+      setSkuScan('');
+      playErrorBuzz(soundEnabled);
+      setScanBanner({
+        type: 'info',
+        text: tr(
+          `Short-pick reported for ${step.locationCode} (${step.sku}) — bin frozen & spot cycle count triggered. Advancing to next stop.`,
+          `已上报库位 ${step.locationCode}（${step.sku}）缺货报缺：系统已冻结异常库位并触发抽盘任务，已切换至下一拣货点。`,
+        ),
+      });
+      await refreshLocalState();
+      if (navigator.onLine) {
+        void triggerSync(false);
+      }
+      setTimeout(() => binInputRef.current?.focus(), 60);
+    } finally {
+      setReportingShortPick(false);
+    }
+  };
 
   // ─── 0ms Local Bin Verification ───────────────────────────────────────
 
@@ -295,10 +410,14 @@ const PdaWorkbench: React.FC = () => {
       return;
     }
 
-    const rawCode = skuScan.trim().toUpperCase();
-    if (!rawCode) return;
+    const rawInput = skuScan.trim();
+    if (!rawInput) return;
 
-    // 0ms local multi-code dictionary lookup (SKU / Barcode / ExternalSkuId)
+    // PRD-403: Parse GS1-128 FNC1 / parenthesized barcodes automatically
+    const gs1 = parseGs1Barcode(rawInput);
+    const rawCode = (gs1.isGs1 ? gs1.primaryCode : rawInput).trim().toUpperCase();
+
+    // 0ms local multi-code dictionary lookup (SKU / Barcode / ExternalSkuId / GS1 GTIN)
     const dictHit = activeBundle.barcodeDict[rawCode];
     const resolvedSku = dictHit?.sku ?? rawCode;
     const expectedSku = step.sku.trim().toUpperCase();
@@ -318,7 +437,8 @@ const PdaWorkbench: React.FC = () => {
     }
 
     const stepLeft = step.remainingQty - (step.localPickedQty ?? 0);
-    const pickQty = Math.min(Math.max(1, Math.round(waveQty || 1)), stepLeft);
+    const requestedQty = gs1.isGs1 && gs1.qty ? gs1.qty : waveQty || 1;
+    const pickQty = Math.min(Math.max(1, Math.round(requestedQty)), stepLeft);
 
     // 1. Enqueue idempotent action into IndexedDB FIRST (0ms local durability!)
     await enqueueOutboxAction({
@@ -399,13 +519,25 @@ const PdaWorkbench: React.FC = () => {
 
   // ─── Single Pick / Putaway / Replenish (Offline-Queue Backed) ─────────
 
-  const handleLegacyModeSubmit = async () => {
+  const handleLegacyModeSubmit = async (forceAllowOverReceipt?: boolean) => {
     setFeedback(null);
     const tid = targetId.trim();
     if (!tid) {
       playErrorBuzz(soundEnabled);
       message.warning(tr('Please scan order no or task no first', '请先扫描出库单号 / 任务号'));
       return;
+    }
+
+    // PRD-403: Parse GS1-128 on submit if operator scanned straight into SKU field without blurring
+    const gs1 = parseGs1Barcode(sku.trim());
+    const effectiveSku = (gs1.isGs1 ? gs1.primaryCode : sku).trim();
+    const effectiveLot = (gs1.isGs1 && gs1.lotNo ? gs1.lotNo : lotNo).trim();
+    const effectiveExpiry = (gs1.isGs1 && gs1.expiryDate ? gs1.expiryDate : expiryDate).trim();
+    const effectiveQty = gs1.isGs1 && gs1.qty && qty === 1 ? gs1.qty : qty;
+    if (gs1.isGs1) {
+      setSku(effectiveSku);
+      if (effectiveLot) setLotNo(effectiveLot);
+      if (effectiveExpiry) setExpiryDate(effectiveExpiry);
     }
 
     let kind: PdaOutboxItem['kind'] = 'SINGLE_PICK';
@@ -415,7 +547,7 @@ const PdaWorkbench: React.FC = () => {
     let summary = '';
 
     if (mode === 'SINGLE_PICK') {
-      if (!locationCode.trim() || !sku.trim()) {
+      if (!locationCode.trim() || !effectiveSku) {
         playErrorBuzz(soundEnabled);
         message.warning(tr('Both bin barcode and SKU are required for picking', '拣货必须扫描库位条码与商品 SKU'));
         return;
@@ -423,8 +555,8 @@ const PdaWorkbench: React.FC = () => {
       kind = 'SINGLE_PICK';
       method = 'POST';
       url = `/outbound-orders/${encodeURIComponent(tid)}/pick`;
-      payload = { sku: sku.trim(), qty, locationCode: locationCode.trim() };
-      summary = `Pick ${tid} · ${locationCode.trim()} · ${sku.trim()} × ${qty}`;
+      payload = { sku: effectiveSku, qty: effectiveQty, locationCode: locationCode.trim() };
+      summary = `Pick ${tid} · ${locationCode.trim()} · ${effectiveSku} × ${effectiveQty}`;
     } else if (mode === 'PUTAWAY') {
       if (!locationCode.trim()) {
         playErrorBuzz(soundEnabled);
@@ -434,27 +566,29 @@ const PdaWorkbench: React.FC = () => {
       kind = 'PUTAWAY';
       method = 'PUT';
       url = `/putaway-tasks/${encodeURIComponent(tid)}/putaway`;
-      payload = { locationId: locationCode.trim(), qty };
-      summary = `Putaway ${tid} → ${locationCode.trim()} × ${qty}`;
+      payload = { locationId: locationCode.trim(), qty: effectiveQty };
+      summary = `Putaway ${tid} → ${locationCode.trim()} × ${effectiveQty}`;
     } else if (mode === 'RECEIVE') {
-      if (!sku.trim()) {
+      if (!effectiveSku) {
         playErrorBuzz(soundEnabled);
         message.warning(tr('Please scan product SKU for dock receiving', '收货必须扫描商品 SKU 条码'));
         return;
       }
+      const overReceiptApproved = forceAllowOverReceipt ?? allowOverReceipt;
       kind = 'RECEIVE';
       method = 'POST';
       url = `/receiving-orders/${encodeURIComponent(tid)}/receive`;
       payload = {
-        sku: sku.trim(),
-        qty,
+        sku: effectiveSku,
+        qty: effectiveQty,
         condition: receiveCondition,
-        ...(lotNo.trim() ? { lotNo: lotNo.trim() } : {}),
-        allowOverReceipt: true,
+        ...(effectiveLot ? { lotNo: effectiveLot } : {}),
+        ...(effectiveExpiry ? { expiryDate: effectiveExpiry } : {}),
+        allowOverReceipt: overReceiptApproved,
       };
-      summary = `Receive ${tid} · ${sku.trim()} × ${qty} (${receiveCondition})`;
+      summary = `Receive ${tid} · ${effectiveSku} × ${effectiveQty} (${receiveCondition})${effectiveLot ? ` [${effectiveLot}]` : ''}${effectiveExpiry ? ` Exp:${effectiveExpiry}` : ''}`;
     } else if (mode === 'STOCK_COUNT') {
-      if (!locationCode.trim() || !sku.trim()) {
+      if (!locationCode.trim() || !effectiveSku) {
         playErrorBuzz(soundEnabled);
         message.warning(tr('Both bin barcode and SKU are required for blind count', '盲盘必须扫描库位条码与商品 SKU'));
         return;
@@ -464,38 +598,64 @@ const PdaWorkbench: React.FC = () => {
       url = `/stock-counts/${encodeURIComponent(tid)}/pda-blind-count`;
       payload = {
         locationCode: locationCode.trim(),
-        sku: sku.trim(),
-        countedQty: qty,
-        ...(lotNo.trim() ? { batchNo: lotNo.trim() } : {}),
+        sku: effectiveSku,
+        countedQty: effectiveQty,
+        ...(effectiveLot ? { batchNo: effectiveLot } : {}),
       };
-      summary = `BlindCount ${tid} · ${locationCode.trim()} · ${sku.trim()}${lotNo.trim() ? ` [${lotNo.trim()}]` : ''} = ${qty}`;
+      summary = `BlindCount ${tid} · ${locationCode.trim()} · ${effectiveSku}${effectiveLot ? ` [${effectiveLot}]` : ''} = ${effectiveQty}`;
     } else {
       kind = 'REPLENISH';
       method = 'POST';
       url = `/replenishment/${encodeURIComponent(tid)}/execute`;
-      payload = { movedQty: qty };
-      summary = `Replenish ${tid} × ${qty}`;
+      payload = { movedQty: effectiveQty };
+      summary = `Replenish ${tid} × ${effectiveQty}`;
     }
 
     setSubmitting(true);
     try {
-      await enqueueOutboxAction({ kind, method, url, payload, summary });
+      const queued = await enqueueOutboxAction({ kind, method, url, payload, summary });
       playSuccessBeep(soundEnabled);
-      setSku('');
 
       if (navigator.onLine) {
         const res = await flushPdaOutbox();
         await refreshLocalState();
         if (res.conflictCount > 0 && res.syncedCount === 0) {
           playErrorBuzz(soundEnabled);
-          setFeedback({
-            type: 'error',
-            text: tr(
-              'Action rejected by server — check the Conflict badge above for details.',
-              '服务端校验未通过，请点击右上角「异常待确认」查看详情。',
-            ),
-          });
+          const latestItems = await listOutboxItems();
+          const failedItem = latestItems.find((i) => i.id === queued.id && i.status === 'CONFLICT');
+          const errText = String(failedItem?.lastError ?? '');
+          // PRD-403: Prompt explicit confirmation when receiving exceeds expectedQty instead of silently auto-allowing
+          if (
+            mode === 'RECEIVE' &&
+            !forceAllowOverReceipt &&
+            !allowOverReceipt &&
+            /超收|over[- ]?receipt|exceed|超出预期/i.test(errText)
+          ) {
+            modal.confirm({
+              title: tr('Over-Receipt Confirmation Required', '检测到超收，需二次确认'),
+              content: tr(
+                `${errText}. Confirm over-receipt for ${effectiveSku} × ${effectiveQty} on ${tid}? (Capture discrepancy photo on the Receiving Bench if required.)`,
+                `${errText}。确认对收货单 ${tid} 执行超收入库（${effectiveSku} × ${effectiveQty}）吗？如需留证请在收货台补拍异常照片。`,
+              ),
+              okText: tr('Approve Over-Receipt', '确认超收入库'),
+              cancelText: tr('Cancel', '取消'),
+              onOk: async () => {
+                if (failedItem) await dismissConflictAction(failedItem.id);
+                await refreshLocalState();
+                await handleLegacyModeSubmit(true);
+              },
+            });
+          } else {
+            setFeedback({
+              type: 'error',
+              text: tr(
+                'Action rejected by server — check the Conflict badge above for details.',
+                '服务端校验未通过，请点击右上角「异常待确认」查看详情。',
+              ),
+            });
+          }
         } else if (res.pausedByNetwork) {
+          setSku('');
           setFeedback({
             type: 'info',
             text: tr(
@@ -504,12 +664,14 @@ const PdaWorkbench: React.FC = () => {
             ),
           });
         } else {
+          setSku('');
           setFeedback({
             type: 'success',
             text: tr(`Synced: ${summary}`, `提交成功：${summary}`),
           });
         }
       } else {
+        setSku('');
         await refreshLocalState();
         setFeedback({
           type: 'info',
@@ -521,6 +683,26 @@ const PdaWorkbench: React.FC = () => {
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleCameraDetected = (rawCode: string) => {
+    const target = cameraTarget;
+    setCameraTarget(null);
+    playSuccessBeep(soundEnabled);
+    if (target === 'WAVE_BIN') {
+      setBinScan(rawCode);
+      setTimeout(() => binInputRef.current?.focus(), 40);
+    } else if (target === 'WAVE_SKU') {
+      setSkuScan(rawCode);
+      setTimeout(() => skuInputRef.current?.focus(), 40);
+    } else if (target === 'TARGET_ID') {
+      setTargetId(rawCode);
+    } else if (target === 'LOCATION_CODE') {
+      setLocationCode(rawCode);
+    } else if (target === 'LEGACY_SKU') {
+      const primary = applyGs1ToLegacyFields(rawCode);
+      setSku(primary);
     }
   };
 
@@ -794,6 +976,15 @@ const PdaWorkbench: React.FC = () => {
                         ref={binInputRef}
                         size="large"
                         prefix={<ScanOutlined />}
+                        suffix={
+                          <Button
+                            type="text"
+                            size="small"
+                            icon={<CameraOutlined />}
+                            title={tr('Scan bin with camera', '摄像头扫库位')}
+                            onClick={() => setCameraTarget('WAVE_BIN')}
+                          />
+                        }
                         placeholder={waveStats.currentStep.locationCode}
                         value={binScan}
                         onChange={(e) => setBinScan(e.target.value)}
@@ -803,16 +994,25 @@ const PdaWorkbench: React.FC = () => {
                       />
                     </div>
 
-                    {/* Stage 2: Scan SKU / Barcode */}
+                    {/* Stage 2: Scan SKU / Barcode (supports GS1-128) */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div className="sm:col-span-2">
                         <label className="mb-1 block text-[12px] font-bold text-v4-heading">
-                          {tr('Step B · Scan SKU / Barcode (Enter)', '步骤 B · 扫描商品条码 / SKU（回车确认）')}
+                          {tr('Step B · Scan SKU / GS1-128 Barcode (Enter)', '步骤 B · 扫描商品条码 / GS1-128（回车确认）')}
                         </label>
                         <Input
                           ref={skuInputRef}
                           size="large"
                           prefix={<ScanOutlined />}
+                          suffix={
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<CameraOutlined />}
+                              title={tr('Scan SKU with camera', '摄像头扫商品')}
+                              onClick={() => setCameraTarget('WAVE_SKU')}
+                            />
+                          }
                           placeholder={waveStats.currentStep.barcode || waveStats.currentStep.sku}
                           value={skuScan}
                           onChange={(e) => setSkuScan(e.target.value)}
@@ -850,6 +1050,25 @@ const PdaWorkbench: React.FC = () => {
                     >
                       {tr('Confirm Pick (Works Offline)', '确认拣货放入格口（支持断网秒录）')}
                     </Button>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        danger
+                        icon={<WarningOutlined />}
+                        onClick={() => {
+                          setShortPickReason('');
+                          setShortPickModalOpen(true);
+                        }}
+                      >
+                        {tr('Report Short Pick', '缺货报缺并冻结库位')}
+                      </Button>
+                      <Button
+                        icon={<FastForwardOutlined />}
+                        onClick={handleSkipCurrentBin}
+                      >
+                        {tr('Skip to Next Bin', '跳过当前库位')}
+                      </Button>
+                    </div>
 
                     {waveStats.upcoming.length > 0 && (
                       <div className="border-t border-v4-border pt-3">
@@ -908,6 +1127,15 @@ const PdaWorkbench: React.FC = () => {
                 <Input
                   size="large"
                   prefix={<ScanOutlined />}
+                  suffix={
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<CameraOutlined />}
+                      title={tr('Scan with camera', '摄像头扫码')}
+                      onClick={() => setCameraTarget('TARGET_ID')}
+                    />
+                  }
                   placeholder={
                     mode === 'SINGLE_PICK'
                       ? tr('Scan order no, e.g. OB-261218-0001', '扫描出库单号，如 OB-261218-0001')
@@ -949,6 +1177,15 @@ const PdaWorkbench: React.FC = () => {
                   <Input
                     size="large"
                     prefix={<ScanOutlined />}
+                    suffix={
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<CameraOutlined />}
+                        title={tr('Scan bin with camera', '摄像头扫库位')}
+                        onClick={() => setCameraTarget('LOCATION_CODE')}
+                      />
+                    }
                     placeholder={tr('Scan bin code e.g. A-01-01', '扫描库位编码，如 A-01-01')}
                     value={locationCode}
                     onChange={(e) => setLocationCode(e.target.value)}
@@ -961,14 +1198,27 @@ const PdaWorkbench: React.FC = () => {
               {(mode === 'SINGLE_PICK' || mode === 'RECEIVE' || mode === 'STOCK_COUNT') && (
                 <div>
                   <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
-                    {tr('Product SKU Barcode', '商品 SKU 条码')}
+                    {tr('Product SKU / GS1-128 Barcode', '商品 SKU / GS1-128 批次效期条码')}
                   </label>
                   <Input
                     size="large"
                     prefix={<ScanOutlined />}
-                    placeholder={tr('Scan product SKU', '扫描商品 SKU')}
+                    suffix={
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<CameraOutlined />}
+                        title={tr('Scan SKU/GS1 with camera', '摄像头扫 SKU / GS1-128')}
+                        onClick={() => setCameraTarget('LEGACY_SKU')}
+                      />
+                    }
+                    placeholder={tr('Scan SKU or GS1-128 e.g. (01)00614141123452(10)LOT99(17)271231', '扫描商品 SKU 或 GS1-128 复合条码（自动拆分批次/效期）')}
                     value={sku}
                     onChange={(e) => setSku(e.target.value)}
+                    onBlur={(e) => {
+                      const parsed = applyGs1ToLegacyFields(e.target.value);
+                      if (parsed !== e.target.value) setSku(parsed);
+                    }}
                     onPressEnter={() => void handleLegacyModeSubmit()}
                     allowClear
                     className="v4-mono"
@@ -977,33 +1227,76 @@ const PdaWorkbench: React.FC = () => {
               )}
 
               {mode === 'RECEIVE' && (
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
-                      {tr('Lot / Batch No (Optional)', '批次号（选填）')}
-                    </label>
-                    <Input
-                      size="large"
-                      placeholder="LOT-2026-12"
-                      value={lotNo}
-                      onChange={(e) => setLotNo(e.target.value)}
-                      className="v4-mono"
-                    />
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                        {tr('Lot / Batch No', '批次号（AI 10 自动回填）')}
+                      </label>
+                      <Input
+                        size="large"
+                        placeholder="LOT-2026-12"
+                        value={lotNo}
+                        onChange={(e) => setLotNo(e.target.value)}
+                        className="v4-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                        {tr('Expiry Date', '效期（AI 17 自动回填）')}
+                      </label>
+                      <Input
+                        size="large"
+                        placeholder="YYYY-MM-DD"
+                        value={expiryDate}
+                        onChange={(e) => setExpiryDate(e.target.value)}
+                        className="v4-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
+                        {tr('Item Condition', '收货品相')}
+                      </label>
+                      <Select
+                        size="large"
+                        value={receiveCondition}
+                        onChange={(v) => setReceiveCondition(v)}
+                        style={{ width: '100%' }}
+                        options={[
+                          { value: 'GOOD', label: tr('Good (Sellable)', '良品 (GOOD)') },
+                          { value: 'DAMAGED', label: tr('Damaged (Quarantine)', '破损隔离 (DAMAGED)') },
+                        ]}
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-1.5 block text-[12.5px] font-bold text-v4-heading">
-                      {tr('Item Condition', '收货品相')}
-                    </label>
-                    <Select
-                      size="large"
-                      value={receiveCondition}
-                      onChange={(v) => setReceiveCondition(v)}
-                      style={{ width: '100%' }}
-                      options={[
-                        { value: 'GOOD', label: tr('Good (Sellable)', '良品 (GOOD)') },
-                        { value: 'DAMAGED', label: tr('Damaged (Quarantine)', '破损隔离 (DAMAGED)') },
-                      ]}
-                    />
+                  <div className="flex items-center justify-between rounded-lg border border-v4-border px-3 py-2 text-[12px]">
+                    <span className="text-v4-muted">
+                      {tr(
+                        'Over-Receipt Guard: Disabled by default — prompts confirmation when qty exceeds ASN.',
+                        '防超收保护：默认关闭超收；如实际到货大于预期数量将弹窗确认。',
+                      )}
+                    </span>
+                    <Space size={6}>
+                      <span className="font-medium text-v4-ink">{tr('Allow Over-Receipt', '允许超收')}</span>
+                      <Switch
+                        size="small"
+                        checked={allowOverReceipt}
+                        onChange={(checked) => {
+                          if (!checked) {
+                            setAllowOverReceipt(false);
+                            return;
+                          }
+                          modal.confirm({
+                            title: tr('Enable Over-Receipt Mode?', '开启超收允许模式？'),
+                            content: tr(
+                              'Quantities exceeding expected ASN quantity will be accepted without blocking. Ensure physical count & photo evidence are verified.',
+                              '开启后超出 ASN 预期数量的实收将直接入库，请确保已完成实物复核与到货拍照留证。',
+                            ),
+                            onOk: () => setAllowOverReceipt(true),
+                          });
+                        }}
+                      />
+                    </Space>
                   </div>
                 </div>
               )}
@@ -1055,6 +1348,47 @@ const PdaWorkbench: React.FC = () => {
           </V4Card>
         )}
       </div>
+
+      {/* ─── Short-Pick Exception Modal ─────────────────────────────────── */}
+      <Modal
+        open={shortPickModalOpen}
+        title={tr('Report Short Pick & Freeze Bin', '上报缺货报缺并冻结异常库位')}
+        onCancel={() => setShortPickModalOpen(false)}
+        onOk={() => void handleSubmitShortPick()}
+        confirmLoading={reportingShortPick}
+        okText={tr('Confirm Short Pick', '确认报缺并跳过')}
+        okButtonProps={{ danger: true }}
+      >
+        {waveStats.currentStep && (
+          <div className="space-y-3">
+            <Alert
+              type="warning"
+              showIcon
+              message={tr(
+                `Order ${waveStats.currentStep.orderNo} · Bin ${waveStats.currentStep.locationCode} · SKU ${waveStats.currentStep.sku}`,
+                `订单 ${waveStats.currentStep.orderNo} · 库位 ${waveStats.currentStep.locationCode} · 商品 ${waveStats.currentStep.sku}`,
+              )}
+              description={tr(
+                'Reporting short pick freezes the suspect inventory bin (SHORT_PICK), releases order allocation, and triggers a SPOT cycle count task.',
+                '提交缺货报缺将自动标记异常订单、冻结该库位库存（SHORT_PICK）并生成抽盘任务，随后自动切至下一库位。',
+              )}
+            />
+            <Input.TextArea
+              rows={3}
+              value={shortPickReason}
+              onChange={(e) => setShortPickReason(e.target.value)}
+              placeholder={tr('Optional note (e.g. bin empty / damaged cartons)...', '备注（选填，如库位已空 / 外箱破损无法出货）…')}
+            />
+          </div>
+        )}
+      </Modal>
+
+      {/* ─── Camera Barcode Scanner Modal (BarcodeDetector + ZXing) ─────── */}
+      <CameraBarcodeModal
+        open={cameraTarget !== null}
+        onDetected={handleCameraDetected}
+        onClose={() => setCameraTarget(null)}
+      />
 
       {/* ─── Offline Queue & Non-Blocking Conflict Drawer ────────────────── */}
       <Drawer
