@@ -21,6 +21,7 @@ import {
 } from '../common/warehouse-scope';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
+import { assertSafeExternalUrlSync } from '../common/safe-http.util';
 import { parseWarehouseAddress } from '../common/destination';
 import {
   type CarrierAdapterType,
@@ -174,6 +175,11 @@ export class CarriersService {
       throw new BadRequestException('仅货主自有账号（CUSTOMER）允许绑定 customerId');
     }
 
+    const normalizedApiBaseUrl = dto.apiBaseUrl?.trim() || null;
+    if (normalizedApiBaseUrl) {
+      assertSafeExternalUrlSync(normalizedApiBaseUrl, { allowHttp: false });
+    }
+
     let encryptedApiToken: string | null = null;
     let tokenHint: string | null = null;
     if (adapterType !== 'SANDBOX') {
@@ -207,7 +213,7 @@ export class CarriersService {
             encryptedApiToken,
             tokenHint,
             externalAccountId: dto.externalAccountId?.trim() || null,
-            apiBaseUrl: dto.apiBaseUrl?.trim() || null,
+            apiBaseUrl: normalizedApiBaseUrl,
             labelFormat: (dto.labelFormat ?? 'ZPL').toUpperCase(),
             isDefault: Boolean(dto.isDefault),
             isActive: true,
@@ -262,6 +268,10 @@ export class CarriersService {
     }
     if (nextOwner === 'WAREHOUSE' && nextCustomerId) {
       throw new BadRequestException('仓主账号（WAREHOUSE）不可绑定 customerId');
+    }
+
+    if (dto.apiBaseUrl !== undefined && dto.apiBaseUrl?.trim()) {
+      assertSafeExternalUrlSync(dto.apiBaseUrl.trim(), { allowHttp: false });
     }
 
     let tokenPatch: { encryptedApiToken?: string | null; tokenHint?: string | null } = {};

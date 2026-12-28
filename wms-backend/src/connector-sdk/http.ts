@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import net from 'node:net';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
@@ -112,6 +113,26 @@ export function deterministicToken(seed: string, length = 10): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, length).toUpperCase();
 }
 
+export async function assertSafeDnsResolution(hostname: string): Promise<void> {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host) !== 0) return;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dnsLookup(host, { all: true });
+  } catch {
+    throw new Error(`Connector endpoint DNS lookup failed: ${host}`);
+  }
+  if (!records || records.length === 0) {
+    throw new Error(`Connector endpoint DNS returned no records: ${host}`);
+  }
+  for (const rec of records) {
+    const ver = net.isIP(rec.address);
+    if ((ver === 4 && isPrivateIpv4(rec.address)) || (ver === 6 && isPrivateIpv6(rec.address))) {
+      throw new Error(`Connector endpoint DNS resolved to private IP: ${host} -> ${rec.address}`);
+    }
+  }
+}
+
 export async function fetchJsonWithTimeout<T = any>(
   url: string,
   init: RequestInit,
@@ -119,6 +140,9 @@ export async function fetchJsonWithTimeout<T = any>(
   allowedHostSuffixes?: string[],
 ): Promise<{ status: number; data: T }> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
+  if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
+    await assertSafeDnsResolution(safe.hostname);
+  }
   const res = await fetch(safe.toString(), {
     ...init,
     // Disallow automatic redirect following so a malicious 302 Location cannot bypass SSRF checks.

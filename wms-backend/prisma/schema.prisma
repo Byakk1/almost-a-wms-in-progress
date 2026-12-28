@@ -78,6 +78,8 @@ model User {
   isActive           Boolean        @default(true)
   mustChangePassword Boolean        @default(false) // P2-08: force password rotation on first login / reset
   tokenVersion       Int            @default(0)
+  failedLoginAttempts Int           @default(0)
+  lockedUntil        DateTime?
   lastLoginAt   DateTime?
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
@@ -98,6 +100,7 @@ model User {
 model RefreshToken {
   id        String    @id @default(cuid())
   tokenHash String    @unique
+  familyId  String?
   userId    String
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime
@@ -105,6 +108,7 @@ model RefreshToken {
   createdAt DateTime  @default(now())
 
   @@index([userId])
+  @@index([familyId])
   @@index([expiresAt])
 }
 
@@ -992,6 +996,7 @@ model OperationLog {
   description  String? // Human-readable description of the change
   operatorId   String?
   operatorName String?
+  warehouseId  String?
   ip           String?
   userAgent    String?
   prevHash     String? // P2-08: SHA-256 chain link to previous hashed log row (or GENESIS)
@@ -1000,6 +1005,7 @@ model OperationLog {
 
   @@index([entityType, entityId])
   @@index([operatorId])
+  @@index([warehouseId, createdAt])
   @@index([createdAt])
   @@index([entryHash])
 }

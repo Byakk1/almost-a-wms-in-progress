@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
 import { decryptSecret } from '../common/crypto-box';
 import { assertWarehouseAccess } from '../common/warehouse-scope';
+import { assertValidShopifyDomain, safeExternalFetch } from '../common/safe-http.util';
 import { createDefaultConnectorRegistry } from '../connector-sdk';
 
 const SHOPIFY_API_VERSION = '2025-01';
@@ -96,7 +97,7 @@ export class ShopifyFulfillmentService {
     }
 
     const accessToken = decryptSecret(app.encryptedCredentials);
-    const domain = app.shopDomainOrAppId.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const domain = assertValidShopifyDomain(app.shopDomainOrAppId);
     const base = `https://${domain}/admin/api/${SHOPIFY_API_VERSION}`;
     const headers: Record<string, string> = {
       'X-Shopify-Access-Token': accessToken,
@@ -105,9 +106,10 @@ export class ShopifyFulfillmentService {
 
     try {
       // 1. Fetch open fulfillment orders for this Shopify order ID
-      const foResp = await fetch(
+      const foResp = await safeExternalFetch(
         `${base}/orders/${encodeURIComponent(order.platformRef)}/fulfillment_orders.json`,
-        { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) },
+        { method: 'GET', headers },
+        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
       );
       if (foResp.status === 401 || foResp.status === 403) {
         await this.prisma.erpIntegrationApp.update({
@@ -135,23 +137,26 @@ export class ShopifyFulfillmentService {
       }
 
       // 2. Create fulfillment with tracking_info + notify_customer
-      const fulResp = await fetch(`${base}/fulfillments.json`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          fulfillment: {
-            line_items_by_fulfillment_order: openFos.map((f) => ({
-              fulfillment_order_id: f.id,
-            })),
-            tracking_info: {
-              number: order.trackingNo,
-              company: order.carrier || 'Other',
+      const fulResp = await safeExternalFetch(
+        `${base}/fulfillments.json`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            fulfillment: {
+              line_items_by_fulfillment_order: openFos.map((f) => ({
+                fulfillment_order_id: f.id,
+              })),
+              tracking_info: {
+                number: order.trackingNo,
+                company: order.carrier || 'Other',
+              },
+              notify_customer: true,
             },
-            notify_customer: true,
-          },
-        }),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-      });
+          }),
+        },
+        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
+      );
       if (!fulResp.ok) {
         const errText = (await fulResp.text()).slice(0, 240);
         throw new Error(`回传 Shopify 运单号失败 (HTTP ${fulResp.status}): ${errText}`);

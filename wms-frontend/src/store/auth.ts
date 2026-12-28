@@ -10,11 +10,14 @@ interface UserInfo {
 
 interface AuthState {
   token: string | null;
+  /** Kept in-memory only for non-cookie API/PDA fallback; never persisted to localStorage (PRD-401). */
   refreshToken: string | null;
+  /** Monotonic counter preventing post-logout in-flight refresh resurrection (PRD-401). */
+  sessionEpoch: number;
   userInfo: UserInfo | null;
   warehouseId: string | null;
   setToken: (token: string | null) => void;
-  setRefreshToken: (token: string | null) => void;
+  setRefreshToken: (refreshToken: string | null) => void;
   setUserInfo: (info: UserInfo | null) => void;
   setWarehouseId: (id: string | null) => void;
   logout: () => void;
@@ -25,6 +28,7 @@ export const useAuthStore = create<AuthState>()(
     (set) => ({
       token: null,
       refreshToken: null,
+      sessionEpoch: 0,
       userInfo: null,
       warehouseId: null,
 
@@ -48,11 +52,23 @@ export const useAuthStore = create<AuthState>()(
 
       logout: () => {
         localStorage.removeItem('warehouseId');
-        set({ token: null, refreshToken: null, userInfo: null, warehouseId: null });
+        set((state) => ({
+          token: null,
+          refreshToken: null,
+          userInfo: null,
+          warehouseId: null,
+          sessionEpoch: state.sessionEpoch + 1,
+        }));
       },
     }),
     {
-      name: 'wms-auth-storage', // Save state to localStorage automatically
-    }
-  )
+      name: 'wms-auth-storage',
+      // PRD-401: Never persist refreshToken to localStorage; browsers use the HttpOnly cookie.
+      partialize: (state) => ({
+        token: state.token,
+        userInfo: state.userInfo,
+        warehouseId: state.warehouseId,
+      }),
+    },
+  ),
 );

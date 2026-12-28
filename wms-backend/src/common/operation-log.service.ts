@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { resolveOperator } from './actor-context';
+import { currentActor, resolveOperator } from './actor-context';
+import { NO_WAREHOUSE_SENTINEL, scopedWarehouseId } from './warehouse-scope';
 
 export interface CreateOperationLogDto {
   entityType: string;
@@ -12,6 +13,7 @@ export interface CreateOperationLogDto {
   description?: string;
   operatorId?: string;
   operatorName?: string;
+  warehouseId?: string | null;
   ip?: string;
   userAgent?: string;
 }
@@ -34,6 +36,25 @@ export interface OperationLogHashFields {
  * values containing `|` or distinguishing `null` vs `""` can never collide.
  */
 export function computeOperationLogHash(fields: OperationLogHashFields): string {
+  const payload = JSON.stringify([
+    fields.prevHash,
+    fields.entityType,
+    fields.entityId,
+    fields.action,
+    fields.beforeData,
+    fields.afterData,
+    fields.description,
+    fields.operatorId,
+    fields.createdAtIso,
+  ]);
+  const hmacKey = process.env.AUDIT_HMAC_KEY?.trim();
+  if (hmacKey && hmacKey.length >= 16) {
+    return `hmac:${createHmac('sha256', hmacKey).update(payload).digest('hex')}`;
+  }
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+function computeOperationLogHashUnkeyedV2(fields: OperationLogHashFields): string {
   const payload = JSON.stringify([
     fields.prevHash,
     fields.entityType,
@@ -75,7 +96,11 @@ export class OperationLogService {
    */
   async log(dto: CreateOperationLogDto, tx?: any) {
     const db = tx || this.prisma;
+    const actor = currentActor();
     const { operatorId, operatorName } = resolveOperator(dto);
+    const warehouseId = dto.warehouseId !== undefined ? dto.warehouseId : (actor?.warehouseId ?? null);
+    const ip = dto.ip ?? actor?.ip ?? undefined;
+    const userAgent = dto.userAgent ?? actor?.userAgent ?? undefined;
     const beforeData = dto.beforeData ? JSON.stringify(dto.beforeData) : null;
     const afterData = dto.afterData ? JSON.stringify(dto.afterData) : null;
     const description = dto.description ?? null;
@@ -109,8 +134,9 @@ export class OperationLogService {
         description,
         operatorId,
         operatorName,
-        ip: dto.ip,
-        userAgent: dto.userAgent,
+        warehouseId,
+        ip,
+        userAgent,
         prevHash,
         entryHash,
         createdAt,
@@ -119,16 +145,17 @@ export class OperationLogService {
   }
 
   /**
-   * P2-08: Verify tamper-evident hash integrity across hashed OperationLog rows.
+   * P2-08 / PRD-401: Verify tamper-evident hash integrity across the newest hashed OperationLog rows
+   * so active tail entries are always audited even after >20,000 logs accumulate.
    * Detects both in-place edits (entryHash mismatch) and deletions of referenced ancestors.
    */
   async verifyHashChain(limit = 5000) {
     const cap = Math.min(20000, Math.max(1, Math.trunc(limit) || 5000));
-    const [legacyUnhashed, rows] = await Promise.all([
+    const [legacyUnhashed, rawRows] = await Promise.all([
       this.prisma.operationLog.count({ where: { entryHash: null } }),
       this.prisma.operationLog.findMany({
         where: { entryHash: { not: null } },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: cap,
         select: {
           id: true,
@@ -145,6 +172,7 @@ export class OperationLogService {
         },
       }),
     ]);
+    const rows = rawRows.reverse();
 
     const knownHashes = new Set<string>(rows.map((r) => r.entryHash!));
     const brokenRows: string[] = [];
@@ -163,9 +191,14 @@ export class OperationLogService {
         operatorId: r.operatorId,
         createdAtIso: r.createdAt.toISOString(),
       };
-      const expectedV2 = computeOperationLogHash(hashFields);
+      const expectedCurrent = computeOperationLogHash(hashFields);
+      const expectedUnkeyedV2 = computeOperationLogHashUnkeyedV2(hashFields);
       const expectedV1 = computeOperationLogHashLegacyV1(hashFields);
-      if (expectedV2 !== r.entryHash && expectedV1 !== r.entryHash) {
+      if (
+        expectedCurrent !== r.entryHash &&
+        expectedUnkeyedV2 !== r.entryHash &&
+        expectedV1 !== r.entryHash
+      ) {
         brokenRows.push(r.id);
       }
       if (!r.prevHash) {
@@ -204,8 +237,12 @@ export class OperationLogService {
    * Query operation logs for a specific entity (e.g. a receiving order).
    */
   async listByEntity(entityType: string, entityId: string) {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) return [];
+    const where: Record<string, unknown> = { entityType, entityId };
+    if (wh) where.warehouseId = wh;
     const rows = await this.prisma.operationLog.findMany({
-      where: { entityType, entityId },
+      where,
       orderBy: { createdAt: 'asc' },
     });
 
@@ -220,7 +257,12 @@ export class OperationLogService {
    * Query recent operations by an operator (for KPI / performance).
    */
   async listByOperator(operatorId: string, page = 1, pageSize = 50) {
-    const where = { operatorId };
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) {
+      return { data: [], pagination: { page, pageSize, total: 0 } };
+    }
+    const where: Record<string, unknown> = { operatorId };
+    if (wh) where.warehouseId = wh;
 
     const [rows, total] = await Promise.all([
       this.prisma.operationLog.findMany({
@@ -256,7 +298,14 @@ export class OperationLogService {
       keyword?: string;
     },
   ) {
+    const wh = scopedWarehouseId();
+    if (wh === NO_WAREHOUSE_SENTINEL) {
+      return { data: [], pagination: { page, pageSize, total: 0 } };
+    }
     const where: any = {};
+    if (wh) {
+      where.warehouseId = wh;
+    }
     if (filters?.entityType?.trim()) {
       where.entityType = filters.entityType.trim();
     }

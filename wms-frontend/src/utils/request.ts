@@ -7,6 +7,7 @@ const baseURL = import.meta.env.VITE_API_URL || '/api/v1';
 const request = axios.create({
   baseURL,
   timeout: 10000,
+  withCredentials: true,
 });
 
 // Single-flight refresh state so concurrent 401 responses share one /auth/refresh call.
@@ -67,15 +68,18 @@ function redirectToLoginOnce() {
 }
 
 async function tryRefreshAccessToken(): Promise<string | null> {
-  const { refreshToken } = useAuthStore.getState();
-  if (!refreshToken) return null;
+  const startState = useAuthStore.getState();
+  const startEpoch = startState.sessionEpoch;
+  const body = startState.refreshToken ? { refreshToken: startState.refreshToken } : {};
   if (!refreshPromise) {
     refreshPromise = axios
-      .post(`${baseURL}/auth/refresh`, { refreshToken }, { timeout: 10000 })
+      .post(`${baseURL}/auth/refresh`, body, { timeout: 10000, withCredentials: true })
       .then((res) => {
         const payload = res?.data?.data;
         if (!payload?.accessToken) return null;
         const store = useAuthStore.getState();
+        // PRD-401: Abort session resurrection if user logged out while refresh was in flight.
+        if (store.sessionEpoch !== startEpoch) return null;
         store.setToken(payload.accessToken);
         if (payload.refreshToken !== undefined) store.setRefreshToken(payload.refreshToken ?? null);
         if (payload.user) {

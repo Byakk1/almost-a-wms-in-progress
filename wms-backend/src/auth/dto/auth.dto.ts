@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 export class LoginDto {
   @IsString({ message: '请输入邮箱' })
@@ -11,9 +11,9 @@ export class LoginDto {
 }
 
 export class RefreshTokenDto {
-  @IsString({ message: '缺少 refreshToken' })
-  @IsNotEmpty({ message: '缺少 refreshToken' })
-  refreshToken!: string;
+  @IsOptional()
+  @IsString({ message: 'refreshToken 格式无效' })
+  refreshToken?: string;
 }
 
 export class LogoutDto {
@@ -29,5 +29,6 @@ export class ChangePasswordDto {
 
   @IsString({ message: '新密码长度不能少于 8 位' })
   @MinLength(8, { message: '新密码长度不能少于 8 位' })
+  @MaxLength(72, { message: '新密码长度不能超过 72 位' })
   newPassword!: string;
 }

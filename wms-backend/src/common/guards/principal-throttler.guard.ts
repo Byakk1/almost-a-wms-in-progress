@@ -1,27 +1,47 @@
 import { Injectable } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { ThrottlerGuard, type ThrottlerRequest } from '@nestjs/throttler';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
+import { jwtSecret } from '../secrets';
 
-function hasAuthCredentials(req: Record<string, unknown>): boolean {
-  const headers = (req.headers ?? {}) as Record<string, unknown>;
-  const rawApiKey = headers['x-api-key'];
-  if (typeof rawApiKey === 'string' && rawApiKey.trim().length > 0) return true;
-  const auth = headers['authorization'];
-  if (typeof auth === 'string') {
-    const trimmed = auth.trim();
-    if (trimmed.startsWith('Bearer ') && trimmed.length > 7) return true;
-    if (trimmed.startsWith('ApiKey ') && trimmed.length > 7) return true;
+let cachedVerifier: JwtService | null = null;
+function getJwtVerifier(): JwtService {
+  if (!cachedVerifier) {
+    cachedVerifier = new JwtService();
   }
-  return false;
+  return cachedVerifier;
 }
 
 /**
- * S1-T4 Layer 1 (runs BEFORE JwtAuthGuard):
+ * PRD-401: Only cryptographically valid Bearer JWTs qualify to bypass the tight
+ * `default` per-IP throttle into the `nat_burst` bucket (preventing unauthenticated
+ * clients from sending `X-API-Key: bogus` or `Bearer bogus` to get 3000 req/min).
+ */
+function hasVerifiedBearerJwt(req: Record<string, unknown>): boolean {
+  const headers = (req.headers ?? {}) as Record<string, unknown>;
+  const auth = headers['authorization'];
+  if (typeof auth !== 'string') return false;
+  const trimmed = auth.trim();
+  if (!trimmed.startsWith('Bearer ') || trimmed.length <= 7) return false;
+  const token = trimmed.slice(7).trim();
+  if (!token) return false;
+  try {
+    const payload = getJwtVerifier().verify<{ sub?: string }>(token, {
+      secret: jwtSecret(),
+    });
+    return Boolean(payload?.sub);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * S1-T4 / PRD-401 Layer 1 (runs BEFORE JwtAuthGuard):
  * - Enforces the `default` per-IP throttle (100/min, login 20/min) on `@Public()` routes
- *   and unauthenticated requests.
- * - For protected routes carrying Bearer/API-Key credentials, bypasses the tight `default`
- *   IP bucket (preventing 30 warehouse PDAs behind one NAT IP from colliding with 429) while
- *   keeping a high-ceiling `nat_burst` per-IP cap (default 3000/min) against credential floods.
+ *   and ALL unauthenticated / forged-header requests.
+ * - Only protected routes carrying a cryptographically verified Bearer JWT bypass the
+ *   tight `default` IP bucket (preventing 30 warehouse PDAs behind one NAT IP from colliding
+ *   with 429) while still bounded by `nat_burst` (3000/min) and Layer 2 `principal` (600/min).
  */
 @Injectable()
 export class PublicIpThrottlerGuard extends ThrottlerGuard {
@@ -34,15 +54,15 @@ export class PublicIpThrottlerGuard extends ThrottlerGuard {
       requestProps.context.getClass(),
     ]);
     const { req } = this.getRequestResponse(requestProps.context);
-    const hasCreds = !isPublic && hasAuthCredentials(req);
+    const verifiedJwt = !isPublic && hasVerifiedBearerJwt(req);
 
     if (name === 'default') {
-      if (hasCreds) return true;
+      if (verifiedJwt) return true;
       return super.handleRequest(requestProps);
     }
 
     if (name === 'nat_burst') {
-      if (!hasCreds) return true;
+      if (!verifiedJwt) return true;
       return super.handleRequest(requestProps);
     }
 

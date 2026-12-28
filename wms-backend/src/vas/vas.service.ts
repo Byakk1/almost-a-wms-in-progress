@@ -93,24 +93,31 @@ export class VasService {
 
   // ─── Queries ──────────────────────────────────────────────────────────
 
-  async list(query: {
-    status?: string;
-    vasType?: string;
-    customerId?: string;
-    q?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
+  async list(
+    query: {
+      status?: string;
+      vasType?: string;
+      customerId?: string;
+      q?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    options?: { portalCustomerId?: string },
+  ) {
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
-    const wh = query.customerId ? null : scopedWarehouseId();
+    const wh = options?.portalCustomerId ? null : scopedWarehouseId();
     if (wh === NO_WAREHOUSE_SENTINEL) {
       return { data: [], pagination: { page, pageSize, total: 0 } };
     }
 
     const where: Record<string, unknown> = {};
     if (wh) where.warehouseId = wh;
-    if (query.customerId?.trim()) where.customerId = query.customerId.trim();
+    if (options?.portalCustomerId) {
+      where.customerId = options.portalCustomerId;
+    } else if (query.customerId?.trim()) {
+      where.customerId = query.customerId.trim();
+    }
     if (query.status?.trim()) where.status = query.status.trim();
     if (query.vasType?.trim()) where.vasType = query.vasType.trim();
     if (query.q?.trim()) {

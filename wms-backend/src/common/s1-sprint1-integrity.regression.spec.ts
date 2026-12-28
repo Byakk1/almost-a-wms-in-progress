@@ -7,6 +7,7 @@ import { PutawayTasksService } from '../putaway-tasks/putaway-tasks.service';
 import { InventoryTransactionService } from './inventory-transaction.service';
 import { StaleStateException } from './stale-state.exception';
 import { isCheckViolation } from './doc-no';
+import { JwtService } from '@nestjs/jwt';
 import { PrincipalThrottlerGuard, PublicIpThrottlerGuard } from './guards/principal-throttler.guard';
 
 describe('Sprint 1 Integrity Regression Suite (S1-T1 .. S1-T4)', () => {
@@ -447,11 +448,20 @@ describe('Sprint 1 Integrity Regression Suite (S1-T1 .. S1-T4)', () => {
       }) as any;
 
     it('PublicIpThrottlerGuard skips default IP bucket for authenticated requests while enforcing nat_burst', async () => {
+      const prevSecret = process.env.JWT_SECRET;
+      process.env.JWT_SECRET =
+        prevSecret && prevSecret.length >= 32
+          ? prevSecret
+          : 's1_test_jwt_secret_key_at_least_32_characters_long';
+      const signedJwt = new JwtService().sign(
+        { sub: 'u_s1_throttle' },
+        { secret: process.env.JWT_SECRET, expiresIn: '15m' },
+      );
       const reflector = { getAllAndOverride: jest.fn(() => false) } as any;
       const guard = new PublicIpThrottlerGuard({} as any, {} as any, reflector);
       const superSpy = jest.spyOn(Object.getPrototypeOf(PublicIpThrottlerGuard.prototype), 'handleRequest').mockResolvedValue(true);
 
-      const authReq = { headers: { authorization: 'Bearer valid.jwt.token' }, ip: '10.0.0.1' };
+      const authReq = { headers: { authorization: `Bearer ${signedJwt}` }, ip: '10.0.0.1' };
       await (guard as any).handleRequest({ context: makeCtx(authReq), throttler: { name: 'default' } });
       expect(superSpy).not.toHaveBeenCalled();
 
@@ -463,6 +473,8 @@ describe('Sprint 1 Integrity Regression Suite (S1-T1 .. S1-T4)', () => {
       await (guard as any).handleRequest({ context: makeCtx(unauthReq), throttler: { name: 'default' } });
       expect(superSpy).toHaveBeenCalledTimes(1);
       superSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevSecret;
     });
 
     it('PrincipalThrottlerGuard tracks authenticated user/API key independently of shared NAT IP', async () => {
