@@ -327,6 +327,22 @@ export const RECEIVING_DISCREPANCY_TRANSITIONS: TransitionMap<string> = {
   CLOSED:           [], // terminal
 };
 
+// ─── PRD-407: Formal Credit Note & Customer Bill Dispute State Machines ──
+
+export const CREDIT_NOTE_TRANSITIONS: TransitionMap<string> = {
+  DRAFT:    ['APPROVED', 'VOID'],
+  APPROVED: ['APPLIED', 'VOID'],
+  APPLIED:  [], // terminal
+  VOID:     [], // terminal
+};
+
+export const BILL_DISPUTE_TRANSITIONS: TransitionMap<string> = {
+  OPEN:              ['UNDER_REVIEW', 'RESOLVED_CREDITED', 'RESOLVED_REJECTED'],
+  UNDER_REVIEW:      ['RESOLVED_CREDITED', 'RESOLVED_REJECTED'],
+  RESOLVED_CREDITED: [], // terminal
+  RESOLVED_REJECTED: [], // terminal
+};
+
 // ─── Status labels (operator-facing messages) ───────────────────────
 // Same wording as the status tags on the frontend list pages.
 
@@ -431,6 +447,18 @@ const STATUS_LABELS = new Map<TransitionMap<string>, Record<string, string>>([
     REJECTED: '货主已驳回',
     RESOLVED: '已执行处置',
     CLOSED: '已关闭',
+  }],
+  [CREDIT_NOTE_TRANSITIONS, {
+    DRAFT: '草稿待审',
+    APPROVED: '已审核待冲抵',
+    APPLIED: '已冲抵入账',
+    VOID: '已作废',
+  }],
+  [BILL_DISPUTE_TRANSITIONS, {
+    OPEN: '待受理争议',
+    UNDER_REVIEW: '财务核查中',
+    RESOLVED_CREDITED: '已裁定调减',
+    RESOLVED_REJECTED: '已驳回争议',
   }],
 ]);
 

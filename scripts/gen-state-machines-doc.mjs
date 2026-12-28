@@ -61,6 +61,8 @@ const DOMAIN_GROUPS = [
       'CREDIT_APP_TRANSITIONS',
       'MANUAL_CHARGE_TRANSITIONS',
       'CARRIER_BILL_IMPORT_TRANSITIONS',
+      'CREDIT_NOTE_TRANSITIONS',
+      'BILL_DISPUTE_TRANSITIONS',
     ],
   },
   {
@@ -109,6 +111,8 @@ const FRIENDLY_NAMES = {
   CREDIT_APP_TRANSITIONS: 'Credit Limit Application',
   MANUAL_CHARGE_TRANSITIONS: 'Manual Charge / Claim Credit',
   CARRIER_BILL_IMPORT_TRANSITIONS: 'Carrier Invoice Reconciliation',
+  CREDIT_NOTE_TRANSITIONS: 'Formal Credit Note (Invoice Adjustment)',
+  BILL_DISPUTE_TRANSITIONS: 'Customer Invoice Dispute Case',
   VAS_WORK_ORDER_TRANSITIONS: 'VAS Work Order (Relabel / Kit / Refurb)',
   LPN_CONTAINER_TRANSITIONS: 'FBA LPN Container (Pallet / Carton)',
   FBA_ORDER_TRANSITIONS: 'FBA Prep & Dispatch Order',

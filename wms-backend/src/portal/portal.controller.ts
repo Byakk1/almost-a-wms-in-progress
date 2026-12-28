@@ -7,6 +7,8 @@ import { PortalService } from './portal.service';
 import { UnclaimedService } from '../unclaimed/unclaimed.service';
 import { PortalClaimRequestDto } from '../unclaimed/dto/unclaimed.dto';
 import { ReceivablesService } from '../finance-ops/receivables.service';
+import { CreditNotesService } from '../finance-ops/credit-notes.service';
+import { CreateBillDisputeDto } from '../finance-ops/dto/global-finance.dto';
 import { AnnouncementsService } from '../org-system/announcements.service';
 import { ExportsService } from '../exports/exports.service';
 import { IntegrationsService } from '../integrations/integrations.service';
@@ -56,6 +58,7 @@ export class PortalController {
     private readonly vasService: VasService,
     private readonly evidenceService: EvidenceService,
     private readonly receivingDiscrepancies: ReceivingDiscrepanciesService,
+    private readonly creditNotes: CreditNotesService,
   ) {}
 
   private portalActor(req: PortalReq) {
@@ -228,6 +231,23 @@ export class PortalController {
         { ...dto, customerId: req.user.customerId },
         req.user.sub,
       ),
+    );
+  }
+
+  // ─── PRD-407: Customer Portal Invoice Disputes (Tenant-Isolated) ──────
+
+  @Get('disputes')
+  async myBillDisputes(@Req() req: PortalReq) {
+    return ok(await this.creditNotes.listBillDisputes({ customerId: req.user.customerId }));
+  }
+
+  @Post('disputes')
+  async submitBillDispute(@Req() req: PortalReq, @Body() dto: CreateBillDisputeDto) {
+    return ok(
+      await this.creditNotes.createBillDispute(dto, {
+        portalCustomerId: req.user.customerId,
+        operatorId: req.user.sub,
+      }),
     );
   }
 

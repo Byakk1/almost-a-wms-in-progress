@@ -5,10 +5,11 @@ import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
 import { V4Card, V4PageHeader, V4Segmented } from '../../../components/v4';
 import PnlLmsPanel from './PnlLmsPanel';
+import GlobalFinancePanel, { type GlobalFinanceMode } from './GlobalFinancePanel';
 
 const LedgerCreditPage: React.FC = () => {
   const { tr } = useI18n();
-  const [tab, setTab] = useState<'manual' | 'credit' | 'storage' | 'ledger' | 'pnl' | 'lms'>('manual');
+  const [tab, setTab] = useState<'manual' | 'credit' | 'storage' | 'ledger' | 'pnl' | 'lms' | GlobalFinanceMode>('manual');
   const [manualCharges, setManualCharges] = useState<any[]>([]);
   const [creditApps, setCreditApps] = useState<any[]>([]);
   const [storageFees, setStorageFees] = useState<any[]>([]);
@@ -122,6 +123,10 @@ const LedgerCreditPage: React.FC = () => {
               { value: 'ledger', label: `${tr('All Fee Ledger', '全链路费用查询')} (${feeLedger.length})` },
               { value: 'pnl', label: tr('Customer P&L', '客户真实毛利 P&L') },
               { value: 'lms', label: tr('LMS Lite (UPH/LPH)', '员工工时绩效') },
+              { value: 'arAging', label: tr('AR Aging & Dunning', '应收账龄与催收') },
+              { value: 'creditNotes', label: tr('Credit Notes', '贷项通知单') },
+              { value: 'disputes', label: tr('Disputes', '账单争议') },
+              { value: 'entitiesFx', label: tr('Entities & FX', '多法人与汇率') },
             ]}
           />
         </div>
@@ -249,6 +254,10 @@ const LedgerCreditPage: React.FC = () => {
 
         {(tab === 'pnl' || tab === 'lms') && (
           <PnlLmsPanel mode={tab} warehouses={warehouses} />
+        )}
+
+        {(tab === 'arAging' || tab === 'creditNotes' || tab === 'disputes' || tab === 'entitiesFx') && (
+          <GlobalFinancePanel mode={tab} />
         )}
       </V4Card>
 

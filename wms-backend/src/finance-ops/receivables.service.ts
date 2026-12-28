@@ -229,8 +229,10 @@ export class ReceivablesService {
         if (bill && (bill.status === 'unpaid' || bill.status === 'partially_paid')) {
           const billTotal = round2(Number(bill.amount));
           const prevPaid = round2(Number(bill.paidAmount ?? 0));
-          const nextPaid = round2(Math.min(billTotal, prevPaid + creditedAmount));
-          const isFullSettlement = nextPaid >= billTotal;
+          const prevCredited = round2(Number((bill as any).creditedAmount ?? 0));
+          const netPayable = round2(Math.max(0, billTotal - prevCredited));
+          const nextPaid = round2(Math.min(netPayable, prevPaid + creditedAmount));
+          const isFullSettlement = nextPaid + prevCredited >= billTotal - 0.005;
           const nextBillStatus = isFullSettlement ? 'paid' : 'partially_paid';
           assertTransition(bill.status, nextBillStatus, BILL_TRANSITIONS, '账单');
           await tx.customerBill.update({
@@ -381,7 +383,7 @@ export class ReceivablesService {
           refType: 'CURRENCY_EXCHANGE',
           refId: fx.id,
           operatorId: operatorId || null,
-          description: `余额兑换入账 ${fx.exchangeNo}（${dto.fromAmount} ${fromCurrency} -> ${toAmount} ${toCurrency} @ ${rate}）`,
+          description: `外币充值折算入账（Foreign-Currency Top-Up）${fx.exchangeNo}（实收 ${dto.fromAmount} ${fromCurrency} -> 入账 ${toAmount} ${toCurrency} @ ${rate}）`,
         },
       });
 
@@ -389,9 +391,18 @@ export class ReceivablesService {
         {
           entityType: 'CurrencyExchangeRecord',
           entityId: fx.id,
-          action: 'EXCHANGE',
-          afterData: { exchangeNo: fx.exchangeNo, fromCurrency, fromAmount: dto.fromAmount, toCurrency, toAmount, rate },
-          description: `登记客户 ${customer.name} 余额兑换 ${fx.exchangeNo}`,
+          action: 'FOREIGN_CURRENCY_TOPUP',
+          afterData: {
+            exchangeNo: fx.exchangeNo,
+            mode: 'FOREIGN_CURRENCY_TOPUP',
+            fromCurrency,
+            fromAmount: dto.fromAmount,
+            toCurrency,
+            toAmount,
+            rate,
+            remark: dto.remark?.trim() || null,
+          },
+          description: `登记客户 ${customer.name} 外币充值折算入账 ${fx.exchangeNo}（${dto.fromAmount} ${fromCurrency} -> ${toAmount} ${toCurrency}）`,
         },
         tx,
       );

@@ -6,14 +6,14 @@ import * as yaml from 'js-yaml';
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 describe('Milestone C · Commit 1: Code-Generated State Machines & Static OpenAPI 3.0 Spec', () => {
-  it('docs/architecture/state-machines.md stays in sync with state-machine.ts and covers all 31 machines', () => {
+  it('docs/architecture/state-machines.md stays in sync with state-machine.ts and covers all 33 machines', () => {
     const res = spawnSync(
       process.execPath,
       [path.join(REPO_ROOT, 'scripts', 'gen-state-machines-doc.mjs'), '--check'],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     );
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain('31 machines verified in sync');
+    expect(res.stdout).toContain('33 machines verified in sync');
 
     const md = fs.readFileSync(
       path.join(REPO_ROOT, 'docs', 'architecture', 'state-machines.md'),
@@ -24,6 +24,8 @@ describe('Milestone C · Commit 1: Code-Generated State Machines & Static OpenAP
     expect(md).toContain('stateDiagram-v2');
     expect(md).toContain('#receiving_transitions');
     expect(md).toContain('#outbound_transitions');
+    expect(md).toContain('#credit_note_transitions');
+    expect(md).toContain('#bill_dispute_transitions');
     expect(md).toContain('ON_HOLD_PRICING');
     expect(md).not.toContain('<br/>');
   });

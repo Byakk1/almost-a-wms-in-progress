@@ -5,6 +5,18 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { FinanceTemplatesService } from './finance-templates.service';
 import { ReceivablesService } from './receivables.service';
 import { ProfitabilityService } from './profitability.service';
+import { CreditNotesService } from './credit-notes.service';
+import { GlobalFinanceService } from './global-finance.service';
+import {
+  CreateBillDisputeDto,
+  CreateBillingEntityDto,
+  CreateCreditNoteDto,
+  ResolveBillDisputeDto,
+  RunArDunningDto,
+  SyncAccountingDto,
+  SyncFxFeedDto,
+  UpdateBillingEntityDto,
+} from './dto/global-finance.dto';
 import {
   AddZoneSchemeEntriesDto,
   ApplyWeightTemplateDto,
@@ -25,7 +37,7 @@ import {
   ZoneSchemeEntryDto,
 } from './dto/finance-ops.dto';
 
-type StaffReq = { user?: { sub?: string } };
+type StaffReq = { user?: { sub?: string; role?: string } };
 
 @RequireModule('billing')
 @Controller('finance-ops')
@@ -34,6 +46,8 @@ export class FinanceOpsController {
     private readonly templates: FinanceTemplatesService,
     private readonly receivables: ReceivablesService,
     private readonly profitability: ProfitabilityService,
+    private readonly creditNotes: CreditNotesService,
+    private readonly globalFinance: GlobalFinanceService,
   ) {}
 
   // ─── Zone Schemes & Weight Templates (M6.2) ──────────────────────────
@@ -268,5 +282,135 @@ export class FinanceOpsController {
   @Get('lms-leaderboard')
   async lmsLeaderboard(@Query('period') period?: string, @Query('warehouseId') warehouseId?: string) {
     return ok(await this.profitability.lmsLeaderboard({ period, warehouseId }));
+  }
+
+  // ─── PRD-407: Multi-Entity Billing, Credit Notes, Disputes, AR Aging, QBO/Xero & FX ──
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('billing-entities')
+  async listBillingEntities() {
+    return ok(await this.globalFinance.listBillingEntities());
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('billing-entities')
+  async createBillingEntity(@Body() dto: CreateBillingEntityDto, @Req() req: StaffReq) {
+    return ok(await this.globalFinance.createBillingEntity(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Put('billing-entities/:id')
+  async updateBillingEntity(
+    @Param('id') id: string,
+    @Body() dto: UpdateBillingEntityDto,
+    @Req() req: StaffReq,
+  ) {
+    return ok(await this.globalFinance.updateBillingEntity(id, dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('credit-notes')
+  async listCreditNotes(
+    @Query('customerId') customerId?: string,
+    @Query('billId') billId?: string,
+    @Query('status') status?: string,
+  ) {
+    return ok(await this.creditNotes.listCreditNotes({ customerId, billId, status }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-notes')
+  async createCreditNote(@Body() dto: CreateCreditNoteDto, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.createCreditNote(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-notes/:id/approve')
+  async approveCreditNote(@Param('id') id: string, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.approveCreditNote(id, req.user?.sub, req.user?.role));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-notes/:id/apply')
+  async applyCreditNote(@Param('id') id: string, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.applyCreditNote(id, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('credit-notes/:id/void')
+  async voidCreditNote(@Param('id') id: string, @Body() body: { reason?: string }, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.voidCreditNote(id, body?.reason, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('disputes')
+  async listBillDisputes(
+    @Query('customerId') customerId?: string,
+    @Query('billId') billId?: string,
+    @Query('status') status?: string,
+  ) {
+    return ok(await this.creditNotes.listBillDisputes({ customerId, billId, status }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Post('disputes')
+  async createBillDispute(@Body() dto: CreateBillDisputeDto, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.createBillDispute(dto, { operatorId: req.user?.sub }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('disputes/:id/review')
+  async reviewBillDispute(@Param('id') id: string, @Req() req: StaffReq) {
+    return ok(await this.creditNotes.reviewBillDispute(id, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('disputes/:id/resolve')
+  async resolveBillDispute(
+    @Param('id') id: string,
+    @Body() dto: ResolveBillDisputeDto,
+    @Req() req: StaffReq,
+  ) {
+    return ok(await this.creditNotes.resolveBillDispute(id, dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Get('ar-aging')
+  async getArAging(@Query('asOf') asOf?: string) {
+    return ok(await this.globalFinance.getArAging(asOf));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('ar-dunning/run')
+  async runArDunning(@Body() dto: RunArDunningDto, @Req() req: StaffReq) {
+    return ok(await this.globalFinance.runArDunning(dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('accounting/sync-bill/:billId')
+  async syncBillToAccounting(
+    @Param('billId') billId: string,
+    @Body() dto: SyncAccountingDto,
+    @Req() req: StaffReq,
+  ) {
+    return ok(await this.globalFinance.syncBillToAccounting(billId, dto, req.user?.sub));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Get('accounting/gl-journal')
+  async exportGlJournal(@Query('period') period?: string) {
+    return ok(await this.globalFinance.exportGlJournal({ period }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE', 'CUSTOMER_SERVICE')
+  @Get('fx-history')
+  async listFxRateHistory(@Query('currencyCode') currencyCode?: string, @Query('limit') limit?: string) {
+    return ok(await this.globalFinance.listFxRateHistory({ currencyCode, limit: limit ? Number(limit) : undefined }));
+  }
+
+  @Roles('SUPER_ADMIN', 'FINANCE')
+  @Post('fx-sync')
+  async syncFxRates(@Body() dto: SyncFxFeedDto, @Req() req: StaffReq) {
+    return ok(await this.globalFinance.syncFxRatesFromFeed(dto, req.user?.sub));
   }
 }

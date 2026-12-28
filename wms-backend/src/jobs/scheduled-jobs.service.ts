@@ -7,6 +7,7 @@ import { StorageSnapshotService } from '../storage/storage-snapshot.service';
 import { ReplenishmentService } from '../replenishment/replenishment.service';
 import { WavesService } from '../waves/waves.service';
 import { SystemModulesService } from '../common/system-modules.service';
+import { GlobalFinanceService } from '../finance-ops/global-finance.service';
 import { JobLockService } from './job-lock.service';
 
 export const REGISTERED_JOBS = [
@@ -21,6 +22,8 @@ export const REGISTERED_JOBS = [
   'location.reservation.expire',
   'replenishment.scan',
   'wave.auto_dispatch',
+  'ar.dunning',
+  'fx.sync',
 ] as const;
 
 export type RegisteredJobName = (typeof REGISTERED_JOBS)[number];
@@ -45,6 +48,7 @@ export class ScheduledJobsService implements OnModuleInit {
     @Optional() private readonly replenishment?: ReplenishmentService,
     @Optional() private readonly waves?: WavesService,
     @Optional() private readonly systemModules?: SystemModulesService,
+    @Optional() private readonly globalFinance?: GlobalFinanceService,
   ) {}
 
   private isCronEnabled(): boolean {
@@ -134,6 +138,18 @@ export class ScheduledJobsService implements OnModuleInit {
   async tickWaveAutoDispatch() {
     if (!this.isCronEnabled()) return;
     await this.runJobNow('wave.auto_dispatch');
+  }
+
+  @Cron('0 8 * * *')
+  async tickArDunning() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('ar.dunning');
+  }
+
+  @Cron('0 1 * * *')
+  async tickFxSync() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('fx.sync');
   }
 
   async expireOverdueLocationReservations(): Promise<{ expiredCount: number }> {
@@ -289,6 +305,17 @@ export class ScheduledJobsService implements OnModuleInit {
       case 'wave.auto_dispatch':
         return this.lock.runWithLock<unknown>('wave.auto_dispatch', 90, async () =>
           this.waves ? this.waves.runDueTemplates() : { skipped: true },
+        );
+      case 'ar.dunning':
+        if (this.systemModules && !(await this.systemModules.isModuleEnabled('billing'))) {
+          return { acquired: false, result: { skipped: true, reason: 'BILLING_MODULE_DISABLED' } };
+        }
+        return this.lock.runWithLock<unknown>('ar.dunning', 180, async () =>
+          this.globalFinance ? this.globalFinance.runArDunning({}) : { skipped: true },
+        );
+      case 'fx.sync':
+        return this.lock.runWithLock<unknown>('fx.sync', 120, async () =>
+          this.globalFinance ? this.globalFinance.syncFxRatesFromFeed({ source: 'ECB' }) : { skipped: true },
         );
       default:
         throw new BadRequestException(
