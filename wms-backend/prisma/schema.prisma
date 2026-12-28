@@ -121,6 +121,8 @@ model Warehouse {
   timezone        String           @default("UTC")
   unitSystem      String           @default("METRIC") // PRD-304: METRIC (kg/cm/CBM) | IMPERIAL (lb/oz/in/cu.ft)
   hourlyLaborRate Decimal          @default(22.00) @db.Decimal(10, 2) // PRD-312: LMS Lite 仓内标准人工时薪
+  billingEntityId String? // PRD-407: Optional legal billing subsidiary
+  billingEntity   BillingEntity?   @relation(fields: [billingEntityId], references: [id], onDelete: SetNull)
   isActive        Boolean          @default(true)
   users           User[]
   locations       Location[]
@@ -168,6 +170,8 @@ model Warehouse {
   receivingDiscrepancies ReceivingDiscrepancy[]
   createdAt             DateTime            @default(now())
   updatedAt         DateTime           @updatedAt
+
+  @@index([billingEntityId])
 }
 
 model Customer {
@@ -191,6 +195,7 @@ model Customer {
   minMonthlyCharge   Decimal?       @db.Decimal(14, 2) // Phase 0 (PRD-303): 月最低消费保底金额
   freeStorageDays    Int? // Phase 0 (PRD-303): 入库免仓租天数（优先于价卡默认免租档）
   invoiceLocale      String         @default("en-US") // Phase 1 (PRD-308): en-US | zh-CN 账单导出语言
+  paymentTermDays    Int            @default(15) // PRD-407: Net-7 / Net-15 / Net-30 / Net-45 / Net-60 payment terms
   status             CustomerStatus @default(ACTIVE)
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
@@ -229,6 +234,8 @@ model Customer {
   evidenceFiles         EvidenceFile[]
   receivingDiscrepancies ReceivingDiscrepancy[]
   surcharges            Surcharge[]
+  creditNotes           CreditNote[]
+  billDisputes          BillDispute[]
 
   @@index([salesOwnerId])
   @@index([departmentId])
@@ -758,18 +765,107 @@ model CustomerBill {
   // E4: snapshot of the billing entity's tax registration number at generation.
   taxRegistrationNo String?
   // E4: set when finalize() clears a provisional bill.
-  finalizedAt       DateTime?
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  finalizedAt          DateTime?
+  // PRD-407: formal credit notes & external accounting sync (QBO / Xero / GL)
+  creditedAmount       Decimal   @default(0) @db.Decimal(14, 2)
+  billingEntityId      String?
+  accountingProvider   String? // QUICKBOOKS_ONLINE | XERO | GL_JOURNAL
+  externalAccountingId String?
+  accountingSyncedAt   DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
   items          BillItem[]
   chargeDetails  BillChargeDetail[]
   paymentNotices PaymentNotice[]
   manualCharges  ManualCharge[]
+  creditNotes    CreditNote[]
+  disputes       BillDispute[]
 
   // One bill per customer-month. generate() checks first, but two concurrent
   // calls both pass that check; only the database can refuse the second.
   @@unique([customerId, period])
+  @@index([billingEntityId])
+  @@index([status, dueDate])
+}
+
+// ─── PRD-407: Multi-Entity Subsidiaries, Credit Notes, Disputes & FX History ──
+
+model BillingEntity {
+  id              String      @id @default(cuid())
+  code            String      @unique
+  legalName       String
+  countryCode     String // ISO-2 e.g. CA, US, GB, AU, DE
+  taxRegNo        String?
+  defaultCurrency String      @default("CAD")
+  bankDetailsJson Json?
+  isActive        Boolean     @default(true)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  warehouses      Warehouse[]
+
+  @@index([countryCode, isActive])
+}
+
+model CreditNote {
+  id                   String       @id @default(cuid())
+  creditNoteNo         String       @unique // CN-YYMMDD-NNNN
+  billId               String
+  bill                 CustomerBill @relation(fields: [billId], references: [id], onDelete: Restrict)
+  customerId           String
+  customer             Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  billingEntityId      String?
+  status               String       @default("DRAFT") // DRAFT | APPROVED | APPLIED | VOID
+  reason               String
+  amount               Decimal      @db.Decimal(14, 2)
+  currency             String       @default("CAD")
+  appliedAt            DateTime?
+  accountingProvider   String?
+  externalAccountingId String?
+  accountingSyncedAt   DateTime?
+  createdBy            String?
+  approvedBy           String?
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+
+  @@index([billId, status])
+  @@index([customerId, status])
+}
+
+model BillDispute {
+  id                 String       @id @default(cuid())
+  disputeNo          String       @unique // DSP-YYMMDD-NNNN
+  billId             String
+  bill               CustomerBill @relation(fields: [billId], references: [id], onDelete: Restrict)
+  billChargeDetailId String?
+  customerId         String
+  customer           Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  status             String       @default("OPEN") // OPEN | UNDER_REVIEW | RESOLVED_CREDITED | RESOLVED_REJECTED
+  disputedAmount     Decimal      @db.Decimal(14, 2)
+  currency           String       @default("CAD")
+  reason             String
+  evidenceUrlsJson   Json?
+  resolutionNote     String?
+  creditNoteId       String?
+  resolvedBy         String?
+  resolvedAt         DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  @@index([billId, status])
+  @@index([customerId, status])
+}
+
+model CurrencyRateHistory {
+  id            String   @id @default(cuid())
+  currencyCode  String
+  effectiveDate DateTime @db.Date
+  rateToBase    Decimal  @db.Decimal(12, 6)
+  source        String   @default("MANUAL") // MANUAL | ECB | OPENEXCHANGERATES
+  createdAt     DateTime @default(now())
+
+  @@unique([currencyCode, effectiveDate])
+  @@index([currencyCode, effectiveDate])
 }
 
 model BillItem {

@@ -54,9 +54,28 @@ const CA_PROVINCES: Record<string, string> = {
   YT: 'YT', YUKON: 'YT',
 };
 
-// ─── Countries: ISO 3166-1 alpha-2 codes plus the names seen in data ──
-// A destination whose country is not in this table is UNRESOLVED, never
-// guessed: an unknown country must surface as a warning, not as a 0% line.
+// ─── PRD-407: United States 50 states + DC (for US domestic warehouse nexus tax) ──
+const US_STATES: Record<string, string> = {
+  AL: 'AL', ALABAMA: 'AL', AK: 'AK', ALASKA: 'AK', AZ: 'AZ', ARIZONA: 'AZ',
+  AR: 'AR', ARKANSAS: 'AR', CA: 'CA', CALIFORNIA: 'CA', CO: 'CO', COLORADO: 'CO',
+  CT: 'CT', CONNECTICUT: 'CT', DE: 'DE', DELAWARE: 'DE', DC: 'DC', 'DISTRICT OF COLUMBIA': 'DC',
+  FL: 'FL', FLORIDA: 'FL', GA: 'GA', GEORGIA: 'GA', HI: 'HI', HAWAII: 'HI',
+  ID: 'ID', IDAHO: 'ID', IL: 'IL', ILLINOIS: 'IL', IN: 'IN', INDIANA: 'IN',
+  IA: 'IA', IOWA: 'IA', KS: 'KS', KANSAS: 'KS', KY: 'KY', KENTUCKY: 'KY',
+  LA: 'LA', LOUISIANA: 'LA', ME: 'ME', MAINE: 'ME', MD: 'MD', MARYLAND: 'MD',
+  MA: 'MA', MASSACHUSETTS: 'MA', MI: 'MI', MICHIGAN: 'MI', MN: 'MN', MINNESOTA: 'MN',
+  MS: 'MS', MISSISSIPPI: 'MS', MO: 'MO', MISSOURI: 'MO', MT: 'MT', MONTANA: 'MT',
+  NE: 'NE', NEBRASKA: 'NE', NV: 'NV', NEVADA: 'NV', NH: 'NH', 'NEW HAMPSHIRE': 'NH',
+  NJ: 'NJ', 'NEW JERSEY': 'NJ', NM: 'NM', 'NEW MEXICO': 'NM', NY: 'NY', 'NEW YORK': 'NY',
+  NC: 'NC', 'NORTH CAROLINA': 'NC', ND: 'ND', 'NORTH DAKOTA': 'ND', OH: 'OH', OHIO: 'OH',
+  OK: 'OK', OKLAHOMA: 'OK', OR: 'OR', OREGON: 'OR', PA: 'PA', PENNSYLVANIA: 'PA',
+  RI: 'RI', 'RHODE ISLAND': 'RI', SC: 'SC', 'SOUTH CAROLINA': 'SC', SD: 'SD', 'SOUTH DAKOTA': 'SD',
+  TN: 'TN', TENNESSEE: 'TN', TX: 'TX', TEXAS: 'TX', UT: 'UT', UTAH: 'UT',
+  VT: 'VT', VERMONT: 'VT', VA: 'VA', VIRGINIA: 'VA', WA: 'WA', WASHINGTON: 'WA',
+  WV: 'WV', 'WEST VIRGINIA': 'WV', WI: 'WI', WISCONSIN: 'WI', WY: 'WY', WYOMING: 'WY',
+};
+
+// ─── Countries: ISO 3166-1 alpha-2 codes plus common names (CA/US/UK/AU/EU/APAC) ──
 const COUNTRIES: Record<string, string> = {
   CA: 'CA', CANADA: 'CA',
   AU: 'AU', AUSTRALIA: 'AU',
@@ -69,8 +88,30 @@ const COUNTRIES: Record<string, string> = {
   SG: 'SG', SINGAPORE: 'SG',
   DE: 'DE', GERMANY: 'DE',
   FR: 'FR', FRANCE: 'FR',
+  NL: 'NL', NETHERLANDS: 'NL',
+  ES: 'ES', SPAIN: 'ES',
+  IT: 'IT', ITALY: 'IT',
+  PL: 'PL', POLAND: 'PL',
+  BE: 'BE', BELGIUM: 'BE',
+  SE: 'SE', SWEDEN: 'SE',
+  IE: 'IE', IRELAND: 'IE',
+  AT: 'AT', AUSTRIA: 'AT',
+  CZ: 'CZ', 'CZECH REPUBLIC': 'CZ', CZECHIA: 'CZ',
+  PT: 'PT', PORTUGAL: 'PT',
+  DK: 'DK', DENMARK: 'DK',
+  FI: 'FI', FINLAND: 'FI',
   MX: 'MX', MEXICO: 'MX',
 };
+
+export const EU_VAT_COUNTRIES = new Set([
+  'DE', 'FR', 'NL', 'ES', 'IT', 'PL', 'BE', 'SE', 'IE', 'AT', 'CZ', 'PT', 'DK', 'FI',
+]);
+
+/** Canonical US state code for a raw state string, or null when unknown. */
+export function normalizeUsState(region: string | null | undefined): string | null {
+  if (!region) return null;
+  return US_STATES[key(region)] ?? null;
+}
 
 /** ISO country code for a raw country string, or null when unknown. */
 export function normalizeCountry(country: string | null | undefined): string | null {
@@ -95,6 +136,7 @@ export function normalizeCaProvince(region: string | null | undefined): string |
 export function normalizeDestination(
   country: string | null | undefined,
   region: string | null | undefined,
+  originCountry?: string | null,
 ): Destination {
   const countryCode = normalizeCountry(country);
   if (!countryCode) return UNRESOLVED;
@@ -104,7 +146,14 @@ export function normalizeDestination(
     return province ? { countryCode, jurisdiction: province } : UNRESOLVED;
   }
 
-  // Non-CA: the EXPORT row is keyed on the country itself (decision 2).
+  // PRD-407: US domestic warehouse shipments resolve state-level nexus jurisdiction (US/CA, US/NY, etc.)
+  // while cross-border shipments into US remain { countryCode: 'US', jurisdiction: 'US' } for 0% export.
+  if (countryCode === 'US' && originCountry?.trim().toUpperCase() === 'US') {
+    const state = normalizeUsState(region);
+    if (state) return { countryCode: 'US', jurisdiction: state };
+  }
+
+  // Non-CA (UK GB VAT, AU GST, EU VAT, or cross-border EXPORT): keyed on ISO-2 country code.
   return { countryCode, jurisdiction: countryCode };
 }
 

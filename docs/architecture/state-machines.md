@@ -6,7 +6,7 @@
 
 Every workflow status transition in Cherry WMS is enforced at runtime by `assertTransition()` in [`wms-backend/src/common/state-machine.ts`](../../wms-backend/src/common/state-machine.ts) and mathematically proven free of dangling edges, unreachable states, and livelocks by Z3 SMT in [`scripts/formal-verify-invariants.py`](../../scripts/formal-verify-invariants.py).
 
-- **Live State Machines:** 31 (157 states, 247 validated transitions)
+- **Live State Machines:** 33 (165 states, 256 validated transitions)
 - **CI Drift Guard:** `node scripts/gen-state-machines-doc.mjs --check`
 
 ---
@@ -89,6 +89,8 @@ flowchart LR
 | 29 | [FBA LPN Container (Pallet / Carton)](#lpn_container_transitions) | `LPN_CONTAINER_TRANSITIONS` | `IN_STORAGE` | `DISPATCHED` | 3 | 4 |
 | 30 | [Carrier Invoice Reconciliation](#carrier_bill_import_transitions) | `CARRIER_BILL_IMPORT_TRANSITIONS` | `UPLOADED` | `CLOSED` | 3 | 3 |
 | 31 | [ASN Receiving Discrepancy](#receiving_discrepancy_transitions) | `RECEIVING_DISCREPANCY_TRANSITIONS` | `OPEN` | `CLOSED` | 6 | 13 |
+| 32 | [Formal Credit Note (Invoice Adjustment)](#credit_note_transitions) | `CREDIT_NOTE_TRANSITIONS` | `DRAFT` | `APPLIED`, `VOID` | 4 | 4 |
+| 33 | [Customer Invoice Dispute Case](#bill_dispute_transitions) | `BILL_DISPUTE_TRANSITIONS` | `OPEN` | `RESOLVED_CREDITED`, `RESOLVED_REJECTED` | 4 | 5 |
 
 ---
 
@@ -485,6 +487,37 @@ stateDiagram-v2
     UPLOADED --> CLOSED
     RECONCILED --> CLOSED
     CLOSED --> [*]
+```
+
+### `CREDIT_NOTE_TRANSITIONS`
+
+**Formal Credit Note (Invoice Adjustment)** — 4 states, 4 transitions.
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT
+    DRAFT --> APPROVED
+    DRAFT --> VOID
+    APPROVED --> APPLIED
+    APPROVED --> VOID
+    APPLIED --> [*]
+    VOID --> [*]
+```
+
+### `BILL_DISPUTE_TRANSITIONS`
+
+**Customer Invoice Dispute Case** — 4 states, 5 transitions.
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN
+    OPEN --> UNDER_REVIEW
+    OPEN --> RESOLVED_CREDITED
+    OPEN --> RESOLVED_REJECTED
+    UNDER_REVIEW --> RESOLVED_CREDITED
+    UNDER_REVIEW --> RESOLVED_REJECTED
+    RESOLVED_CREDITED --> [*]
+    RESOLVED_REJECTED --> [*]
 ```
 
 ---

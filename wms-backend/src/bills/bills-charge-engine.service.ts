@@ -148,7 +148,9 @@ export class BillsChargeEngineService {
           where: {
             isActive: true,
             effectiveFrom: { lte: at },
-            OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
+            // PRD-407: Load all tax windows overlapping [queryFrom, at] so mid-month
+            // tax rate changes resolve at each event's exact timestamp.
+            OR: [{ effectiveTo: null }, { effectiveTo: { gt: queryFrom } }],
           },
           orderBy: { taxType: 'asc' },
         }),
@@ -415,13 +417,23 @@ export class BillsChargeEngineService {
       return matched[0] ?? null;
     };
 
-    // Pre-index all active TaxRates in memory once (0 per-event tax DB round-trips).
-    const taxByKey = new Map<string, TaxRateDef[]>();
+    // Pre-index all active TaxRates in memory once with their half-open [effectiveFrom, effectiveTo) windows
+    // so mid-month tax rate switches resolve accurately against each event's own timestamp (0 extra DB queries).
+    type IndexedTaxRow = {
+      def: TaxRateDef;
+      effectiveFrom: Date | null;
+      effectiveTo: Date | null;
+    };
+    const taxByKey = new Map<string, IndexedTaxRow[]>();
     for (const r of activeTaxRows) {
-      const def: TaxRateDef = {
-        jurisdiction: r.jurisdiction,
-        taxType: r.taxType,
-        ratePercent: Number(r.ratePercent),
+      const entry: IndexedTaxRow = {
+        def: {
+          jurisdiction: r.jurisdiction,
+          taxType: r.taxType,
+          ratePercent: Number(r.ratePercent),
+        },
+        effectiveFrom: r.effectiveFrom ?? null,
+        effectiveTo: r.effectiveTo ?? null,
       };
       const modes: Array<'DOMESTIC' | 'EXPORT' | 'ANY'> =
         r.taxType === 'EXPORT' ? ['EXPORT', 'ANY'] : ['DOMESTIC', 'ANY'];
@@ -432,14 +444,24 @@ export class BillsChargeEngineService {
           list = [];
           taxByKey.set(k, list);
         }
-        list.push(def);
+        list.push(entry);
       }
     }
     const taxesFor = (
       countryCode: string,
       jurisdiction: string,
       mode: 'DOMESTIC' | 'EXPORT' | 'ANY',
-    ): TaxRateDef[] => taxByKey.get(`${countryCode}/${jurisdiction}/${mode}`) ?? [];
+      evalAt: Date,
+    ): TaxRateDef[] => {
+      const rows = taxByKey.get(`${countryCode}/${jurisdiction}/${mode}`) ?? [];
+      return rows
+        .filter((row) => {
+          if (row.effectiveFrom && evalAt < row.effectiveFrom) return false;
+          if (row.effectiveTo && evalAt >= row.effectiveTo) return false;
+          return true;
+        })
+        .map((row) => row.def);
+    };
 
     // Pre-normalize SurchargeDef objects once outside fold(), resolving customer overrides over global rules.
     const effectiveSurchargeRows = resolveEffectiveSurcharges(
@@ -565,6 +587,7 @@ export class BillsChargeEngineService {
         });
       }
 
+      const evalInstant = source.eventDate ?? at;
       let taxes: TaxRateDef[] = [];
       if (dest.countryCode && dest.jurisdiction) {
         const mode: 'DOMESTIC' | 'EXPORT' | 'ANY' = originCountry
@@ -572,7 +595,11 @@ export class BillsChargeEngineService {
             ? 'DOMESTIC'
             : 'EXPORT'
           : 'ANY';
-        taxes = taxesFor(dest.countryCode, dest.jurisdiction, mode);
+        taxes = taxesFor(dest.countryCode, dest.jurisdiction, mode, evalInstant);
+        // US domestic nexus fallback: if state-specific row is not configured, fall back to US/US federal/default row
+        if (taxes.length === 0 && mode === 'DOMESTIC' && dest.countryCode === 'US' && dest.jurisdiction !== 'US') {
+          taxes = taxesFor('US', 'US', mode, evalInstant);
+        }
         if (mode === 'EXPORT' && taxes.length === 0) {
           taxes = [{ jurisdiction: dest.jurisdiction, taxType: 'EXPORT', ratePercent: 0 }];
         }
@@ -583,7 +610,6 @@ export class BillsChargeEngineService {
 
       const defs: SurchargeDef[] = [];
       const matchedConditionsByCode = new Map<string, string[]>();
-      const evalInstant = source.eventDate ?? at;
 
       for (let i = 0; i < preparedSurcharges.length; i++) {
         const ps = preparedSurcharges[i];
@@ -775,13 +801,16 @@ export class BillsChargeEngineService {
       let freight: number | null = null;
       let freightCard: string | undefined;
 
+      // PRD-407: Resolve rate cards at the order's actual shippedAt timestamp (not month-end atIso)
+      // so mid-month rate-card version switches price pre-switch and post-switch orders accurately.
+      const orderEventAtIso = (o.shippedAt ?? (o as any).createdAt ?? at).toISOString();
       const obSource = { sourceType: 'OUTBOUND_ORDER', sourceId: o.id, sourceNo: o.orderNo, eventDate: o.shippedAt };
       if (weight <= 0) {
         bump('出库单缺少重量，无法按重量档计费', obSource);
       } else {
         const h = await this.quoteHelper.tryQuoteScaled({
           customerId, type: 'FULFILLMENT', itemCode: 'OUTBOUND_HANDLING',
-          tierBasis: 'WEIGHT_KG', value: weight, at: atIso,
+          tierBasis: 'WEIGHT_KG', value: weight, at: orderEventAtIso,
           weightForScale: weight, qtyForScale: totalPieces,
         });
         if (h.amount === null) {
@@ -795,7 +824,7 @@ export class BillsChargeEngineService {
         if (totalPieces > 1) {
           const extraQty = totalPieces - 1;
           const ep = await this.quoteHelper.tryQuoteOptionalExtraPick({
-            customerId, extraQty, at: atIso,
+            customerId, extraQty, at: orderEventAtIso,
           });
           if (ep && ep.amount !== null && ep.amount > 0) {
             const convEp = convertCurrency(ep.amount, ep.currency, `出库续件费 ${o.orderNo}`);
@@ -833,7 +862,7 @@ export class BillsChargeEngineService {
               type: 'EXTRA',
               itemCode: 'PLATFORM_LABEL_PRINT_FEE',
               tierBasis: 'NONE',
-              at: atIso,
+              at: orderEventAtIso,
               weightForScale: 1,
               qtyForScale: Math.max(1, o.boxes?.length || 1),
             });
@@ -876,7 +905,7 @@ export class BillsChargeEngineService {
                 const f = await this.quoteHelper.tryQuoteScaled({
                   customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
                   origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-                  value: boxWeight, at: atIso, weightForScale: boxWeight, qtyForScale: 1,
+                  value: boxWeight, at: orderEventAtIso, weightForScale: boxWeight, qtyForScale: 1,
                 });
                 if (f.amount === null) {
                   bump(`基础运费无法计价（多箱第 ${idx + 1} 箱）：${f.reason}`, obSource);
@@ -892,7 +921,7 @@ export class BillsChargeEngineService {
               const f = await this.quoteHelper.tryQuoteScaled({
                 customerId, type: 'SHIPPING', carrier: o.carrier ?? undefined,
                 origin, destination: o.recipientZip, tierBasis: 'WEIGHT_KG',
-                value: weight, at: atIso, weightForScale: weight, qtyForScale: totalPieces,
+                value: weight, at: orderEventAtIso, weightForScale: weight, qtyForScale: totalPieces,
               });
               if (f.amount === null) {
                 bump(`基础运费无法计价：${f.reason}`, obSource);
@@ -917,8 +946,8 @@ export class BillsChargeEngineService {
           lb.carrierAccount?.ownerType === 'CUSTOMER',
       );
 
-      const dest = normalizeDestination(o.recipientCountry, o.recipientProvince);
       const originCountry = parseWarehouseAddress(o.warehouse?.address).countryCode;
+      const dest = normalizeDestination(o.recipientCountry, o.recipientProvince, originCountry);
       const extraSurcharges: SurchargeDef[] = [];
       const skipSurchargeCodes = new Set<string>();
 

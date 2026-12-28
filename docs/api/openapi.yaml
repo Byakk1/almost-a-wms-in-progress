@@ -2780,6 +2780,69 @@ paths:
           description: ''
       tags:
         - Fee
+  /api/v1/finance-ops/accounting/gl-journal:
+    get:
+      operationId: FinanceOpsController_exportGlJournal
+      parameters:
+        - in: query
+          name: period
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/accounting/sync-bill/{billId}:
+    post:
+      operationId: FinanceOpsController_syncBillToAccounting
+      parameters:
+        - in: path
+          name: billId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncAccountingDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/ar-aging:
+    get:
+      operationId: FinanceOpsController_getArAging
+      parameters:
+        - in: query
+          name: asOf
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/ar-dunning/run:
+    post:
+      operationId: FinanceOpsController_runArDunning
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunArDunningDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
   /api/v1/finance-ops/bill-templates:
     get:
       operationId: FinanceOpsController_listBillTemplates
@@ -2800,6 +2863,49 @@ paths:
         required: true
       responses:
         '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/billing-entities:
+    get:
+      operationId: FinanceOpsController_listBillingEntities
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+    post:
+      operationId: FinanceOpsController_createBillingEntity
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBillingEntityDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/billing-entities/{id}:
+    put:
+      operationId: FinanceOpsController_updateBillingEntity
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBillingEntityDto'
+        required: true
+      responses:
+        '200':
           description: ''
       tags:
         - FinanceOps
@@ -2876,6 +2982,86 @@ paths:
           description: ''
       tags:
         - FinanceOps
+  /api/v1/finance-ops/credit-notes:
+    get:
+      operationId: FinanceOpsController_listCreditNotes
+      parameters:
+        - in: query
+          name: customerId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: billId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+    post:
+      operationId: FinanceOpsController_createCreditNote
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCreditNoteDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/credit-notes/{id}/apply:
+    post:
+      operationId: FinanceOpsController_applyCreditNote
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/credit-notes/{id}/approve:
+    post:
+      operationId: FinanceOpsController_approveCreditNote
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/credit-notes/{id}/void:
+    post:
+      operationId: FinanceOpsController_voidCreditNote
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
   /api/v1/finance-ops/currency-exchanges:
     get:
       operationId: FinanceOpsController_listCurrencyExchanges
@@ -2925,6 +3111,78 @@ paths:
             type: string
       responses:
         '200':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/disputes:
+    get:
+      operationId: FinanceOpsController_listBillDisputes
+      parameters:
+        - in: query
+          name: customerId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: billId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+    post:
+      operationId: FinanceOpsController_createBillDispute
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBillDisputeDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/disputes/{id}/resolve:
+    post:
+      operationId: FinanceOpsController_resolveBillDispute
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveBillDisputeDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/disputes/{id}/review:
+    post:
+      operationId: FinanceOpsController_reviewBillDispute
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
           description: ''
       tags:
         - FinanceOps
@@ -2986,6 +3244,40 @@ paths:
             type: string
       responses:
         '200':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/fx-history:
+    get:
+      operationId: FinanceOpsController_listFxRateHistory
+      parameters:
+        - in: query
+          name: currencyCode
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - FinanceOps
+  /api/v1/finance-ops/fx-sync:
+    post:
+      operationId: FinanceOpsController_syncFxRates
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncFxFeedDto'
+        required: true
+      responses:
+        '201':
           description: ''
       tags:
         - FinanceOps
@@ -5289,6 +5581,29 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/PortalCreditAppDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - Portal
+  /api/v1/portal/disputes:
+    get:
+      operationId: PortalController_myBillDisputes
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - Portal
+    post:
+      operationId: PortalController_submitBillDispute
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBillDisputeDto'
         required: true
       responses:
         '201':
@@ -9536,7 +9851,13 @@ components:
     CreateBankAccountDto:
       properties: {}
       type: object
+    CreateBillDisputeDto:
+      properties: {}
+      type: object
     CreateBillTemplateDto:
+      properties: {}
+      type: object
+    CreateBillingEntityDto:
       properties: {}
       type: object
     CreateBoxDto:
@@ -9552,6 +9873,9 @@ components:
       properties: {}
       type: object
     CreateCreditAppDto:
+      properties: {}
+      type: object
+    CreateCreditNoteDto:
       properties: {}
       type: object
     CreateCurrencyExchangeDto:
@@ -9923,6 +10247,9 @@ components:
     ReservePutawayBinDto:
       properties: {}
       type: object
+    ResolveBillDisputeDto:
+      properties: {}
+      type: object
     ResolveDiscrepancyDto:
       properties: {}
       type: object
@@ -9942,6 +10269,9 @@ components:
       properties: {}
       type: object
     ReviewCreditAppDto:
+      properties: {}
+      type: object
+    RunArDunningDto:
       properties: {}
       type: object
     RunZoneSimulationDto:
@@ -9983,6 +10313,12 @@ components:
     SweepTimeoutsDto:
       properties: {}
       type: object
+    SyncAccountingDto:
+      properties: {}
+      type: object
+    SyncFxFeedDto:
+      properties: {}
+      type: object
     SyncOrderLabelDto:
       properties: {}
       type: object
@@ -9999,6 +10335,9 @@ components:
       properties: {}
       type: object
     UpdateBankAccountDto:
+      properties: {}
+      type: object
+    UpdateBillingEntityDto:
       properties: {}
       type: object
     UpdateBrandingDto:

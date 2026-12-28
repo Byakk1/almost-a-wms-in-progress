@@ -107,11 +107,15 @@ export class BillsService {
       try {
         return await this.prisma.$transaction(async (tx) => {
           const billNo = await this.nextBillNo(tx, period);
+          const termDays = Math.min(
+            180,
+            Math.max(0, Math.trunc(Number((customer as any).paymentTermDays ?? 15))),
+          );
 
           const bill = await tx.customerBill.create({
             data: {
               billNo, customerId, period, currency, amount: c.total, status: 'unpaid',
-              dueDate: new Date(to.getTime() + 15 * 24 * 60 * 60 * 1000),
+              dueDate: new Date(to.getTime() + termDays * 24 * 60 * 60 * 1000),
               isProvisional: c.isProvisional,
               warnings: c.warnings,
               taxRegistrationNo: process.env.BILLING_TAX_REG_NO ?? null,
