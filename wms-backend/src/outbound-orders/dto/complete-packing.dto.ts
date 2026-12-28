@@ -23,6 +23,21 @@ export class PackagingConsumptionItemDto {
   qty!: number;
 }
 
+export class PackingParcelItemDto {
+  @IsOptional()
+  @IsString()
+  outboundItemId?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  productId!: string;
+
+  @Type(() => Number)
+  @IsInt({ message: '装箱商品数量必须为整数' })
+  @Min(1, { message: '装箱商品数量必须 ≥ 1' })
+  qty!: number;
+}
+
 export class PackingParcelDto {
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 3 }, { message: '包裹重量必须是数字，最多 3 位小数（kg）' })
@@ -52,6 +67,23 @@ export class PackingParcelDto {
   @IsInt({ message: '件数必须为整数' })
   @Min(1, { message: '件数必须 ≥ 1' })
   pieces?: number;
+
+  /** PRD-406: Optional per-parcel carrier tracking number (preserved during ship()). */
+  @IsOptional()
+  @IsString()
+  trackingNo?: string;
+
+  /** PRD-406: Optional per-parcel OrderLabel ID binding. */
+  @IsOptional()
+  @IsString()
+  orderLabelId?: string;
+
+  /** PRD-406: Optional per-parcel SKU contents persisted into BoxItem. */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PackingParcelItemDto)
+  items?: PackingParcelItemDto[];
 }
 
 /**

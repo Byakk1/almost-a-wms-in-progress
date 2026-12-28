@@ -5,6 +5,8 @@ import { OutboundPricingService } from './outbound-pricing.service';
 import { OutboundPackingService } from './outbound-packing.service';
 import { OutboundLabelsBatchesService } from './outbound-labels-batches.service';
 import { OutboundExceptionsService } from './outbound-exceptions.service';
+import { OutboundSplitMergeService } from './outbound-split-merge.service';
+import { CartonizationService } from './cartonization.service';
 import { SerialsModule } from '../serials/serials.module';
 import { WarehouseConfigModule } from '../warehouse-config/warehouse-config.module';
 import { LogisticsModule } from '../logistics/logistics.module';
@@ -21,8 +23,10 @@ import { ShopifyFulfillmentService } from '../erp-connectors/shopify-fulfillment
     OutboundPackingService,
     OutboundLabelsBatchesService,
     OutboundExceptionsService,
+    OutboundSplitMergeService,
+    CartonizationService,
     ShopifyFulfillmentService,
   ],
-  exports: [OutboundOrdersService],
+  exports: [OutboundOrdersService, CartonizationService, OutboundSplitMergeService],
 })
 export class OutboundOrdersModule {}

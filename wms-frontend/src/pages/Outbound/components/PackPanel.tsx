@@ -16,12 +16,19 @@ interface Props {
   onStale: () => void;
 }
 
+interface ParcelItemField {
+  outboundItemId?: string;
+  productId: string;
+  qty: number;
+}
+
 interface ParcelFields {
   actualWeightKg: number;
   lengthCm?: number | null;
   widthCm?: number | null;
   heightCm?: number | null;
   pieces?: number | null;
+  items?: ParcelItemField[];
 }
 
 interface MultiWeightForm {
@@ -39,6 +46,26 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
   const [packagingList, setPackagingList] = useState<Array<{ id: string; code: string; name: string; stockQty: number; unitPrice: number; currency: string }>>([]);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>('');
   const [materialQty, setMaterialQty] = useState<number>(1);
+  const [cartonPlan, setCartonPlan] = useState<{
+    strategy: string;
+    totalBoxes: number;
+    totalChargeableWeightKg: number;
+    boxes: Array<{
+      boxIndex: number;
+      materialId: string | null;
+      materialCode: string;
+      materialName: string;
+      lengthCm: number;
+      widthCm: number;
+      heightCm: number;
+      actualWeightKg: number;
+      chargeableWeightKg: number;
+      fillRatioPct: number;
+      totalPieces: number;
+      items: Array<{ outboundItemId?: string; productId?: string; sku: string; qty: number }>;
+    }>;
+    warnings: string[];
+  } | null>(null);
   const [weightForm] = Form.useForm<MultiWeightForm>();
   const hwRef = useRef<PackingHardwareBarHandle>(null);
   const [scaleLock, setScaleLock] = useState<{ locked: boolean; minKg: number | null }>({ locked: false, minKg: null });
@@ -63,6 +90,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
   useEffect(() => {
     let live = true;
     setOrder(null);
+    setCartonPlan(null);
     request
       .get(`/outbound-orders/${orderId}`)
       .then((res: any) => {
@@ -75,6 +103,13 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
       .catch(() => {
         /* request.ts interceptor surfaces errors */
       });
+    // PRD-406: Fetch deterministic 3D cartonization recommendation for this order
+    request
+      .get(`/outbound-orders/${orderId}/cartonization`, { silentError: true } as any)
+      .then((res: any) => {
+        if (live && res?.data) setCartonPlan(res.data);
+      })
+      .catch(() => undefined);
     return () => {
       live = false;
     };
@@ -126,8 +161,20 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
     setSubmitting(true);
     try {
       await hwRef.current?.capturePhotoIfReady();
+      const sanitizeItems = (items?: ParcelItemField[]) => {
+        if (!Array.isArray(items) || items.length === 0) return undefined;
+        const clean = items
+          .filter((it) => Boolean(it?.productId) && Number(it?.qty) > 0)
+          .map((it) => ({
+            ...(it.outboundItemId ? { outboundItemId: it.outboundItemId } : {}),
+            productId: it.productId,
+            qty: Math.trunc(Number(it.qty)),
+          }));
+        return clean.length > 0 ? clean : undefined;
+      };
+      const hasBoxItems = pkgs.some((p) => Boolean(sanitizeItems(p.items)));
       const body = {
-        ...(pkgs.length === 1
+        ...(pkgs.length === 1 && !hasBoxItems
           ? {
               actualWeightKg: pkgs[0].actualWeightKg,
               ...(pkgs[0].lengthCm != null
@@ -135,13 +182,17 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                 : {}),
             }
           : {
-              packages: pkgs.map((p) => ({
-                actualWeightKg: p.actualWeightKg,
-                ...(p.lengthCm != null
-                  ? { lengthCm: p.lengthCm, widthCm: p.widthCm, heightCm: p.heightCm }
-                  : {}),
-                ...(p.pieces != null ? { pieces: p.pieces } : {}),
-              })),
+              packages: pkgs.map((p) => {
+                const cleanItems = sanitizeItems(p.items);
+                return {
+                  actualWeightKg: p.actualWeightKg,
+                  ...(p.lengthCm != null
+                    ? { lengthCm: p.lengthCm, widthCm: p.widthCm, heightCm: p.heightCm }
+                    : {}),
+                  ...(p.pieces != null ? { pieces: p.pieces } : {}),
+                  ...(cleanItems ? { items: cleanItems } : {}),
+                };
+              }),
             }),
         ...(selectedMaterialId
           ? { packagingMaterials: [{ materialId: selectedMaterialId, qty: Math.max(1, materialQty) }] }
@@ -302,6 +353,67 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
 
       {weighing ? (
         <div className="space-y-3">
+          {cartonPlan && cartonPlan.boxes.length > 0 && (
+            <div className="rounded-xl border border-v4-border bg-v4-elevated/70 p-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-bold text-v4-heading">
+                  <BoxPlotOutlined className="text-v4-primary" />
+                  <span>{tr('3D Carton Recommendation', '3D 智能推荐箱型')}</span>
+                  <Tag color="blue">{cartonPlan.totalBoxes} {tr('box(es)', '箱')}</Tag>
+                  <span className="v4-mono text-[12px] text-v4-muted">
+                    {tr('Est. Charge Wt', '预估计费重')}: {cartonPlan.totalChargeableWeightKg} kg
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[11.5px]">
+                  {cartonPlan.boxes.map((b) => (
+                    <Tag key={b.boxIndex} className="v4-mono">
+                      #{b.boxIndex} {b.materialCode} ({b.lengthCm}×{b.widthCm}×{b.heightCm}cm · {b.fillRatioPct}% · {b.totalPieces}pcs)
+                    </Tag>
+                  ))}
+                </div>
+                {cartonPlan.warnings.length > 0 && (
+                  <div className="text-[11px] text-amber-600">{cartonPlan.warnings[0]}</div>
+                )}
+              </div>
+              <Button
+                size="small"
+                type="primary"
+                onClick={() => {
+                  const nextPkgs = cartonPlan.boxes.map((b) => {
+                    const boxItems = (b.items ?? [])
+                      .filter((it) => Boolean(it.productId) && it.qty > 0)
+                      .map((it) => ({
+                        ...(it.outboundItemId ? { outboundItemId: it.outboundItemId } : {}),
+                        productId: it.productId as string,
+                        qty: it.qty,
+                      }));
+                    return {
+                      actualWeightKg: b.actualWeightKg > 0 ? b.actualWeightKg : undefined,
+                      lengthCm: b.lengthCm > 0 ? b.lengthCm : undefined,
+                      widthCm: b.widthCm > 0 ? b.widthCm : undefined,
+                      heightCm: b.heightCm > 0 ? b.heightCm : undefined,
+                      pieces: b.totalPieces > 0 ? b.totalPieces : undefined,
+                      ...(boxItems.length > 0 ? { items: boxItems } : {}),
+                    };
+                  });
+                  weightForm.setFieldsValue({ packages: nextPkgs as any });
+                  const firstMatId = cartonPlan.boxes[0]?.materialId;
+                  if (firstMatId) {
+                    setSelectedMaterialId(firstMatId);
+                    setMaterialQty(cartonPlan.boxes.filter((b) => b.materialId === firstMatId).length || 1);
+                  }
+                  message.success(
+                    tr(
+                      `Applied ${cartonPlan.totalBoxes} recommended carton(s) to packing form`,
+                      `已将 ${cartonPlan.totalBoxes} 个推荐箱型尺寸套用至装箱表单`,
+                    ),
+                  );
+                }}
+              >
+                {tr('Apply Cartons', '一键套用推荐箱型')}
+              </Button>
+            </div>
+          )}
           <PackingHardwareBar
             ref={hwRef}
             warehouseId={(order as any).warehouseId}
@@ -395,6 +507,7 @@ const PackPanel: React.FC<Props> = ({ orderId, onCompleted, onStale }) => {
                           precision={1}
                         />
                       </Form.Item>
+                      <Form.Item name={[name, 'items']} hidden noStyle />
                     </Space>
                   </div>
                 ))}

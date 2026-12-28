@@ -27,7 +27,7 @@ import {
   type V4Tone,
 } from '../../../components/v4';
 
-type TabKey = 'webhooks' | 'outbox' | 'deliveries' | 'jobs' | 'erpApps' | 'skuMappings' | 'wcs';
+type TabKey = 'webhooks' | 'outbox' | 'deliveries' | 'inboundDlq' | 'jobs' | 'erpApps' | 'skuMappings' | 'wcs';
 
 const IntegrationsPage: React.FC = () => {
   const { tr } = useI18n();
@@ -35,6 +35,7 @@ const IntegrationsPage: React.FC = () => {
   const [webhooks, setWebhooks] = useState<any[]>([]);
   const [outbox, setOutbox] = useState<any[]>([]);
   const [deliveries, setDeliveries] = useState<any[]>([]);
+  const [inboundLogs, setInboundLogs] = useState<any[]>([]);
   const [jobsHealth, setJobsHealth] = useState<{ jobs: any[]; recentRuns: any[]; deliveryQueue?: any }>({ jobs: [], recentRuns: [] });
   const [erpApps, setErpApps] = useState<any[]>([]);
   const [sdkCatalog, setSdkCatalog] = useState<{ sdkVersion?: string; channels?: any[]; carriers?: any[] } | null>(null);
@@ -57,10 +58,11 @@ const IntegrationsPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [wh, ob, deliv, jobsRes, apps, sdkCat, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
+      const [wh, ob, deliv, inboundRes, jobsRes, apps, sdkCat, maps, wcs, rec, cust, whList, prodList]: any[] = await Promise.all([
         request.get('/integrations/webhooks'),
         request.get('/integrations/outbox', { params: { pageSize: 50 } }),
         request.get('/integrations/deliveries', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
+        request.get('/erp-connectors/inbound-webhooks', { params: { pageSize: 50 } }).catch(() => ({ data: [] })),
         request.get('/integrations/jobs').catch(() => ({ data: { jobs: [], recentRuns: [] } })),
         request.get('/erp-connectors/apps').catch(() => ({ data: [] })),
         request.get('/erp-connectors/sdk/catalog').catch(() => ({ data: null })),
@@ -74,6 +76,7 @@ const IntegrationsPage: React.FC = () => {
       setWebhooks(wh?.data ?? []);
       setOutbox(ob?.data ?? []);
       setDeliveries(Array.isArray(deliv?.data) ? deliv.data : []);
+      setInboundLogs(Array.isArray(inboundRes?.data) ? inboundRes.data : []);
       setJobsHealth(jobsRes?.data ?? { jobs: [], recentRuns: [] });
       setErpApps(Array.isArray(apps?.data) ? apps.data : []);
       setSdkCatalog(sdkCat?.data ?? null);
@@ -143,6 +146,12 @@ const IntegrationsPage: React.FC = () => {
   const handleRetryDelivery = async (id: string) => {
     await request.post(`/integrations/deliveries/${id}/retry`);
     message.success(tr('Delivery re-queued', '投递任务已重新入队'));
+    await loadAll();
+  };
+
+  const handleReplayInboundLog = async (id: string) => {
+    await request.post(`/erp-connectors/inbound-webhooks/${id}/replay`);
+    message.success(tr('Inbound webhook replayed successfully', '入站回调重放成功'));
     await loadAll();
   };
 
@@ -489,6 +498,7 @@ const IntegrationsPage: React.FC = () => {
               { value: 'webhooks', label: tr('Webhooks', 'Webhook 订阅'), count: webhooks.length },
               { value: 'outbox', label: tr('Outbox', 'Outbox 事件'), count: outbox.length },
               { value: 'deliveries', label: tr('Deliveries / DLQ', '投递队列 / 死信'), count: deliveries.length },
+              { value: 'inboundDlq', label: tr('Inbound DLQ', '入站回调死信'), count: inboundLogs.length },
               { value: 'jobs', label: tr('Scheduled Jobs', '定时任务调度'), count: jobsHealth.jobs.length },
               { value: 'erpApps', label: tr('ERP & Shopify Apps', 'ERP / 店铺连接器'), count: erpApps.length },
               { value: 'skuMappings', label: tr('SKU & Bundle Map', 'SKU / 组合装映射'), count: skuMappings.length },
@@ -636,6 +646,76 @@ const IntegrationsPage: React.FC = () => {
           />
         )}
 
+        {activeTab === 'inboundDlq' && (
+          <V4DataTable<any>
+            rowKey="id"
+            loading={loading}
+            dataSource={inboundLogs}
+            pagination={false}
+            columns={[
+              { key: 'provider', title: tr('Provider', '来源平台'), dataIndex: 'provider', width: 130, mono: true },
+              { key: 'eventType', title: tr('Event', '事件类型'), dataIndex: 'eventType', width: 160, mono: true },
+              {
+                key: 'externalEventId',
+                title: tr('External ID', '外部事件 ID'),
+                dataIndex: 'externalEventId',
+                width: 170,
+                mono: true,
+                render: (r) => <span className="v4-mono text-[12px]">{r.externalEventId || '—'}</span>,
+              },
+              {
+                key: 'signatureValid',
+                title: tr('Signature', 'HMAC 验签'),
+                width: 130,
+                render: (r) => (
+                  <V4StatusPill
+                    label={r.signatureValid === false ? tr('Invalid HMAC', '验签失败') : tr('Verified', '已验签')}
+                    tone={r.signatureValid === false ? 'red' : 'green'}
+                  />
+                ),
+              },
+              {
+                key: 'status',
+                title: tr('Status', '状态'),
+                width: 120,
+                render: (r) => (
+                  <V4StatusPill
+                    label={r.status}
+                    tone={
+                      r.status === 'PROCESSED' || r.status === 'REPLAYED'
+                        ? 'green'
+                        : r.status === 'FAILED'
+                          ? 'red'
+                          : 'amber'
+                    }
+                  />
+                ),
+              },
+              { key: 'attempts', title: tr('Attempts', '尝试次数'), dataIndex: 'attempts', width: 90, align: 'right', mono: true },
+              {
+                key: 'errorMessage',
+                title: tr('Error / Detail', '错误信息'),
+                render: (r) => (
+                  <span className="text-[12px] text-v4-red break-all">{r.errorMessage || '—'}</span>
+                ),
+              },
+            ]}
+            rowActions={(r) =>
+              r.status === 'FAILED' &&
+              r.signatureValid !== false &&
+              ['WOOCOMMERCE', 'TIKTOK_SHOP', 'TEMU'].includes(r.provider)
+                ? [
+                    {
+                      key: 'replay',
+                      label: tr('Replay Webhook', '重放回调'),
+                      onClick: () => void handleReplayInboundLog(r.id),
+                    },
+                  ]
+                : []
+            }
+          />
+        )}
+
         {activeTab === 'jobs' && (
           <V4DataTable<any>
             rowKey="job"
@@ -725,12 +805,60 @@ const IntegrationsPage: React.FC = () => {
                         <span>{tr(ch.name, ch.nameZh || ch.name)}</span>
                         <V4StatusPill label={ch.region} tone="neutral" showDot={false} />
                       </div>
+                      {ch.capabilityMatrix && (
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          <V4StatusPill
+                            label={ch.capabilityMatrix.authType}
+                            tone="primary"
+                            showDot={false}
+                          />
+                          <V4StatusPill
+                            label={
+                              ch.capabilityMatrix.liveCredentialVerified
+                                ? tr('Live Certified', '实盘已认证')
+                                : tr('Protocol Ready · Sandbox', '协议就绪 · 沙箱')
+                            }
+                            tone={ch.capabilityMatrix.liveCredentialVerified ? 'green' : 'amber'}
+                            showDot={false}
+                          />
+                        </div>
+                      )}
                       <div className="mt-1 text-[11px] v4-mono text-v4-muted">
                         {(ch.capabilities ?? []).join(' · ')}
                       </div>
                     </div>
                   ))}
                 </div>
+                {Array.isArray(sdkCatalog?.carriers) && sdkCatalog.carriers.length > 0 && (
+                  <div className="mt-3 pt-2.5 border-t border-v4-border">
+                    <div className="text-[12px] font-bold text-v4-heading mb-2">
+                      {tr('Regional Carrier Adapters (Capability Matrix)', '区域尾程承运商插件（能力矩阵）')}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      {sdkCatalog.carriers.map((ca: any) => (
+                        <div key={ca.id} className="rounded-lg border border-v4-border bg-v4-surface p-2.5 text-[12px]">
+                          <div className="flex items-center justify-between gap-1 font-semibold text-v4-heading">
+                            <span>{tr(ca.name, ca.nameZh || ca.name)}</span>
+                            <V4StatusPill label={ca.region} tone="neutral" showDot={false} />
+                          </div>
+                          {ca.capabilityMatrix && (
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              <V4StatusPill
+                                label={
+                                  ca.capabilityMatrix.rateShopBasis === 'CONTRACT_RATE_CARD'
+                                    ? tr('Contract Rate Card', '协议价卡估算')
+                                    : tr('Live Rate API', '实时询价 API')
+                                }
+                                tone={ca.capabilityMatrix.rateShopBasis === 'CONTRACT_RATE_CARD' ? 'amber' : 'primary'}
+                                showDot={false}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             <V4DataTable<any>
@@ -754,18 +882,22 @@ const IntegrationsPage: React.FC = () => {
                       },
                     ]
                   : []),
-                ...(r.platform === 'SHOPIFY'
+                ...(['SHOPIFY', 'AMAZON_SP_API', 'TIKTOK_SHOP', 'TEMU', 'TEMU_SEMI', 'WOOCOMMERCE'].includes(r.platform)
                   ? [
                       {
                         key: 'pushStock',
                         label: tr('Push Stock (Delta)', '增量推库存'),
                         onClick: () => void handlePushShopifyInventory(r, false),
                       },
-                      {
-                        key: 'pushStockFull',
-                        label: tr('Push Stock (Full)', '全量推库存'),
-                        onClick: () => void handlePushShopifyInventory(r, true),
-                      },
+                      ...(r.platform === 'SHOPIFY'
+                        ? [
+                            {
+                              key: 'pushStockFull',
+                              label: tr('Push Stock (Full)', '全量推库存'),
+                              onClick: () => void handlePushShopifyInventory(r, true),
+                            },
+                          ]
+                        : []),
                     ]
                   : []),
                 {

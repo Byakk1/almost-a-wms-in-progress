@@ -2,6 +2,7 @@ import {
   assertSafeExternalUrl,
   buildMinimalPdfBase64,
   deterministicToken,
+  fetchBinaryWithTimeout,
   fetchJsonWithTimeout,
   isSandboxMode,
   roundMoney,
@@ -20,7 +21,7 @@ import type {
   SdkVoidLabelResult,
 } from '../types';
 
-const AUPOST_ALLOWED_HOSTS = ['auspost.com.au', 'digitalapi.auspost.com.au'];
+const AUPOST_ALLOWED_HOSTS = ['auspost.com.au', 'digitalapi.auspost.com.au', 's3.amazonaws.com'];
 
 export class AustraliaPostCarrierConnector implements CarrierConnector {
   readonly manifest: ConnectorManifest = {
@@ -29,7 +30,18 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
     name: 'Australia Post eParcel / StarTrack',
     nameZh: '澳大利亚邮政 eParcel / StarTrack',
     region: 'AU',
-    capabilities: ['RATE_SHOP', 'BUY_LABEL', 'VOID_LABEL', 'PDF_LABEL'],
+    capabilities: ['RATE_SHOP', 'BUY_LABEL', 'TWO_STEP_LABEL_POLL', 'VOID_LABEL', 'PDF_LABEL'],
+    capabilityMatrix: {
+      protocolVersion: 'Australia Post Shipping & Tracking API v1',
+      authType: 'BASIC_REST',
+      liveProtocolImplemented: true,
+      liveCredentialVerified: false,
+      sandboxSupported: true,
+      webhooksSupported: false,
+      multiParcelSupported: true,
+      platformLabelSupported: false,
+      rateShopBasis: 'LIVE_API',
+    },
     authFields: [
       { key: 'accountCode', label: 'eParcel Account Number', labelZh: 'eParcel 账号', required: true, placeholder: '2000123456' },
       { key: 'apiKey', label: 'API Key:Password (or sandbox:aupost)', labelZh: 'API Key:Password（沙箱填 sandbox:aupost）', required: true, secret: true },
@@ -82,6 +94,7 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
           currency: 'AUD',
           estimatedDays: 4,
           adapter: 'AUSTRALIA_POST',
+          rateSource: 'SANDBOX',
         },
         {
           rateId: `au_express_${seed}`,
@@ -93,6 +106,7 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
           currency: 'AUD',
           estimatedDays: 2,
           adapter: 'AUSTRALIA_POST',
+          rateSource: 'SANDBOX',
         },
       ];
     }
@@ -127,9 +141,16 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
       currency: 'AUD',
       estimatedDays: /express/i.test(String(p.product_type)) ? 2 : 4,
       adapter: 'AUSTRALIA_POST',
+      rateSource: 'LIVE_API',
     }));
   }
 
+  /**
+   * PRD-405: Australia Post two-step label workflow:
+   *   1. POST /shipments -> shipment_id + article_id
+   *   2. POST /labels -> request_id (or immediate labels[0].url)
+   *   3. Poll GET /labels/{request_id} until status === 'AVAILABLE' -> download PDF binary -> base64
+   */
   async buyLabel(config: CarrierAuthConfig, req: SdkBuyLabelRequest): Promise<SdkPurchasedLabel> {
     if (isSandboxMode(config.apiKey, config.sandbox)) {
       const quotes = await this.rateShop(config, req);
@@ -157,11 +178,14 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
     }
 
     const base = this.resolveBaseUrl(config);
-    const { data } = await fetchJsonWithTimeout(
+    const headers = this.authHeaders(config);
+
+    // Step 1: Create shipment
+    const { data: shpData } = await fetchJsonWithTimeout(
       `${base}/shipments`,
       {
         method: 'POST',
-        headers: this.authHeaders(config),
+        headers,
         body: JSON.stringify({
           shipments: [
             {
@@ -182,15 +206,76 @@ export class AustraliaPostCarrierConnector implements CarrierConnector {
       12_000,
       AUPOST_ALLOWED_HOSTS,
     );
-    const shp = data?.shipments?.[0] ?? {};
+    const shp = shpData?.shipments?.[0] ?? {};
+    const shipmentId = String(shp.shipment_id ?? '');
+    if (!shipmentId) {
+      throw new Error('Australia Post POST /shipments returned empty shipment_id');
+    }
+
+    // Step 2: Request thermal label generation via POST /labels
+    const { data: lblReq } = await fetchJsonWithTimeout(
+      `${base}/labels`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          preferences: [
+            {
+              type: 'PRINT',
+              groups: [
+                {
+                  group: 'Parcel Post',
+                  layout: 'THERMAL-LABEL-A6-1PP',
+                  branded: true,
+                  left_offset: 0,
+                  top_offset: 0,
+                },
+              ],
+            },
+          ],
+          shipments: [{ shipment_id: shipmentId }],
+        }),
+      },
+      12_000,
+      AUPOST_ALLOWED_HOSTS,
+    );
+
+    let labelEntry = lblReq?.labels?.[0] ?? {};
+    const requestId = String(labelEntry.request_id ?? lblReq?.request_id ?? '');
+    let labelUrl = String(labelEntry.url ?? '');
+    let status = String(labelEntry.status ?? '').toUpperCase();
+
+    // Step 3: Poll GET /labels/{request_id} if label is still PENDING
+    for (let attempt = 0; attempt < 5 && (!labelUrl || status === 'PENDING') && requestId; attempt++) {
+      const { data: pollData } = await fetchJsonWithTimeout(
+        `${base}/labels/${encodeURIComponent(requestId)}`,
+        { method: 'GET', headers },
+        12_000,
+        AUPOST_ALLOWED_HOSTS,
+      );
+      labelEntry = pollData?.labels?.[0] ?? pollData ?? {};
+      status = String(labelEntry.status ?? '').toUpperCase();
+      labelUrl = String(labelEntry.url ?? '');
+      if (status === 'ERROR') {
+        throw new Error(`Australia Post label generation failed for request ${requestId}`);
+      }
+      if (status === 'AVAILABLE' && labelUrl) break;
+    }
+
+    let labelPayloadBase64 = String(shp.label_base64 ?? '');
+    if (labelUrl) {
+      const pdfBuf = await fetchBinaryWithTimeout(labelUrl, { method: 'GET' }, 15_000, AUPOST_ALLOWED_HOSTS);
+      labelPayloadBase64 = pdfBuf.toString('base64');
+    }
+
     return {
       carrier: 'AUSTRALIA_POST',
       serviceLevel: req.serviceLevel ?? 'AU_PARCEL_POST',
-      trackingNo: String(shp.items?.[0]?.tracking_details?.article_id ?? shp.shipment_id),
-      externalShipmentId: String(shp.shipment_id ?? ''),
+      trackingNo: String(shp.items?.[0]?.tracking_details?.article_id ?? shipmentId),
+      externalShipmentId: shipmentId,
       externalRateId: req.rateId,
       labelFormat: 'PDF',
-      labelPayloadBase64: String(shp.label_base64 ?? ''),
+      labelPayloadBase64,
       carrierQuotedCost: shp.shipment_summary?.total_cost != null ? roundMoney(Number(shp.shipment_summary.total_cost)) : null,
       costCurrency: 'AUD',
       adapter: 'AUSTRALIA_POST',

@@ -993,6 +993,15 @@ paths:
           description: ''
       tags:
         - Carriers
+  /api/v1/carriers/scan-forms:
+    post:
+      operationId: CarriersController_createScanForm
+      parameters: []
+      responses:
+        '201':
+          description: ''
+      tags:
+        - Carriers
   /api/v1/carriers/sdk/catalog:
     get:
       operationId: CarriersController_listSdkCatalog
@@ -1044,6 +1053,15 @@ paths:
           description: ''
       tags:
         - EasyPostWebhook
+  /api/v1/connectors/shippo/webhooks/tracking:
+    post:
+      operationId: ShippoWebhookController_onTrackingEvent
+      parameters: []
+      responses:
+        '201':
+          description: ''
+      tags:
+        - ShippoWebhook
   /api/v1/connectors/shopify/webhooks/orders-paid:
     post:
       operationId: ShopifyWebhookController_onOrdersPaid
@@ -1053,6 +1071,24 @@ paths:
           description: ''
       tags:
         - ShopifyWebhook
+  /api/v1/connectors/temu/webhooks:
+    post:
+      operationId: TemuWebhookController_onWebhookEvent
+      parameters: []
+      responses:
+        '201':
+          description: ''
+      tags:
+        - TemuWebhook
+  /api/v1/connectors/tiktok/webhooks:
+    post:
+      operationId: TikTokWebhookController_onWebhookEvent
+      parameters: []
+      responses:
+        '201':
+          description: ''
+      tags:
+        - TikTokWebhook
   /api/v1/connectors/woocommerce/webhooks/orders:
     post:
       operationId: WooCommerceWebhookController_onOrderEvent
@@ -1659,6 +1695,54 @@ paths:
   /api/v1/erp-connectors/apps/{id}/test-connection:
     post:
       operationId: ErpConnectorsController_testAppConnection
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - ErpConnectors
+  /api/v1/erp-connectors/inbound-webhooks:
+    get:
+      operationId: ErpConnectorsController_listInboundWebhooks
+      parameters:
+        - in: query
+          name: provider
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: page
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: pageSize
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - ErpConnectors
+  /api/v1/erp-connectors/inbound-webhooks/{id}/replay:
+    post:
+      operationId: ErpConnectorsController_replayInboundWebhook
       parameters:
         - in: path
           name: id
@@ -4697,6 +4781,50 @@ paths:
           description: ''
       tags:
         - OutboundOrders
+  /api/v1/outbound-orders/cartonization/simulate:
+    post:
+      operationId: OutboundOrdersController_simulateCartonization
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulateCartonizationDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/merge:
+    post:
+      operationId: OutboundOrdersController_mergeOrders
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeOutboundOrdersDto'
+        required: true
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/merge-candidates:
+    get:
+      operationId: OutboundOrdersController_mergeCandidates
+      parameters:
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+      tags:
+        - OutboundOrders
   /api/v1/outbound-orders/pack-by-sku/queue:
     get:
       operationId: OutboundOrdersController_packBySkuQueue
@@ -4789,6 +4917,20 @@ paths:
             type: string
       responses:
         '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/{id}/cartonization:
+    get:
+      operationId: OutboundOrdersController_orderCartonization
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
           description: ''
       tags:
         - OutboundOrders
@@ -4982,6 +5124,26 @@ paths:
           required: true
           schema:
             type: string
+      responses:
+        '201':
+          description: ''
+      tags:
+        - OutboundOrders
+  /api/v1/outbound-orders/{id}/split:
+    post:
+      operationId: OutboundOrdersController_splitOrder
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitOutboundOrderDto'
+        required: true
       responses:
         '201':
           description: ''
@@ -9659,6 +9821,9 @@ components:
     MeasureBoxDto:
       properties: {}
       type: object
+    MergeOutboundOrdersDto:
+      properties: {}
+      type: object
     MoveLpnLocationDto:
       properties: {}
       type: object
@@ -9800,7 +9965,13 @@ components:
     SignOutBoxesDto:
       properties: {}
       type: object
+    SimulateCartonizationDto:
+      properties: {}
+      type: object
     SimulateSurchargeDto:
+      properties: {}
+      type: object
+    SplitOutboundOrderDto:
       properties: {}
       type: object
     SubmitCountBatchDto:

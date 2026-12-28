@@ -679,8 +679,12 @@ model OutboundOrder {
   addressCheckNotes  String? // Phase 2: 地址校验/规则评估摘要
   pricingStatus      String? // Phase 0 (PRD-301): PRICED | MISSING_WEIGHT | RATE_CARD_MISSING | QUOTE_ON_REQUEST | FX_MISSING | QUOTE_ERROR | MANUAL_OVERRIDE
   pricingSnapshot    Json? // Phase 0 (PRD-301): 预估冻结时的价卡/汇率/计费重快照
-  platformChannel    String? // PRD-306: TIKTOK_SEMI | TEMU_SEMI | SHEIN_SEMI | AMAZON_FBM | SHOPIFY | CUSTOM
-  shipByDeadlineAt   DateTime? // PRD-306: 24h/48h 平台履约截单 SLA 截止时间
+  platformChannel       String? // PRD-306: TIKTOK_SEMI | TEMU_SEMI | SHEIN_SEMI | AMAZON_FBM | SHOPIFY | CUSTOM
+  shipByDeadlineAt      DateTime? // PRD-306: 24h/48h 平台履约截单 SLA 截止时间
+  parentOrderId         String? // PRD-406: parent OutboundOrder.id for split child orders
+  splitIndex            Int? // PRD-406: 1-based child sequence index on split orders
+  mergedIntoOrderId     String? // PRD-406: target consolidated OutboundOrder.id when merged
+  sourceChannelOrderIds Json? // PRD-406: original channel order metadata array for multi-order tracking pushback
 
   items                 OutboundItem[]
   exceptions            OutboundException[]
@@ -697,6 +701,8 @@ model OutboundOrder {
 
   @@index([customerId, customerRef])
   @@index([warehouseId, platformBatchNo])
+  @@index([parentOrderId])
+  @@index([mergedIntoOrderId])
 }
 
 model OutboundItem {
@@ -922,15 +928,33 @@ model Box {
   destination    String?
   courier        String?
   trackingNo     String?
+  orderLabelId   String? // PRD-406: per-box OrderLabel.id for true multi-parcel tracking
   measuredAt     DateTime?
   signedOutAt    DateTime?
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
+  boxItems       BoxItem[]
+
   @@index([transitOrderId])
   @@index([transitDispatchId])
   @@index([outboundOrderId])
   @@index([status])
+  @@index([orderLabelId])
+}
+
+model BoxItem {
+  id             String   @id @default(cuid())
+  boxId          String
+  box            Box      @relation(fields: [boxId], references: [id], onDelete: Cascade)
+  outboundItemId String?
+  productId      String
+  qty            Int
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([boxId])
+  @@index([outboundItemId])
 }
 
 // ─── M10: daily stock snapshot — the basis of storage (CBM·day) billing ──────
@@ -1617,6 +1641,31 @@ model ChannelSkuMapping {
   @@index([productId])
 }
 
+// ─── PRD-405: Inbound Webhook Dead-Letter Queue (DLQ) ───────────────────
+
+model InboundWebhookLog {
+  id              String   @id @default(cuid())
+  provider        String // SHOPIFY | WOOCOMMERCE | TIKTOK_SHOP | TEMU | EASYPOST | SHIPPO
+  eventType       String
+  externalEventId String?
+  appId           String?
+  warehouseId     String?
+  customerId      String?
+  signatureValid  Boolean  @default(true)
+  status          String   @default("RECEIVED") // RECEIVED | PROCESSED | FAILED | REPLAYED
+  payloadJson     Json
+  headersJson     Json?
+  errorMessage    String?
+  attempts        Int      @default(1)
+  lastAttemptAt   DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([provider, status, createdAt])
+  @@index([externalEventId])
+  @@index([warehouseId, status])
+}
+
 // ─── P1-1: Value-Added Service (VAS) Work Order Engine ──────────────────
 
 model VasWorkOrder {
@@ -2142,10 +2191,15 @@ model PackagingMaterial {
   code         String
   name         String
   category     String                 @default("CARTON") // CARTON | BAG | TAPE | FILLER | PALLET
-  lengthCm     Decimal?               @db.Decimal(8, 1)
-  widthCm      Decimal?               @db.Decimal(8, 1)
-  heightCm     Decimal?               @db.Decimal(8, 1)
-  unitPrice    Decimal                @default(0) @db.Decimal(10, 2)
+  lengthCm      Decimal?               @db.Decimal(8, 1)
+  widthCm       Decimal?               @db.Decimal(8, 1)
+  heightCm      Decimal?               @db.Decimal(8, 1)
+  innerLengthCm Decimal?               @db.Decimal(8, 1) // PRD-406: 3D cartonization inner length (cm)
+  innerWidthCm  Decimal?               @db.Decimal(8, 1) // PRD-406: 3D cartonization inner width (cm)
+  innerHeightCm Decimal?               @db.Decimal(8, 1) // PRD-406: 3D cartonization inner height (cm)
+  maxWeightKg   Decimal?               @db.Decimal(10, 3) // PRD-406: carton max load capacity (kg)
+  tareWeightKg  Decimal?               @db.Decimal(10, 3) // PRD-406: empty carton tare weight (kg)
+  unitPrice     Decimal                @default(0) @db.Decimal(10, 2)
   currency     String                 @default("CAD")
   stockQty     Int                    @default(0)
   safetyStock  Int                    @default(0)

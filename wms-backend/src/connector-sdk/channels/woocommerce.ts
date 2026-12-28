@@ -24,7 +24,25 @@ export class WooCommerceConnector implements ChannelConnector {
     name: 'WooCommerce REST API v3',
     nameZh: 'WooCommerce 独立站（REST v3）',
     region: 'Global',
-    capabilities: ['PULL_ORDERS', 'PUSH_FULFILLMENT', 'PUSH_INVENTORY', 'WEBHOOK_HMAC'],
+    capabilities: [
+      'PULL_ORDERS',
+      'PAGINATED_SYNC',
+      'PUSH_FULFILLMENT',
+      'SHIPMENT_TRACKING_PLUGIN',
+      'PUSH_INVENTORY',
+      'VARIATION_SKU_SYNC',
+      'WEBHOOK_HMAC',
+    ],
+    capabilityMatrix: {
+      protocolVersion: 'WooCommerce REST v3 + Shipment Tracking',
+      authType: 'BASIC_REST',
+      liveProtocolImplemented: true,
+      liveCredentialVerified: false,
+      sandboxSupported: true,
+      webhooksSupported: true,
+      multiParcelSupported: true,
+      platformLabelSupported: false,
+    },
     authFields: [
       { key: 'shopDomainOrAppId', label: 'Store Domain (https://shop.example.com)', labelZh: '独立站域名（如 shop.example.com）', required: true, placeholder: 'shop.example.com' },
       { key: 'accessToken', label: 'Consumer Key:Secret (or sandbox:demo)', labelZh: 'ck_xxx:cs_xxx（沙箱填 sandbox:demo）', required: true, secret: true },
@@ -91,17 +109,34 @@ export class WooCommerceConnector implements ChannelConnector {
     }
 
     const base = this.resolveBaseUrl(config);
-    const params = new URLSearchParams({
-      status: 'processing',
-      per_page: String(Math.min(options?.limit ?? 50, 100)),
-    });
-    if (options?.sinceIso) params.set('after', options.sinceIso);
-    const { data } = await fetchJsonWithTimeout(`${base}/orders?${params.toString()}`, {
-      method: 'GET',
-      headers: { Authorization: this.authHeader(config), Accept: 'application/json' },
-    });
-    const orders: any[] = Array.isArray(data) ? data : [];
-    return orders.map((o) => ({
+    const maxLimit = Math.max(1, Math.min(options?.limit ?? 200, 500));
+    const perPage = Math.min(100, maxLimit);
+    const allOrders: any[] = [];
+
+    // PRD-405: Cursor/page pagination past WooCommerce's 100-item per_page ceiling
+    for (let page = 1; page <= 10 && allOrders.length < maxLimit; page++) {
+      const params = new URLSearchParams({
+        status: 'processing',
+        per_page: String(perPage),
+        page: String(page),
+      });
+      if (options?.sinceIso) params.set('after', options.sinceIso);
+      const { data, headers } = await fetchJsonWithTimeout(`${base}/orders?${params.toString()}`, {
+        method: 'GET',
+        headers: { Authorization: this.authHeader(config), Accept: 'application/json' },
+      });
+      const batch: any[] = Array.isArray(data) ? data : [];
+      allOrders.push(...batch);
+      const totalPages = Number(headers.get('x-wp-totalpages') ?? 0);
+      if (batch.length === 0) break;
+      if (totalPages > 0) {
+        if (page >= totalPages) break;
+      } else if (batch.length < perPage) {
+        break;
+      }
+    }
+
+    return allOrders.slice(0, maxLimit).map((o) => ({
       externalOrderId: String(o.id),
       orderRef: `WOO-${o.number ?? o.id}`,
       platformChannel: 'WOOCOMMERCE',
@@ -119,7 +154,7 @@ export class WooCommerceConnector implements ChannelConnector {
       },
       lines: Array.isArray(o.line_items)
         ? o.line_items.map((it: any) => ({
-            channelSku: String(it.sku ?? it.product_id ?? ''),
+            channelSku: String(it.sku ?? it.variation_id ?? it.product_id ?? ''),
             title: String(it.name ?? 'Item'),
             quantity: Number(it.quantity ?? 1),
             unitPrice: it.price != null ? Number(it.price) : undefined,
@@ -134,18 +169,36 @@ export class WooCommerceConnector implements ChannelConnector {
         accepted: true,
         mode: 'SANDBOX' as const,
         externalRef: `WOO-FUL-${deterministicToken(payload.externalOrderId + payload.trackingNo, 6)}`,
-        message: 'WooCommerce order completion + tracking note simulated in sandbox mode',
+        message: 'WooCommerce order completion + Shipment Tracking plugin metadata simulated in sandbox mode',
       };
     }
     const base = this.resolveBaseUrl(config);
+    const packages =
+      Array.isArray(payload.packages) && payload.packages.length > 0
+        ? payload.packages
+        : [{ trackingNo: payload.trackingNo, carrier: payload.carrier }];
+    const dateShippedUnix = String(
+      Math.floor(new Date(payload.shippedAtIso ?? Date.now()).getTime() / 1000),
+    );
+    // Standard WooCommerce Shipment Tracking plugin format (_wc_shipment_tracking_items)
+    const shipmentTrackingItems = packages.map((pkg, idx) => ({
+      tracking_provider: pkg.carrier || payload.carrier,
+      custom_tracking_provider: '',
+      custom_tracking_link: '',
+      tracking_number: pkg.trackingNo,
+      date_shipped: dateShippedUnix,
+      tracking_id: deterministicToken(`${payload.externalOrderId}:${pkg.trackingNo}:${idx}`, 16).toLowerCase(),
+    }));
+
     await fetchJsonWithTimeout(`${base}/orders/${encodeURIComponent(payload.externalOrderId)}`, {
       method: 'PUT',
       headers: { Authorization: this.authHeader(config), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         status: 'completed',
         meta_data: [
+          { key: '_wc_shipment_tracking_items', value: shipmentTrackingItems },
           { key: '_cherry_wms_carrier', value: payload.carrier },
-          { key: '_cherry_wms_tracking_no', value: payload.trackingNo },
+          { key: '_cherry_wms_tracking_no', value: packages.map((p) => p.trackingNo).join(',') },
         ],
       }),
     });
@@ -156,23 +209,66 @@ export class WooCommerceConnector implements ChannelConnector {
     if (isSandboxMode(config.accessToken, config.sandbox)) {
       return { updated: updates.length, mode: 'SANDBOX' as const, message: `Simulated WooCommerce stock push (${updates.length} SKUs)` };
     }
+    if (updates.length === 0) return { updated: 0, mode: 'LIVE' as const };
     const base = this.resolveBaseUrl(config);
-    let updated = 0;
+    const headers = { Authorization: this.authHeader(config), Accept: 'application/json', 'Content-Type': 'application/json' };
+
+    // PRD-405: Batch SKU lookup (eliminates N+1) + supports both simple & variation SKUs
+    const qtyBySku = new Map<string, number>();
     for (const u of updates) {
-      const { data } = await fetchJsonWithTimeout(`${base}/products?sku=${encodeURIComponent(u.channelSku)}`, {
-        method: 'GET',
-        headers: { Authorization: this.authHeader(config), Accept: 'application/json' },
-      });
-      const product = Array.isArray(data) ? data[0] : null;
-      if (product?.id) {
-        await fetchJsonWithTimeout(`${base}/products/${product.id}`, {
-          method: 'PUT',
-          headers: { Authorization: this.authHeader(config), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ manage_stock: true, stock_quantity: Math.max(0, Math.floor(u.availableQty)) }),
-        });
-        updated += 1;
+      qtyBySku.set(u.channelSku.trim(), Math.max(0, Math.floor(u.availableQty)));
+    }
+    const allSkus = [...qtyBySku.keys()];
+    const simpleBatchUpdates: Array<{ id: number; manage_stock: boolean; stock_quantity: number }> = [];
+    const variationUpdates: Array<{ parentId: number; id: number; stock_quantity: number }> = [];
+
+    for (let i = 0; i < allSkus.length; i += 50) {
+      const chunk = allSkus.slice(i, i + 50);
+      const { data } = await fetchJsonWithTimeout(
+        `${base}/products?sku=${encodeURIComponent(chunk.join(','))}&per_page=100`,
+        { method: 'GET', headers },
+      );
+      const products: any[] = Array.isArray(data) ? data : [];
+      for (const prod of products) {
+        const sku = String(prod?.sku ?? '').trim();
+        if (!prod?.id || !qtyBySku.has(sku)) continue;
+        const stock_quantity = qtyBySku.get(sku)!;
+        if (prod.type === 'variation' && prod.parent_id) {
+          variationUpdates.push({
+            parentId: Number(prod.parent_id),
+            id: Number(prod.id),
+            stock_quantity,
+          });
+        } else {
+          simpleBatchUpdates.push({
+            id: Number(prod.id),
+            manage_stock: true,
+            stock_quantity,
+          });
+        }
       }
     }
+
+    let updated = 0;
+    for (let i = 0; i < simpleBatchUpdates.length; i += 50) {
+      const slice = simpleBatchUpdates.slice(i, i + 50);
+      await fetchJsonWithTimeout(`${base}/products/batch`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ update: slice }),
+      });
+      updated += slice.length;
+    }
+
+    for (const v of variationUpdates) {
+      await fetchJsonWithTimeout(`${base}/products/${v.parentId}/variations/${v.id}`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ manage_stock: true, stock_quantity: v.stock_quantity }),
+      });
+      updated += 1;
+    }
+
     return { updated, mode: 'LIVE' as const };
   }
 

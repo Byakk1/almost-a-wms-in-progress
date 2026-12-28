@@ -130,4 +130,30 @@ export class ErpConnectorsController {
   async previewResolve(@Body() body: ResolveSkuMappingsDto) {
     return ok(await this.svc.previewResolve(body));
   }
+
+  // ─── PRD-405: Inbound Webhook Dead-Letter Queue (DLQ) & Replay ─────────
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Get('inbound-webhooks')
+  async listInboundWebhooks(
+    @Query('provider') provider?: string,
+    @Query('status') status?: string,
+    @Query('warehouseId') warehouseId?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    return await this.svc.listInboundWebhookLogs({
+      provider,
+      status,
+      warehouseId,
+      page: page ? Number(page) : undefined,
+      pageSize: pageSize ? Number(pageSize) : undefined,
+    });
+  }
+
+  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'CUSTOMER_SERVICE')
+  @Post('inbound-webhooks/:id/replay')
+  async replayInboundWebhook(@Param('id') id: string, @Req() req: { user: Actor }) {
+    return ok(await this.svc.replayInboundWebhookLog(id, req.user));
+  }
 }

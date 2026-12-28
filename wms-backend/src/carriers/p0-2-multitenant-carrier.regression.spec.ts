@@ -342,7 +342,11 @@ describe('P0-2 Multi-Tenant Open Gateway & CarrierAdapter v2 Regressions', () =>
       });
 
       const adapter = new EasyPostCarrierAdapter('EZTK_test_token');
-      const bought = await adapter.buyLabel({ ...sampleReq, labelFormat: 'ZPL' });
+      const bought = await adapter.buyLabel({
+        ...sampleReq,
+        parcels: [sampleReq.parcels[0]],
+        labelFormat: 'ZPL',
+      });
       expect(bought.trackingNo).toBe('EZ1000000001');
       expect(bought.carrierQuotedCost).toBe(6.4);
 

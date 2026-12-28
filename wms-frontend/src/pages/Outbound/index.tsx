@@ -16,6 +16,7 @@ import {
   Table,
   Tag,
 } from 'antd';
+import { MergeCellsOutlined, SplitCellsOutlined } from '@ant-design/icons';
 import request, { isStaleError } from '../../utils/request';
 import { canDoAction, useRole } from '../../router/permissions';
 import PickPanel from './components/PickPanel';
@@ -23,6 +24,11 @@ import PackPanel from './components/PackPanel';
 import ShipModal, { type ShipTarget } from './components/ShipModal';
 import ResolveExceptionModal, { type ResolveTarget } from './components/ResolveExceptionModal';
 import Phase1OrderTools from './components/Phase1OrderTools';
+import {
+  SmartMergeModal,
+  SplitOrderModal,
+  type SplitOrderItemInput,
+} from './components/SplitMergeModals';
 import { UI_STALE_NOTE, type OrderDetail } from './components/types';
 import Authorized from '../../components/Authorized';
 import ReasonModal, { type ReasonValues } from '../../components/ReasonModal';
@@ -297,6 +303,13 @@ const fmtDetail = (key: string, val: unknown, isEn: boolean): string => {
 
 const fmtDate = (v?: string | null) => (v ? v.replace('T', ' ').slice(0, 19) : '—');
 
+const SAFE_SPLIT_MERGE_STATUSES = new Set([
+  'PENDING',
+  'ON_HOLD_FUNDS',
+  'ON_HOLD_PRICING',
+  'ALLOCATED',
+]);
+
 type OutboundDetail = Record<string, any> & {
   orderNo: string;
   customerName: string;
@@ -305,6 +318,7 @@ type OutboundDetail = Record<string, any> & {
   warehouseAddress: string | null;
   totalProductCount: number;
   items: Array<{
+    productId?: string;
     sku?: string;
     externalSkuId?: string | null;
     productName?: string;
@@ -664,6 +678,14 @@ const OutboundList: React.FC = () => {
   const [detailData, setDetailData] = useState<OutboundDetail | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [splitTarget, setSplitTarget] = useState<{
+    id: string;
+    orderNo: string;
+    items: SplitOrderItemInput[];
+  } | null>(null);
+  const canSplitMerge =
+    role === 'SUPER_ADMIN' || role === 'WAREHOUSE_ADMIN' || role === 'CUSTOMER_SERVICE';
 
   const [pickFor, setPickFor] = useState<string | null>(null);
   const [packFor, setPackFor] = useState<string | null>(null);
@@ -1158,6 +1180,16 @@ const OutboundList: React.FC = () => {
                 label={tr('Batch Export Labels', '批量导出面单')}
               />
             )}
+            {canSplitMerge && (
+              <button
+                type="button"
+                onClick={() => setMergeOpen(true)}
+                className="v4-btn-ghost"
+              >
+                <MergeCellsOutlined />
+                <span>{tr('Smart Merge', '智能合单')}</span>
+              </button>
+            )}
             <Authorized action="outbound.bulkImport">
               <button
                 type="button"
@@ -1438,6 +1470,30 @@ const OutboundList: React.FC = () => {
           detailData
             ? `${tr('Outbound Order', '出库单')} ${detailData.orderNo}`
             : tr('Order Details', '出库单详情')
+        }
+        extra={
+          canSplitMerge && detailData && SAFE_SPLIT_MERGE_STATUSES.has(detailData.status) ? (
+            <Button
+              size="small"
+              icon={<SplitCellsOutlined />}
+              onClick={() =>
+                setSplitTarget({
+                  id: detailData.id,
+                  orderNo: detailData.orderNo,
+                  items: (detailData.items ?? [])
+                    .filter((it) => Boolean(it.productId))
+                    .map((it) => ({
+                      productId: it.productId as string,
+                      sku: it.sku,
+                      productName: it.productName,
+                      requiredQty: it.requiredQty,
+                    })),
+                })
+              }
+            >
+              {tr('Split Order', '拆单')}
+            </Button>
+          ) : null
         }
         width="min(760px, 100vw)"
         open={detailOpen}
@@ -1923,6 +1979,26 @@ const OutboundList: React.FC = () => {
         )}
       </Modal>
       <ShipModal order={shipFor} onClose={() => setShipFor(null)} onChanged={reload} />
+      <SmartMergeModal
+        open={mergeOpen}
+        onClose={() => setMergeOpen(false)}
+        onMerged={() => {
+          setMergeOpen(false);
+          reload();
+        }}
+      />
+      <SplitOrderModal
+        open={!!splitTarget}
+        orderId={splitTarget?.id ?? null}
+        orderNo={splitTarget?.orderNo ?? ''}
+        items={splitTarget?.items ?? []}
+        onClose={() => setSplitTarget(null)}
+        onSplitSuccess={() => {
+          setSplitTarget(null);
+          setDetailOpen(false);
+          reload();
+        }}
+      />
       <ResolveExceptionModal target={resolving} onClose={() => setResolving(null)} onChanged={reload} />
       <ReasonModal
         open={!!exceptionFor}

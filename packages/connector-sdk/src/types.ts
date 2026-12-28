@@ -19,6 +19,24 @@ export interface ConnectorAuthField {
   placeholder?: string;
 }
 
+export interface ConnectorCapabilityMatrix {
+  protocolVersion: string;
+  authType:
+    | 'OAUTH_LWA'
+    | 'HMAC_SHA256'
+    | 'MD5_SIGN'
+    | 'BASIC_REST'
+    | 'BEARER_API_KEY'
+    | 'HEADER_API_KEY';
+  liveProtocolImplemented: boolean;
+  liveCredentialVerified: boolean;
+  sandboxSupported: boolean;
+  webhooksSupported: boolean;
+  multiParcelSupported: boolean;
+  platformLabelSupported: boolean;
+  rateShopBasis?: 'LIVE_API' | 'CONTRACT_RATE_CARD' | 'HYBRID';
+}
+
 export interface ConnectorManifest {
   id: string;
   kind: 'CHANNEL' | 'CARRIER';
@@ -26,6 +44,7 @@ export interface ConnectorManifest {
   nameZh: string;
   region: string;
   capabilities: string[];
+  capabilityMatrix: ConnectorCapabilityMatrix;
   authFields: ConnectorAuthField[];
   sandboxHint: string;
 }
@@ -43,6 +62,11 @@ export interface ChannelAuthConfig {
   accessToken: string;
   refreshToken?: string;
   webhookSecret?: string;
+  appKey?: string;
+  appSecret?: string;
+  shopCipher?: string;
+  clientId?: string;
+  clientSecret?: string;
   region?: string;
   baseUrl?: string;
   sandbox?: boolean;
@@ -96,6 +120,11 @@ export interface ChannelFulfillmentPush {
   carrier: string;
   trackingNo: string;
   shippedAtIso?: string;
+  packages?: Array<{
+    trackingNo: string;
+    carrier?: string;
+    packageReferenceId?: string;
+  }>;
 }
 
 export interface ChannelInventoryUpdate {
@@ -178,6 +207,7 @@ export interface SdkRateQuote {
   currency: string;
   estimatedDays: number | null;
   adapter: string;
+  rateSource?: 'LIVE_API' | 'CONTRACT_ESTIMATE' | 'SANDBOX';
 }
 
 export interface SdkBuyLabelRequest extends SdkRateQuoteRequest {
