@@ -664,6 +664,17 @@ const IntegrationsPage: React.FC = () => {
                 render: (r) => <span className="v4-mono text-[12px]">{r.externalEventId || '—'}</span>,
               },
               {
+                key: 'signatureValid',
+                title: tr('Signature', 'HMAC 验签'),
+                width: 130,
+                render: (r) => (
+                  <V4StatusPill
+                    label={r.signatureValid === false ? tr('Invalid HMAC', '验签失败') : tr('Verified', '已验签')}
+                    tone={r.signatureValid === false ? 'red' : 'green'}
+                  />
+                ),
+              },
+              {
                 key: 'status',
                 title: tr('Status', '状态'),
                 width: 120,
@@ -690,7 +701,9 @@ const IntegrationsPage: React.FC = () => {
               },
             ]}
             rowActions={(r) =>
-              r.status === 'FAILED' && ['WOOCOMMERCE', 'TIKTOK_SHOP', 'TEMU'].includes(r.provider)
+              r.status === 'FAILED' &&
+              r.signatureValid !== false &&
+              ['WOOCOMMERCE', 'TIKTOK_SHOP', 'TEMU'].includes(r.provider)
                 ? [
                     {
                       key: 'replay',

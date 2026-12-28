@@ -271,6 +271,7 @@ export class OutboundSplitMergeService {
                 orderId: order.id,
                 orderNo: order.orderNo,
                 customerRef: order.customerRef ?? null,
+                platformRef: order.platformRef ?? null,
                 platformChannel: order.platformChannel ?? null,
               },
             ];
@@ -524,6 +525,7 @@ export class OutboundSplitMergeService {
         orderId: string;
         orderNo: string;
         customerRef: string | null;
+        platformRef: string | null;
         platformChannel: string | null;
       }> = [];
 
@@ -535,6 +537,7 @@ export class OutboundSplitMergeService {
             orderId: o.id,
             orderNo: o.orderNo,
             customerRef: o.customerRef ?? null,
+            platformRef: o.platformRef ?? null,
             platformChannel: o.platformChannel ?? null,
           });
         }

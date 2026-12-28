@@ -2420,6 +2420,9 @@ export class ErpConnectorsService {
       throw new BadRequestException('InboundWebhookLog DLQ 服务未启用');
     }
     const row = await this.inboundWebhookLog.findByIdScoped(id);
+    if (!row.signatureValid) {
+      throw new BadRequestException('该入站回调未通过原始 HMAC 验签，禁止重放以防伪造注入');
+    }
     await this.inboundWebhookLog.incrementAttempt(row.id);
     const headers = (row.headersJson ?? {}) as Record<string, string>;
     const payload = (row.payloadJson ?? {}) as Record<string, any>;

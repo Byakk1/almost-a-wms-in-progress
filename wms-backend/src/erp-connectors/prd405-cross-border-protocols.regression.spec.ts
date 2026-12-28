@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 import {
   AmazonSpApiConnector,
   AustraliaPostCarrierConnector,
@@ -534,6 +534,25 @@ describe('PRD-405 Live Cross-Border Channel & Regional Carrier Protocol Certific
     expect(dlqRows.get('dlq-1').attempts).toBe(2);
     expect(createOrderSpy).toHaveBeenCalledTimes(2);
 
+    // Security regression: unsigned/forged webhook (signatureValid === false) MUST NEVER be replayed
+    await expect(
+      erpSvc.handleTikTokShopWebhook({
+        shopIdOrCipher: 'TTS_SHOP_1',
+        signatureHeader: 'forged-invalid-hmac',
+        eventId: 'evt-tts-forged',
+        rawBody,
+        payload,
+      }),
+    ).rejects.toThrow(UnauthorizedException);
+    const forgedEntry = dlqRows.get('dlq-2');
+    expect(forgedEntry.signatureValid).toBe(false);
+    expect(forgedEntry.status).toBe('FAILED');
+    await expect(
+      erpSvc.replayInboundWebhookLog('dlq-2', { sub: 'admin-1' }),
+    ).rejects.toThrow(BadRequestException);
+    expect(dlqRows.get('dlq-2').attempts).toBe(1);
+    expect(createOrderSpy).toHaveBeenCalledTimes(2);
+
     // Shippo Tracking Webhook verifies HMAC and transitions SHIPPED -> SIGNED
     process.env.SHIPPO_WEBHOOK_SECRET = 'shippo_sec_1';
     const shippoPayload = {
@@ -649,5 +668,63 @@ describe('PRD-405 Live Cross-Border Channel & Regional Carrier Protocol Certific
     expect(fulRes.pushed).toBe(true);
     expect(pushCalls.map((c) => c.externalOrderId)).toEqual(['PO-1', 'PO-2']);
     expect(pushCalls[0].packages).toHaveLength(2);
+
+    // Shopify merged order pushes tracking back to ALL upstream sourceChannelOrderIds[].platformRef
+    const shopifyCalls: Array<{ url: string; body?: any }> = [];
+    global.fetch = jest.fn(async (rawUrl: any, init: any) => {
+      const url = String(rawUrl);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      shopifyCalls.push({ url, body });
+      if (url.includes('/orders/55001/fulfillment_orders.json')) {
+        return mockJsonResponse({ fulfillment_orders: [{ id: 901, status: 'open' }] });
+      }
+      if (url.includes('/orders/55002/fulfillment_orders.json')) {
+        return mockJsonResponse({ fulfillment_orders: [{ id: 902, status: 'open' }] });
+      }
+      if (url.endsWith('/fulfillments.json')) {
+        const foId = body?.fulfillment?.line_items_by_fulfillment_order?.[0]?.fulfillment_order_id;
+        return mockJsonResponse({ fulfillment: { id: `ful-${foId}` } });
+      }
+      return mockJsonResponse({});
+    }) as any;
+
+    const shopifyPrisma = {
+      outboundOrder: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'ob-merged-shopify',
+          orderNo: 'OBM-261228-0002',
+          warehouseId: 'wh1',
+          customerId: 'c1',
+          platformCode: 'SHOPIFY',
+          platformRef: '55001',
+          sourceChannelOrderIds: [
+            { orderId: 's1', orderNo: 'OB-S1', customerRef: '#1041', platformRef: '55001', platformChannel: 'SHOPIFY' },
+            { orderId: 's2', orderNo: 'OB-S2', customerRef: '#1042', platformRef: '55002', platformChannel: 'SHOPIFY' },
+          ],
+          carrier: 'UPS',
+          trackingNo: '1ZBOX1',
+          status: 'SHIPPED',
+          boxes: [
+            { trackingNo: '1ZBOX1', courier: 'UPS' },
+            { trackingNo: '1ZBOX2', courier: 'UPS' },
+          ],
+        }),
+      },
+      erpIntegrationApp: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'app-shopify',
+          shopDomainOrAppId: 'brand-demo.myshopify.com',
+          encryptedCredentials: encryptSecret('shpat_live_demo'),
+        }),
+      },
+    };
+    const shopifyFulSvc = new ShopifyFulfillmentService(shopifyPrisma as any, { log: jest.fn() } as any);
+    const shopifyRes = await shopifyFulSvc.pushOrderFulfillment('ob-merged-shopify', { sub: 'op1' });
+    expect(shopifyRes.pushed).toBe(true);
+    expect(shopifyCalls.some((c) => c.url.includes('/orders/55001/fulfillment_orders.json'))).toBe(true);
+    expect(shopifyCalls.some((c) => c.url.includes('/orders/55002/fulfillment_orders.json'))).toBe(true);
+    const fulPosts = shopifyCalls.filter((c) => c.url.endsWith('/fulfillments.json'));
+    expect(fulPosts).toHaveLength(2);
+    expect(fulPosts[0].body.fulfillment.tracking_info.numbers).toEqual(['1ZBOX1', '1ZBOX2']);
   });
 });

@@ -144,32 +144,70 @@ export class ShopifyFulfillmentService {
       'Content-Type': 'application/json',
     };
 
-    const primaryPlatformRef = externalOrderIds[0];
+    const trackingNumbers = Array.from(new Set(packages.map((p) => p.trackingNo).filter(Boolean)));
+    const shopifyFulfillmentIds: string[] = [];
 
     try {
-      // 1. Fetch open fulfillment orders for this Shopify order ID
-      const foResp = await safeExternalFetch(
-        `${base}/orders/${encodeURIComponent(primaryPlatformRef)}/fulfillment_orders.json`,
-        { method: 'GET', headers },
-        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
-      );
-      if (foResp.status === 401 || foResp.status === 403) {
-        await this.prisma.erpIntegrationApp.update({
-          where: { id: app.id },
-          data: { status: 'AUTH_EXPIRED', lastError: `Shopify HTTP ${foResp.status} during fulfillment push` },
-        });
-        throw new Error(`Shopify 授权已失效 (HTTP ${foResp.status})`);
+      for (const shopifyOrderId of externalOrderIds) {
+        // 1. Fetch open fulfillment orders for each upstream Shopify order ID (supports merged orders)
+        const foResp = await safeExternalFetch(
+          `${base}/orders/${encodeURIComponent(shopifyOrderId)}/fulfillment_orders.json`,
+          { method: 'GET', headers },
+          { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
+        );
+        if (foResp.status === 401 || foResp.status === 403) {
+          await this.prisma.erpIntegrationApp.update({
+            where: { id: app.id },
+            data: { status: 'AUTH_EXPIRED', lastError: `Shopify HTTP ${foResp.status} during fulfillment push` },
+          });
+          throw new Error(`Shopify 授权已失效 (HTTP ${foResp.status})`);
+        }
+        if (!foResp.ok) {
+          throw new Error(`查询 Shopify fulfillment_orders 失败 (HTTP ${foResp.status})`);
+        }
+        const foJson = (await foResp.json()) as {
+          fulfillment_orders?: Array<{ id: number | string; status?: string }>;
+        };
+        const openFos = (foJson.fulfillment_orders ?? []).filter(
+          (f) => !f.status || ['open', 'in_progress'].includes(String(f.status).toLowerCase()),
+        );
+        if (openFos.length === 0) {
+          continue;
+        }
+
+        // 2. Create fulfillment with tracking_info (incl. multi-parcel numbers) + notify_customer
+        const fulResp = await safeExternalFetch(
+          `${base}/fulfillments.json`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              fulfillment: {
+                line_items_by_fulfillment_order: openFos.map((f) => ({
+                  fulfillment_order_id: f.id,
+                })),
+                tracking_info: {
+                  number: effectiveTrackingNo,
+                  ...(trackingNumbers.length > 1 ? { numbers: trackingNumbers } : {}),
+                  company: order.carrier || 'Other',
+                },
+                notify_customer: true,
+              },
+            }),
+          },
+          { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
+        );
+        if (!fulResp.ok) {
+          const errText = (await fulResp.text()).slice(0, 240);
+          throw new Error(`回传 Shopify 运单号失败 (HTTP ${fulResp.status}): ${errText}`);
+        }
+        const fulJson = (await fulResp.json()) as { fulfillment?: { id?: number | string } };
+        if (fulJson.fulfillment?.id) {
+          shopifyFulfillmentIds.push(String(fulJson.fulfillment.id));
+        }
       }
-      if (!foResp.ok) {
-        throw new Error(`查询 Shopify fulfillment_orders 失败 (HTTP ${foResp.status})`);
-      }
-      const foJson = (await foResp.json()) as {
-        fulfillment_orders?: Array<{ id: number | string; status?: string }>;
-      };
-      const openFos = (foJson.fulfillment_orders ?? []).filter(
-        (f) => !f.status || ['open', 'in_progress'].includes(String(f.status).toLowerCase()),
-      );
-      if (openFos.length === 0) {
+
+      if (shopifyFulfillmentIds.length === 0) {
         return {
           pushed: false,
           skipped: true,
@@ -178,33 +216,7 @@ export class ShopifyFulfillmentService {
         };
       }
 
-      // 2. Create fulfillment with tracking_info + notify_customer
-      const fulResp = await safeExternalFetch(
-        `${base}/fulfillments.json`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            fulfillment: {
-              line_items_by_fulfillment_order: openFos.map((f) => ({
-                fulfillment_order_id: f.id,
-              })),
-              tracking_info: {
-                number: order.trackingNo,
-                company: order.carrier || 'Other',
-              },
-              notify_customer: true,
-            },
-          }),
-        },
-        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
-      );
-      if (!fulResp.ok) {
-        const errText = (await fulResp.text()).slice(0, 240);
-        throw new Error(`回传 Shopify 运单号失败 (HTTP ${fulResp.status}): ${errText}`);
-      }
-      const fulJson = (await fulResp.json()) as { fulfillment?: { id?: number | string } };
-      const shopifyFulfillmentId = fulJson.fulfillment?.id ? String(fulJson.fulfillment.id) : undefined;
+      const shopifyFulfillmentId = shopifyFulfillmentIds[0];
 
       await this.opLog.log({
         entityType: 'OUTBOUND_ORDER',
@@ -213,11 +225,14 @@ export class ShopifyFulfillmentService {
         afterData: {
           shopDomain: domain,
           platformRef: order.platformRef,
-          trackingNo: order.trackingNo,
+          targetExternalIds: externalOrderIds,
+          trackingNo: effectiveTrackingNo,
+          trackingNumbers,
           carrier: order.carrier,
           shopifyFulfillmentId: shopifyFulfillmentId ?? null,
+          shopifyFulfillmentIds,
         },
-        description: `已回传运单号 ${order.trackingNo} 至 Shopify 店铺 ${domain}`,
+        description: `已回传运单号 ${effectiveTrackingNo}（${trackingNumbers.length} 箱 / ${externalOrderIds.length} 张上游单）至 Shopify 店铺 ${domain}`,
         operatorId: actor?.sub,
       });
 
