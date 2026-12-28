@@ -9,7 +9,7 @@ CREATE INDEX IF NOT EXISTS "RefreshToken_familyId_idx" ON "RefreshToken"("family
 
 -- 3. Warehouse scope column on OperationLog for multi-warehouse audit isolation
 ALTER TABLE "OperationLog" ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
-CREATE INDEX IF NOT EXISTS "OperationLog_warehouseId_createdAt_idx" ON "OperationLog"("warehouseId", "createdAt" DESC);
+CREATE INDEX IF NOT EXISTS "OperationLog_warehouseId_createdAt_idx" ON "OperationLog"("warehouseId", "createdAt");
 
 -- Backfill OperationLog.warehouseId from User.warehouseId where operatorId matches a user
 UPDATE "OperationLog" AS ol

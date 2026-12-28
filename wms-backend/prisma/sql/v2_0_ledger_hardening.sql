@@ -46,8 +46,6 @@ CREATE TABLE IF NOT EXISTS "SecondarySortSlotItem" (
   CONSTRAINT "SecondarySortSlotItem_pkey" PRIMARY KEY ("id"),
   CONSTRAINT "SecondarySortSlotItem_slotId_fkey"
     FOREIGN KEY ("slotId") REFERENCES "SecondarySortSlot"("id") ON DELETE CASCADE ON UPDATE CASCADE,
-  CONSTRAINT "SecondarySortSlotItem_productId_fkey"
-    FOREIGN KEY ("productId") REFERENCES "Product"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
   CONSTRAINT "SecondarySortSlotItem_qty_chk" CHECK ("requiredQty" > 0 AND "sortedQty" >= 0 AND "sortedQty" <= "requiredQty")
 );
 

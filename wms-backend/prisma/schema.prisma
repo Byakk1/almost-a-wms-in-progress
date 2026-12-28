@@ -432,6 +432,7 @@ model Inventory {
   @@index([locationId])
   @@index([expiryDate])
   @@index([inboundDate])
+  @@index([warehouseId, customerId, productId, locationId, inventoryStatus, storageType, batchNo, expiryDate], map: "Inventory_bucket_lookup_idx")
 }
 
 model ReceivingOrder {
