@@ -1,8 +1,11 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { isIP } from 'node:net';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import {
+  assertSafeExternalUrlSync,
+  safeExternalFetch,
+} from '../common/safe-http.util';
 import {
   assertWarehouseAccess,
   NO_WAREHOUSE_SENTINEL,
@@ -11,68 +14,9 @@ import {
 } from '../common/warehouse-scope';
 import { CreateWebhookDto, DispatchOutboxDto, EnqueueOutboxDto } from './dto/integrations.dto';
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  return (
-    a === 0 || // 0.0.0.0/8 unspecified
-    a === 10 || // 10.0.0.0/8 RFC1918
-    a === 127 || // 127.0.0.0/8 loopback
-    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
-    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
-    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC1918 (Docker bridge)
-    (a === 192 && b === 168) || // 192.168.0.0/16 RFC1918
-    a >= 224 // multicast / reserved
-  );
-}
-
-function isPrivateIp(rawHost: string): boolean {
-  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
-  const ver = isIP(host);
-  if (ver === 4) return isPrivateIpv4(host);
-  if (ver === 6) {
-    if (host === '::' || host === '::1') return true;
-    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateIpv4(mapped[1]);
-    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16);
-      const lo = parseInt(mappedHex[2], 16);
-      return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
-    }
-    // fc00::/7 (ULA) and fe80::/10 (link-local) and ff00::/8 (multicast)
-    const firstHex = parseInt(host.split(':')[0] || '0', 16);
-    if ((firstHex & 0xfe00) === 0xfc00) return true;
-    if ((firstHex & 0xffc0) === 0xfe80) return true;
-    if ((firstHex & 0xff00) === 0xff00) return true;
-    return false;
-  }
-  return false;
-}
-
 export function isBlockedHost(rawUrl: string): boolean {
-  if (process.env.ALLOW_LOCAL_WEBHOOKS === 'true') return false;
   try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
-    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    if (!host) return true;
-    if (isIP(host) !== 0) return isPrivateIp(host);
-    // Reject single-label internal/Docker hostnames (e.g. localhost, backend, postgres)
-    // and reserved private TLDs.
-    if (
-      !host.includes('.') ||
-      host === 'localhost' ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.arpa')
-    ) {
-      return true;
-    }
+    assertSafeExternalUrlSync(rawUrl, { allowHttp: true, allowLocalOverride: true });
     return false;
   } catch {
     return true;
@@ -366,17 +310,20 @@ export class IntegrationsService {
       let httpStatus: number | null = null;
       let errMsg: string | null = null;
       try {
-        const resp = await fetch(sub.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-WMS-Event': ev.eventType,
-            'X-WMS-Signature': `sha256=${sig}`,
-            'X-WMS-Delivery': del.id,
+        const resp = await safeExternalFetch(
+          sub.url,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-WMS-Event': ev.eventType,
+              'X-WMS-Signature': `sha256=${sig}`,
+              'X-WMS-Delivery': del.id,
+            },
+            body: bodyStr,
           },
-          body: bodyStr,
-          signal: AbortSignal.timeout(5000),
-        });
+          { timeoutMs: 5000, allowHttp: true, allowLocalOverride: true },
+        );
         httpStatus = resp.status;
         if (!resp.ok) {
           errMsg = `${sub.name}: HTTP ${resp.status}`;
@@ -556,17 +503,20 @@ export class IntegrationsService {
           });
           const sig = createHmac('sha256', sub.secret).update(bodyStr).digest('hex');
           try {
-            const resp = await fetch(sub.url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-WMS-Event': ev.eventType,
-                'X-WMS-Signature': `sha256=${sig}`,
-                'X-WMS-Delivery': ev.id,
+            const resp = await safeExternalFetch(
+              sub.url,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-WMS-Event': ev.eventType,
+                  'X-WMS-Signature': `sha256=${sig}`,
+                  'X-WMS-Delivery': ev.id,
+                },
+                body: bodyStr,
               },
-              body: bodyStr,
-              signal: AbortSignal.timeout(5000),
-            });
+              { timeoutMs: 5000, allowHttp: true, allowLocalOverride: true },
+            );
             if (!resp.ok) errors.push(`${sub.name}: HTTP ${resp.status}`);
           } catch (err) {
             errors.push(`${sub.name}: ${err instanceof Error ? err.message : 'network error'}`);

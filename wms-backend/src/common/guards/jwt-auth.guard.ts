@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
+import { ALLOW_PASSWORD_CHANGE_PENDING_KEY } from '../decorators/allow-password-change-pending.decorator';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { jwtSecret } from '../secrets';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -118,9 +120,24 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('登录状态已失效，请重新登录');
     }
 
+    // PRD-401: Enforce mustChangePassword server-side on all endpoints except
+    // @AllowPasswordChangePending() (/auth/me, /auth/change-password, /auth/logout).
+    if (live.mustChangePassword) {
+      const allowPending = this.reflector.getAllAndOverride<boolean>(
+        ALLOW_PASSWORD_CHANGE_PENDING_KEY,
+        [context.getHandler(), context.getClass()],
+      );
+      if (!allowPending) {
+        throw new ForbiddenException({
+          code: 'PASSWORD_CHANGE_REQUIRED',
+          message: '首次登录或密码已重置，请先修改密码后再继续操作',
+        });
+      }
+    }
+
     // The token says who is calling; the row says what they are now. The role,
     // warehouse, customer and e-mail signed into the token are as old as the login,
-    // so a demotion or a reassignment would otherwise wait up to 7 days to apply.
+    // so a demotion or a reassignment would otherwise wait up to 15m to apply.
     req.user = {
       ...payload,
       email: live.email,

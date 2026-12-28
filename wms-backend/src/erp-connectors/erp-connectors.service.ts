@@ -11,7 +11,16 @@ import { OperationLogService } from '../common/operation-log.service';
 import { OutboundOrdersService } from '../outbound-orders/outbound-orders.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { decryptSecret, encryptSecret, maskSecretHint } from '../common/crypto-box';
-import { assertWarehouseAccess } from '../common/warehouse-scope';
+import {
+  assertWarehouseAccess,
+  NO_WAREHOUSE_SENTINEL,
+  scopedWarehouseId,
+} from '../common/warehouse-scope';
+import {
+  assertSafeExternalUrlSync,
+  assertValidShopifyDomain,
+  safeExternalFetch,
+} from '../common/safe-http.util';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import {
@@ -120,9 +129,19 @@ export class ErpConnectorsService {
 
   // ─── 1. ErpIntegrationApp CRUD ────────────────────────────────────────
 
-  async listApps(query?: { customerId?: string; platform?: string }) {
+  async listApps(
+    query?: { customerId?: string; platform?: string },
+    options?: { portalCustomerId?: string },
+  ) {
     const where: Record<string, unknown> = {};
-    if (query?.customerId?.trim()) where.customerId = query.customerId.trim();
+    if (options?.portalCustomerId) {
+      where.customerId = options.portalCustomerId;
+    } else {
+      const wh = scopedWarehouseId();
+      if (wh === NO_WAREHOUSE_SENTINEL) return [];
+      if (wh) where.defaultWarehouseId = wh;
+      if (query?.customerId?.trim()) where.customerId = query.customerId.trim();
+    }
     if (query?.platform?.trim()) where.platform = query.platform.trim().toUpperCase();
 
     const rows = await this.prisma.erpIntegrationApp.findMany({
@@ -136,6 +155,9 @@ export class ErpConnectorsService {
   async createApp(dto: CreateErpAppDto, actor?: { sub?: string }, forcedCustomerId?: string) {
     const customerId = forcedCustomerId?.trim() || dto.customerId?.trim();
     if (!customerId) throw new BadRequestException('必须指定归属货主 customerId');
+    if (!forcedCustomerId) {
+      assertWarehouseAccess(dto.defaultWarehouseId);
+    }
 
     const [customer, warehouse] = await Promise.all([
       this.prisma.customer.findUnique({ where: { id: customerId }, select: { id: true } }),
@@ -145,10 +167,16 @@ export class ErpConnectorsService {
     if (!warehouse) throw new NotFoundException('默认履约仓库不存在');
 
     const platform = dto.platform.toUpperCase();
-    const shopDomainOrAppId =
-      platform === 'SHOPIFY' || platform === 'WOOCOMMERCE'
-        ? this.normalizeDomain(dto.shopDomainOrAppId)
-        : dto.shopDomainOrAppId.trim();
+    let shopDomainOrAppId: string;
+    if (platform === 'SHOPIFY') {
+      shopDomainOrAppId = assertValidShopifyDomain(dto.shopDomainOrAppId);
+    } else if (platform === 'WOOCOMMERCE') {
+      const normalized = this.normalizeDomain(dto.shopDomainOrAppId);
+      assertSafeExternalUrlSync(`https://${normalized}`, { allowHttp: false });
+      shopDomainOrAppId = normalized;
+    } else {
+      shopDomainOrAppId = dto.shopDomainOrAppId.trim();
+    }
 
     const encryptedCredentials = dto.credentials?.trim() ? encryptSecret(dto.credentials.trim()) : null;
     const credentialHint = dto.credentials?.trim() ? maskSecretHint(dto.credentials.trim()) : null;
@@ -207,8 +235,14 @@ export class ErpConnectorsService {
     if (scopedCustomerId && existing.customerId !== scopedCustomerId) {
       throw new NotFoundException('外部连接器不存在');
     }
+    if (!scopedCustomerId) {
+      assertWarehouseAccess(existing.defaultWarehouseId);
+    }
 
     if (dto.defaultWarehouseId) {
+      if (!scopedCustomerId) {
+        assertWarehouseAccess(dto.defaultWarehouseId);
+      }
       const wh = await this.prisma.warehouse.findUnique({
         where: { id: dto.defaultWarehouseId },
         select: { id: true },
@@ -260,6 +294,9 @@ export class ErpConnectorsService {
     if (!existing) throw new NotFoundException('外部连接器不存在');
     if (scopedCustomerId && existing.customerId !== scopedCustomerId) {
       throw new NotFoundException('外部连接器不存在');
+    }
+    if (!scopedCustomerId) {
+      assertWarehouseAccess(existing.defaultWarehouseId);
     }
     await this.prisma.erpIntegrationApp.delete({ where: { id } });
     await this.opLog.log({
@@ -1276,17 +1313,20 @@ export class ErpConnectorsService {
     }
 
     const accessToken = decryptSecret(app.encryptedCredentials);
-    const domain = this.normalizeDomain(app.shopDomainOrAppId);
+    const domain = assertValidShopifyDomain(app.shopDomainOrAppId);
     const url = `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/orders.json?status=open&financial_status=paid&fulfillment_status=unfulfilled&limit=50`;
 
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'X-Shopify-Access-Token': accessToken,
-        'Content-Type': 'application/json',
+    const resp = await safeExternalFetch(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          'X-Shopify-Access-Token': accessToken,
+          'Content-Type': 'application/json',
+        },
       },
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-    });
+      { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
+    );
 
     if (resp.status === 401 || resp.status === 403) {
       await this.prisma.erpIntegrationApp.update({
@@ -1382,7 +1422,7 @@ export class ErpConnectorsService {
     }
 
     const accessToken = decryptSecret(app.encryptedCredentials);
-    const domain = this.normalizeDomain(app.shopDomainOrAppId);
+    const domain = assertValidShopifyDomain(app.shopDomainOrAppId);
     const headers = {
       'X-Shopify-Access-Token': accessToken,
       'Content-Type': 'application/json',
@@ -1391,9 +1431,10 @@ export class ErpConnectorsService {
     // Resolve or cache shopifyLocationId
     let shopifyLocationId = app.shopifyLocationId?.trim() || null;
     if (!shopifyLocationId) {
-      const locResp = await fetch(
+      const locResp = await safeExternalFetch(
         `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/locations.json`,
-        { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) },
+        { method: 'GET', headers },
+        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
       );
       if (locResp.status === 401 || locResp.status === 403) {
         await this.prisma.erpIntegrationApp.update({
@@ -1502,9 +1543,10 @@ export class ErpConnectorsService {
     const ensureVariantLookup = async () => {
       if (shopifyVariantLookup) return shopifyVariantLookup;
       shopifyVariantLookup = new Map<string, string>();
-      const prodResp = await fetch(
+      const prodResp = await safeExternalFetch(
         `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/products.json?fields=id,variants&limit=250`,
-        { method: 'GET', headers, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS) },
+        { method: 'GET', headers },
+        { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
       );
       if (prodResp.ok) {
         const prodJson = (await prodResp.json()) as {
@@ -1563,16 +1605,19 @@ export class ErpConnectorsService {
       }
 
       const postSet = () =>
-        fetch(`https://${domain}/admin/api/${SHOPIFY_API_VERSION}/inventory_levels/set.json`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            location_id: Number(shopifyLocationId),
-            inventory_item_id: Number(inventoryItemId),
-            available,
-          }),
-          signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        });
+        safeExternalFetch(
+          `https://${domain}/admin/api/${SHOPIFY_API_VERSION}/inventory_levels/set.json`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              location_id: Number(shopifyLocationId),
+              inventory_item_id: Number(inventoryItemId),
+              available,
+            }),
+          },
+          { timeoutMs: DEFAULT_TIMEOUT_MS, allowedHostSuffixes: ['myshopify.com'] },
+        );
 
       let resp = await postSet();
       if (resp.status === 429) {

@@ -11,10 +11,20 @@ import { runAsActor } from '../actor-context';
 @Injectable()
 export class ActorContextInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    const user = context.switchToHttp().getRequest()?.user as
+    const req = context.switchToHttp().getRequest();
+    const user = req?.user as
       | { sub?: string; email?: string; role?: string; warehouseId?: string | null; customerId?: string | null }
       | undefined;
     if (!user?.sub) return next.handle();
+
+    const ip =
+      typeof req?.ip === 'string' && req.ip.trim()
+        ? req.ip.trim()
+        : typeof req?.socket?.remoteAddress === 'string'
+          ? req.socket.remoteAddress
+          : null;
+    const rawUa = req?.headers?.['user-agent'];
+    const userAgent = typeof rawUa === 'string' ? rawUa.slice(0, 250) : null;
 
     const actor = {
       sub: user.sub,
@@ -22,6 +32,8 @@ export class ActorContextInterceptor implements NestInterceptor {
       role: user.role,
       warehouseId: user.warehouseId ?? null,
       customerId: user.customerId ?? null,
+      ip,
+      userAgent,
     };
     // next.handle() must be called inside the scope: that call is where Nest
     // captures the async context the route handler will run in.

@@ -9,31 +9,31 @@ export class DashboardController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('stats')
-  async stats() {
-    return ok(await this.dashboardService.stats());
+  async stats(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.dashboardService.stats(warehouseId));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('trend')
-  async trend(@Query('days') days?: number) {
-    return ok(await this.dashboardService.trend(days ?? 7));
+  async trend(@Query('days') days?: number, @Query('warehouseId') warehouseId?: string) {
+    return ok(await this.dashboardService.trend(days ?? 7, warehouseId));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('todos')
-  async todos() {
-    return ok(await this.dashboardService.todos());
+  async todos(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.dashboardService.todos(warehouseId));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('warehouse-utilization')
-  async warehouseUtilization() {
-    return ok(await this.dashboardService.warehouseUtilization());
+  async warehouseUtilization(@Query('warehouseId') warehouseId?: string) {
+    return ok(await this.dashboardService.warehouseUtilization(warehouseId));
   }
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE', 'FINANCE')
   @Get('kpi')
-  async kpi(@Query('days') days?: number) {
-    return ok(await this.dashboardService.kpi(days ?? 30));
+  async kpi(@Query('days') days?: number, @Query('warehouseId') warehouseId?: string) {
+    return ok(await this.dashboardService.kpi(days ?? 30, warehouseId));
   }
 }

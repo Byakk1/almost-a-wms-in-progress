@@ -12,6 +12,21 @@ async function bootstrap() {
   jwtRefreshSecret();
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // PRD-401: App-level HTTP security headers (defense-in-depth even without Caddy/Nginx)
+  // and graceful shutdown hooks for zero-drop SIGTERM draining during upgrades.
+  app.disable('x-powered-by');
+  app.use((req: any, res: any, next: () => void) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), serial=(self), geolocation=()');
+    if (req.secure || req.headers?.['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+  app.enableShutdownHooks();
   // Allow up to 2MB base64-encoded shipping labels (~2.7MB JSON payload) while bounding DoS surface.
   // Also preserve rawBody buffer for external HMAC-SHA256 webhook verification (e.g. Shopify).
   app.useBodyParser('json', {

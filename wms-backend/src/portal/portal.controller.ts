@@ -319,7 +319,7 @@ export class PortalController {
 
   @Get('erp-apps')
   async listMyErpApps(@Req() req: PortalReq) {
-    return ok(await this.erpConnectors.listApps({ customerId: req.user.customerId }));
+    return ok(await this.erpConnectors.listApps({ customerId: req.user.customerId }, { portalCustomerId: req.user.customerId }));
   }
 
   @Post('erp-apps')
@@ -375,12 +375,15 @@ export class PortalController {
     @Query('page') page?: number,
     @Query('pageSize') pageSize?: number,
   ) {
-    const res = await this.vasService.list({
-      customerId: req.user.customerId,
-      status,
-      page,
-      pageSize,
-    });
+    const res = await this.vasService.list(
+      {
+        customerId: req.user.customerId,
+        status,
+        page,
+        pageSize,
+      },
+      { portalCustomerId: req.user.customerId },
+    );
     return ok(res.data, res.pagination);
   }
 

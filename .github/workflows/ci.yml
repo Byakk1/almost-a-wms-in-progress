@@ -52,8 +52,11 @@ jobs:
           cache-dependency-path: wms-backend/package-lock.json
       - run: npm ci
       - name: Connector SDK Build & Tests
-        working-directory: .
-        run: ./wms-backend/node_modules/.bin/tsc -p packages/connector-sdk/tsconfig.json && node --test packages/connector-sdk/test/connector-sdk.test.mjs
+        working-directory: packages/connector-sdk
+        run: npm test
+      - name: Local Print Agent Tests
+        working-directory: packages/print-agent
+        run: npm test
       - name: Prisma Generate
         env:
           DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
@@ -127,5 +130,9 @@ jobs:
           cache: npm
           cache-dependency-path: wms-frontend/package-lock.json
       - run: npm ci
+      - name: ESLint Quality Gate
+        run: npm run lint
+      - name: Frontend Unit & Regression Tests (Vitest)
+        run: npm test
       - name: TypeScript & Vite Build
         run: npm run build

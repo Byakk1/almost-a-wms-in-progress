@@ -7,6 +7,7 @@ import {
   WAVE_TRANSITIONS,
 } from '../common/state-machine';
 import { OperationLogService } from '../common/operation-log.service';
+import { StaleStateException } from '../common/stale-state.exception';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { CreateWaveDto } from './dto/create-wave.dto';
 import { AutoWaveDto } from './dto/auto-wave.dto';
@@ -1047,7 +1048,7 @@ export class WavesService {
           orderBy: { createdAt: 'asc' },
           include: {
             outboundOrder: {
-              include: { items: { select: { requiredQty: true } } },
+              include: { items: { select: { productId: true, requiredQty: true } } },
             },
           },
         },
@@ -1087,17 +1088,32 @@ export class WavesService {
           status: 'OPEN',
           createdBy: actor?.sub ?? null,
           slots: {
-            create: wave.waveOrders.map((wo, idx) => ({
-              slotNo: idx + 1,
-              outboundOrderId: wo.outboundOrderId,
-              orderNo: wo.outboundOrder.orderNo,
-              requiredQty: wo.outboundOrder.items.reduce((sum, it) => sum + it.requiredQty, 0),
-              sortedQty: 0,
-              status: 'PENDING',
-            })),
+            create: wave.waveOrders.map((wo, idx) => {
+              // PRD-402: Aggregate per-SKU required quantities so scanning SKU-A twice
+              // can never mark a {1×A, 1×B} slot READY_TO_PACK.
+              const qtyByProduct = new Map<string, number>();
+              for (const it of wo.outboundOrder.items) {
+                qtyByProduct.set(it.productId, (qtyByProduct.get(it.productId) ?? 0) + it.requiredQty);
+              }
+              return {
+                slotNo: idx + 1,
+                outboundOrderId: wo.outboundOrderId,
+                orderNo: wo.outboundOrder.orderNo,
+                requiredQty: wo.outboundOrder.items.reduce((sum, it) => sum + it.requiredQty, 0),
+                sortedQty: 0,
+                status: 'PENDING',
+                items: {
+                  create: [...qtyByProduct.entries()].map(([productId, requiredQty]) => ({
+                    productId,
+                    requiredQty,
+                    sortedQty: 0,
+                  })),
+                },
+              };
+            }),
           },
         },
-        include: { slots: { orderBy: { slotNo: 'asc' } } },
+        include: { slots: { orderBy: { slotNo: 'asc' }, include: { items: true } } },
       });
 
       await this.opLog.log(
@@ -1128,13 +1144,14 @@ export class WavesService {
         slots: {
           orderBy: { slotNo: 'asc' },
           include: {
+            items: true,
             outboundOrder: {
               select: {
                 id: true,
                 orderNo: true,
                 status: true,
                 items: {
-                  include: { product: { select: { sku: true, barcode: true, name: true } } },
+                  include: { product: { select: { id: true, sku: true, barcode: true, name: true } } },
                 },
               },
             },
@@ -1147,41 +1164,114 @@ export class WavesService {
   }
 
   async scanSortWall(waveId: string, dto: ScanSortWallDto, actor?: Actor) {
-    const batch = await this.getSortWall(waveId);
-    if (!batch) {
-      throw new BadRequestException('该波次尚未初始化播种墙，请先开启播种墙');
-    }
-    if (batch.status !== 'OPEN') {
-      assertTransition(batch.status, 'COMPLETED', SECONDARY_SORT_TRANSITIONS, '播种墙');
-    }
+    const wave = await this.prisma.wave.findUnique({ where: { id: waveId }, select: { id: true, warehouseId: true } });
+    if (!wave) throw new NotFoundException('波次不存在');
+    assertWarehouseAccess(wave.warehouseId);
 
     const code = dto.skuOrBarcode.trim().toLowerCase();
-    const targetSlot = batch.slots.find((slot) => {
-      if (slot.sortedQty >= slot.requiredQty) return false;
-      return slot.outboundOrder.items.some(
-        (it) =>
-          it.product.sku.toLowerCase() === code ||
-          (it.product.barcode && it.product.barcode.toLowerCase() === code),
-      );
-    });
 
-    if (!targetSlot) {
-      throw new NotFoundException(`播种墙中暂无需要商品「${dto.skuOrBarcode}」的未齐套格口`);
-    }
-
-    const nextSortedQty = targetSlot.sortedQty + 1;
-    const slotReady = nextSortedQty >= targetSlot.requiredQty;
-    const nextSlotStatus = slotReady ? 'READY_TO_PACK' : 'SORTING';
-
-    const allReady = batch.slots.every((s) =>
-      s.id === targetSlot.id ? slotReady : s.sortedQty >= s.requiredQty,
-    );
-
+    // PRD-402: Lock batch row inside $transaction to eliminate lost-update races and
+    // enforce per-SKU SecondarySortSlotItem tracking.
     return this.prisma.$transaction(async (tx) => {
-      await tx.secondarySortSlot.update({
-        where: { id: targetSlot.id },
-        data: { sortedQty: nextSortedQty, status: nextSlotStatus },
+      const latestBatch = await tx.secondarySortBatch.findFirst({
+        where: { waveId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
       });
+      if (!latestBatch) {
+        throw new BadRequestException('该波次尚未初始化播种墙，请先开启播种墙');
+      }
+
+      if (typeof tx.$queryRaw === 'function') {
+        await tx.$queryRaw`SELECT "id" FROM "SecondarySortBatch" WHERE "id" = ${latestBatch.id} FOR UPDATE`;
+      }
+
+      const batch = await tx.secondarySortBatch.findUnique({
+        where: { id: latestBatch.id },
+        include: {
+          slots: {
+            orderBy: { slotNo: 'asc' },
+            include: {
+              items: true,
+              outboundOrder: {
+                select: {
+                  id: true,
+                  orderNo: true,
+                  status: true,
+                  items: {
+                    include: { product: { select: { id: true, sku: true, barcode: true, name: true } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (!batch) {
+        throw new BadRequestException('该波次尚未初始化播种墙，请先开启播种墙');
+      }
+      if (batch.status !== 'OPEN') {
+        assertTransition(batch.status, 'COMPLETED', SECONDARY_SORT_TRANSITIONS, '播种墙');
+      }
+
+      let targetSlot: (typeof batch.slots)[number] | undefined;
+      let targetSlotItem: { id: string; productId: string; requiredQty: number; sortedQty: number } | undefined;
+
+      for (const slot of batch.slots) {
+        if (slot.sortedQty >= slot.requiredQty) continue;
+        const matchingOrderItems = slot.outboundOrder.items.filter(
+          (it) =>
+            it.product.sku.toLowerCase() === code ||
+            (it.product.barcode && it.product.barcode.toLowerCase() === code),
+        );
+        if (matchingOrderItems.length === 0) continue;
+
+        const slotItems = (slot as { items?: Array<{ id: string; productId: string; requiredQty: number; sortedQty: number }> }).items ?? [];
+        if (slotItems.length > 0) {
+          const matchingProductIds = new Set(matchingOrderItems.map((it) => it.productId));
+          const pendingItem = slotItems.find(
+            (si) => matchingProductIds.has(si.productId) && si.sortedQty < si.requiredQty,
+          );
+          if (!pendingItem) continue; // This SKU is already fully sorted for this slot
+          targetSlot = slot;
+          targetSlotItem = pendingItem;
+          break;
+        } else {
+          // Legacy pre-PRD-402 batch without SecondarySortSlotItem rows
+          targetSlot = slot;
+          break;
+        }
+      }
+
+      if (!targetSlot) {
+        throw new NotFoundException(`播种墙中暂无需要商品「${dto.skuOrBarcode}」的未齐套格口`);
+      }
+
+      if (targetSlotItem && typeof (tx as any).secondarySortSlotItem?.updateMany === 'function') {
+        const itemCas = await (tx as any).secondarySortSlotItem.updateMany({
+          where: { id: targetSlotItem.id, sortedQty: { lt: targetSlotItem.requiredQty } },
+          data: { sortedQty: { increment: 1 } },
+        });
+        if (itemCas.count === 0) {
+          throw new StaleStateException('该格口此 SKU 已完成分拣，请刷新播种墙。');
+        }
+      }
+
+      const nextSortedQty = targetSlot.sortedQty + 1;
+      const slotReady = nextSortedQty >= targetSlot.requiredQty;
+      const nextSlotStatus = slotReady ? 'READY_TO_PACK' : 'SORTING';
+
+      const slotCas = await tx.secondarySortSlot.updateMany({
+        where: { id: targetSlot.id, sortedQty: { lt: targetSlot.requiredQty } },
+        data: { sortedQty: { increment: 1 }, status: nextSlotStatus },
+      });
+      if (slotCas.count === 0) {
+        throw new StaleStateException('该格口分拣数量已被并发更新，请刷新播种墙。');
+      }
+
+      const allReady = batch.slots.every((s) =>
+        s.id === targetSlot!.id ? slotReady : s.sortedQty >= s.requiredQty,
+      );
 
       if (allReady) {
         assertTransition(batch.status, 'COMPLETED', SECONDARY_SORT_TRANSITIONS, '播种墙');
@@ -1200,6 +1290,7 @@ export class WavesService {
             slotNo: targetSlot.slotNo,
             orderNo: targetSlot.orderNo,
             skuOrBarcode: dto.skuOrBarcode.trim(),
+            qty: 1,
             sortedQty: nextSortedQty,
             requiredQty: targetSlot.requiredQty,
             batchCompleted: allReady,

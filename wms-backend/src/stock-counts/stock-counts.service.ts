@@ -755,15 +755,18 @@ export class StockCountsService {
       }
       const sodOverride = selfCounted && resolved.role === 'SUPER_ADMIN';
 
-      // PRD-309: Single batched GROUP BY query eliminates N+1 per-line inventoryTransaction.aggregate calls.
-      const movementMap = new Map<string, number>();
+      // PRD-309 / PRD-402: Single batched GROUP BY including inventoryId prevents N+1 queries
+      // AND eliminates cross-expiry/cross-status double counting, while falling back to
+      // (productId, locationId, batchNo) for legacy rows where inventoryId IS NULL.
+      const movementByInvId = new Map<string, number>();
+      const legacyMovementMap = new Map<string, number>();
       const movKey = (productId: string, locationId: string, batchNo: string | null) =>
         `${productId}@@${locationId}@@${batchNo ?? ''}`;
       if (typeof (tx.inventoryTransaction as any).groupBy === 'function' && count.lines.length > 0) {
         const productIds = [...new Set(count.lines.map((l) => l.productId))];
         const locationIds = [...new Set(count.lines.map((l) => l.locationId))];
         const grouped = await (tx.inventoryTransaction as any).groupBy({
-          by: ['productId', 'locationId', 'batchNo'],
+          by: ['inventoryId', 'productId', 'locationId', 'batchNo'],
           _sum: { qtyChange: true },
           where: {
             warehouseId: count.warehouseId,
@@ -774,12 +777,19 @@ export class StockCountsService {
           },
         });
         for (const g of grouped as Array<{
+          inventoryId?: string | null;
           productId: string;
           locationId: string;
           batchNo: string | null;
           _sum: { qtyChange: number | null };
         }>) {
-          movementMap.set(movKey(g.productId, g.locationId, g.batchNo ?? null), Number(g._sum.qtyChange ?? 0));
+          const delta = Number(g._sum.qtyChange ?? 0);
+          if (g.inventoryId) {
+            movementByInvId.set(g.inventoryId, (movementByInvId.get(g.inventoryId) ?? 0) + delta);
+          } else {
+            const k = movKey(g.productId, g.locationId, g.batchNo ?? null);
+            legacyMovementMap.set(k, (legacyMovementMap.get(k) ?? 0) + delta);
+          }
         }
       }
 
@@ -796,15 +806,31 @@ export class StockCountsService {
         const finalQty = line.finalQty ?? line.recountQty ?? line.countedQty ?? 0;
         let movementSinceStart = 0;
         if (typeof (tx.inventoryTransaction as any).groupBy === 'function') {
-          movementSinceStart = movementMap.get(movKey(line.productId, line.locationId, line.batchNo ?? null)) ?? 0;
+          const exactMove = line.inventoryId ? (movementByInvId.get(line.inventoryId) ?? 0) : 0;
+          const legacyMove = legacyMovementMap.get(movKey(line.productId, line.locationId, line.batchNo ?? null)) ?? 0;
+          movementSinceStart = exactMove + legacyMove;
         } else {
           const txAgg = await tx.inventoryTransaction.aggregate({
             _sum: { qtyChange: true },
             where: {
               warehouseId: count.warehouseId,
-              productId: line.productId,
-              locationId: line.locationId,
-              batchNo: line.batchNo ?? null,
+              ...(line.inventoryId
+                ? {
+                    OR: [
+                      { inventoryId: line.inventoryId },
+                      {
+                        inventoryId: null,
+                        productId: line.productId,
+                        locationId: line.locationId,
+                        batchNo: line.batchNo ?? null,
+                      },
+                    ],
+                  }
+                : {
+                    productId: line.productId,
+                    locationId: line.locationId,
+                    batchNo: line.batchNo ?? null,
+                  }),
               createdAt: { gte: since },
               type: { in: [...MOVEMENT_TYPES] },
             },
@@ -965,14 +991,28 @@ export class StockCountsService {
         }
       }
 
-      // PRD-309: Batch-unfreeze all inventory rows frozen by short-pick exceptions in 1 SQL statement.
+      // PRD-402: Only auto-unfreeze inventory rows tagged with freezeReason='SHORT_PICK'
+      // (plus legacy untagged rows ONLY on SPOT short-pick counts), never releasing
+      // QUALITY_HOLD / RECALL / DAMAGED_RETURN holds during full or zone cycle counts.
       const allCountedInvIds = [
         ...new Set(evaluated.map((e) => e.line.inventoryId).filter((invId): invId is string => Boolean(invId))),
       ];
       if (allCountedInvIds.length > 0 && typeof tx.inventory?.updateMany === 'function') {
+        const unfreezeFilter: Record<string, unknown> =
+          count.type === 'SPOT'
+            ? {
+                id: { in: allCountedInvIds },
+                inventoryStatus: 'FROZEN',
+                OR: [{ freezeReason: 'SHORT_PICK' }, { freezeReason: null }],
+              }
+            : {
+                id: { in: allCountedInvIds },
+                inventoryStatus: 'FROZEN',
+                freezeReason: 'SHORT_PICK',
+              };
         await tx.inventory.updateMany({
-          where: { id: { in: allCountedInvIds }, inventoryStatus: 'FROZEN' },
-          data: { inventoryStatus: 'QUALIFIED' },
+          where: unfreezeFilter,
+          data: { inventoryStatus: 'QUALIFIED', freezeReason: null },
         });
       }
 

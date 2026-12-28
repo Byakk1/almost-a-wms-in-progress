@@ -21,6 +21,8 @@ import { currentActor } from '../common/actor-context';
  */
 const BCRYPT_ROUNDS = 10;
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_FAILED_LOGIN_ATTEMPTS = Number(process.env.AUTH_MAX_FAILED_LOGINS) || 5;
+const LOCKOUT_DURATION_MS = (Number(process.env.AUTH_LOCKOUT_MINUTES) || 15) * 60 * 1000;
 
 /**
  * A syntactically valid bcrypt digest that no password matches, used to keep login
@@ -62,30 +64,74 @@ export class AuthService {
       where: { email: cleanEmail },
     });
 
-    // A disabled account reports exactly the same failure as a wrong password —
-    // telling an attacker "this account exists but is disabled" is a free hint.
-    // bcrypt.compare still runs against a fixed dummy digest when there is no user,
+    // A disabled or locked account reports exactly the same failure as a wrong password —
+    // telling an attacker "this account exists / is locked" is a free hint.
+    // bcrypt.compare still runs against a fixed dummy digest when there is no user or locked,
     // so response timing does not reveal account existence either.
-    const hash = user?.passwordHash ?? DUMMY_HASH;
+    const now = new Date();
+    const isLocked = Boolean(user?.lockedUntil && user.lockedUntil > now);
+    const hash = !user || isLocked ? DUMMY_HASH : user.passwordHash;
     const passwordOk = await bcrypt.compare(cleanPassword, hash);
-    if (!user || !user.isActive || !passwordOk) {
-      const reason = !user ? 'UNKNOWN_USER' : !user.isActive ? 'INACTIVE_USER' : 'INVALID_PASSWORD';
+    if (!user || !user.isActive || isLocked || !passwordOk) {
+      const reason = !user
+        ? 'UNKNOWN_USER'
+        : !user.isActive
+          ? 'INACTIVE_USER'
+          : isLocked
+            ? 'ACCOUNT_LOCKED'
+            : 'INVALID_PASSWORD';
+      if (user && user.isActive && !isLocked && !passwordOk) {
+        // PRD-401 [P1-3]: Atomic failed-attempt accounting + clean reset after an expired lockout window.
+        await this.prisma
+          .$transaction(async (tx) => {
+            const lockKey = `user_auth:${user.id}`;
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+            const fresh = await tx.user.findUnique({
+              where: { id: user.id },
+              select: { failedLoginAttempts: true, lockedUntil: true },
+            });
+            if (!fresh) return;
+            const txNow = new Date();
+            if (fresh.lockedUntil && fresh.lockedUntil > txNow) return;
+
+            const lockoutExpired = Boolean(fresh.lockedUntil && fresh.lockedUntil <= txNow);
+            const updated = await tx.user.update({
+              where: { id: user.id },
+              data: lockoutExpired
+                ? { failedLoginAttempts: 1, lockedUntil: null }
+                : { failedLoginAttempts: { increment: 1 } },
+              select: { failedLoginAttempts: true },
+            });
+            if (updated.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+              await tx.user.update({
+                where: { id: user.id },
+                data: { lockedUntil: new Date(txNow.getTime() + LOCKOUT_DURATION_MS) },
+              });
+            }
+          })
+          .catch(() => {});
+      }
       await this.opLog?.log({
         entityType: 'USER',
         entityId: user?.id ?? cleanEmail,
-        action: 'LOGIN_FAILED',
+        action: isLocked ? 'LOGIN_LOCKED' : 'LOGIN_FAILED',
         operatorId: user?.id,
         operatorName: cleanEmail,
+        warehouseId: user?.warehouseId ?? null,
         afterData: { email: cleanEmail, reason },
         description: `用户登录失败 ${cleanEmail}`,
       });
       throw new UnauthorizedException('邮箱或密码错误');
     }
 
-    // The one write on the login path: last successful login, for the admin list.
+    // Reset brute-force counters and record last successful login.
     await this.prisma.user.update({
       where: { id: user.id },
-      data: { lastLoginAt: new Date() },
+      data: {
+        lastLoginAt: new Date(),
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+      },
     });
 
     const accessToken = this.signAccessToken({
@@ -96,10 +142,12 @@ export class AuthService {
       tokenVersion: user.tokenVersion,
     });
     const refreshToken = this.signRefreshToken(user.id, user.tokenVersion);
+    const familyId = randomUUID();
     await this.prisma.refreshToken.create({
       data: {
         id: randomUUID(),
         tokenHash: hashToken(refreshToken),
+        familyId,
         userId: user.id,
         expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
       },
@@ -146,7 +194,43 @@ export class AuthService {
 
     const tokenHash = hashToken(refreshToken);
     const stored = await this.prisma.refreshToken.findUnique({ where: { tokenHash } });
-    if (!stored || stored.revokedAt || stored.expiresAt <= new Date()) {
+    if (!stored || stored.expiresAt <= new Date()) {
+      throw new UnauthorizedException('refresh_token 无效');
+    }
+
+    // PRD-401 Refresh Token Reuse Detection: replaying an already-revoked refresh token
+    // signals token theft — revoke the entire token family and invalidate active access tokens.
+    if (stored.revokedAt) {
+      await this.prisma.$transaction(async (tx) => {
+        const lockKey = `user_auth:${stored.userId}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+        if (stored.familyId) {
+          await tx.refreshToken.updateMany({
+            where: { familyId: stored.familyId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        } else {
+          await tx.refreshToken.updateMany({
+            where: { userId: stored.userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        }
+        await tx.user.update({
+          where: { id: stored.userId },
+          data: { tokenVersion: { increment: 1 } },
+        });
+        await this.opLog?.log(
+          {
+            entityType: 'USER',
+            entityId: stored.userId,
+            action: 'REFRESH_TOKEN_REUSE_DETECTED',
+            operatorId: stored.userId,
+            afterData: { familyId: stored.familyId ?? null, revokedTokenId: stored.id },
+            description: '检测到已吊销 refresh_token 重放，已强制吊销整个会话家族',
+          },
+          tx,
+        );
+      });
       throw new UnauthorizedException('refresh_token 无效');
     }
 
@@ -185,6 +269,7 @@ export class AuthService {
         data: {
           id: randomUUID(),
           tokenHash: hashToken(newRefreshToken),
+          familyId: stored.familyId ?? randomUUID(),
           userId: user.id,
           expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
         },
@@ -199,37 +284,63 @@ export class AuthService {
           name: user.name,
           role: user.role,
           warehouseId: user.warehouseId,
+          customerId: user.customerId,
+          mustChangePassword: user.mustChangePassword,
         }),
       };
     });
   }
 
   async logout(refreshToken?: string) {
+    const actor = currentActor();
     let tokenUserId: string | undefined;
+    let storedFamilyId: string | null = null;
+    let storedId: string | undefined;
     if (refreshToken) {
       const tokenHash = hashToken(refreshToken);
       const stored = await this.prisma.refreshToken.findUnique({
         where: { tokenHash },
-        select: { id: true, userId: true },
+        select: { id: true, userId: true, familyId: true },
       });
-      if (stored) {
+      // PRD-401 [P2-2]: Only honor a refresh token belonging to the authenticated caller
+      // (preventing cross-user refresh-family revocation via a foreign token).
+      if (stored && (!actor?.sub || stored.userId === actor.sub)) {
         tokenUserId = stored.userId;
-        await this.prisma.refreshToken.updateMany({
-          where: { id: stored.id, revokedAt: null },
-          data: { revokedAt: new Date() },
-        });
+        storedFamilyId = stored.familyId;
+        storedId = stored.id;
       }
     }
-    const actor = currentActor();
     const userId = actor?.sub ?? tokenUserId;
     if (userId) {
-      await this.opLog?.log({
-        entityType: 'USER',
-        entityId: userId,
-        action: 'LOGOUT',
-        operatorId: userId,
-        operatorName: actor?.email,
-        description: `用户登出 ${actor?.email ?? userId}`,
+      await this.prisma.$transaction(async (tx) => {
+        if (storedFamilyId) {
+          await tx.refreshToken.updateMany({
+            where: { familyId: storedFamilyId, userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        } else if (storedId) {
+          await tx.refreshToken.updateMany({
+            where: { id: storedId, userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        }
+        // PRD-401: Increment tokenVersion on logout so any active access token is invalidated immediately.
+        await tx.user.updateMany({
+          where: { id: userId },
+          data: { tokenVersion: { increment: 1 } },
+        });
+        await this.opLog?.log(
+          {
+            entityType: 'USER',
+            entityId: userId,
+            action: 'LOGOUT',
+            operatorId: userId,
+            operatorName: actor?.email,
+            warehouseId: actor?.warehouseId ?? null,
+            description: `用户登出 ${actor?.email ?? userId}`,
+          },
+          tx,
+        );
       });
     }
     return true;
@@ -405,6 +516,7 @@ export class AuthService {
     warehouseId: string | null;
     tokenVersion?: number;
   }) {
+    const expiresIn = (process.env.JWT_ACCESS_TTL?.trim() || '15m') as `${number}${'s' | 'm' | 'h' | 'd'}`;
     return this.jwtService.sign(
       {
         sub: user.id,
@@ -415,7 +527,7 @@ export class AuthService {
       },
       {
         secret: jwtSecret(),
-        expiresIn: '7d',
+        expiresIn,
       },
     );
   }

@@ -8,6 +8,7 @@ import {
 import request from '../../../utils/request';
 import { message, modal } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel, getCustomerCode } from '../../../utils/customerLabel';
 import {
   IconAlert,
   IconOutbound,
@@ -312,7 +313,7 @@ const IntegrationsPage: React.FC = () => {
       render: (r) => {
         if (!r.customerId) return <span className="text-v4-muted">—</span>;
         const c = customers.find((x) => x.id === r.customerId);
-        return c ? `${c.code}` : r.customerId.slice(0, 10);
+        return c ? getCustomerCode(c) || c.name : r.customerId.slice(0, 10);
       },
     },
     {
@@ -846,7 +847,7 @@ const IntegrationsPage: React.FC = () => {
               showSearch
               optionFilterProp="label"
               placeholder={tr('Warehouse global (all customers)', '仓主全局（接收所有客户事件）')}
-              options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+              options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))}
             />
           </Form.Item>
         </Form>
@@ -861,7 +862,7 @@ const IntegrationsPage: React.FC = () => {
       >
         <Form form={appForm} layout="vertical">
           <Form.Item name="customerId" label={tr('Customer', '归属货主')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="platform" label={tr('Platform', '接入平台')} rules={[{ required: true }]}>
@@ -915,7 +916,7 @@ const IntegrationsPage: React.FC = () => {
       >
         <Form form={mappingForm} layout="vertical">
           <Form.Item name="customerId" label={tr('Customer', '归属货主')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="platform" label={tr('Platform', '平台')} rules={[{ required: true }]}>

@@ -31,6 +31,8 @@ test('assertSafeExternalUrl blocks http, localhost, metadata IP, RFC1918, IPv6-m
 
 test('fetchJsonWithTimeout enforces redirect: manual and rejects 3xx SSRF redirects', async () => {
   const originalFetch = globalThis.fetch;
+  const prevSkipDns = process.env.CONNECTOR_SDK_SKIP_DNS;
+  process.env.CONNECTOR_SDK_SKIP_DNS = 'true';
   let capturedInit = null;
   globalThis.fetch = async (_url, init) => {
     capturedInit = init;
@@ -47,6 +49,8 @@ test('fetchJsonWithTimeout enforces redirect: manual and rejects 3xx SSRF redire
     assert.equal(capturedInit?.redirect, 'manual');
   } finally {
     globalThis.fetch = originalFetch;
+    if (prevSkipDns === undefined) delete process.env.CONNECTOR_SDK_SKIP_DNS;
+    else process.env.CONNECTOR_SDK_SKIP_DNS = prevSkipDns;
   }
 });
 

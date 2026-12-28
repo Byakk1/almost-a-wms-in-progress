@@ -3,6 +3,7 @@ import { Button, Descriptions, Drawer, Form, Input, InputNumber, Modal, Select, 
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { V4Card, V4PageHeader, V4Segmented } from '../../../components/v4';
 
 const STATUS_COLOR: Record<string, string> = {
@@ -328,7 +329,7 @@ const FbaOrdersPage: React.FC = () => {
       <Modal open={createOpen} title={tr('New FBA Order', '新建 FBA 备货订单')} onCancel={() => setCreateOpen(false)} onOk={handleCreate}>
         <Form form={createForm} layout="vertical" initialValues={{ requiredQty: 10 }}>
           <Form.Item name="customerId" label={tr('Customer', '客户')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <div className="grid grid-cols-2 gap-3">
             <Form.Item name="fcCode" label={tr('Amazon FC', '目标 FC 仓')} rules={[{ required: true }]}>

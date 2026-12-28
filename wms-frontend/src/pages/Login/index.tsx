@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Form, Input, Button, Checkbox } from 'antd';
 import { UserOutlined, LockOutlined } from '@ant-design/icons';
-import { useAuthStore } from '../../store/auth';
+import { setAuthRememberPreference, useAuthStore } from '../../store/auth';
 import { useTabStore } from '../../store/tabs';
 import { useUiStore } from '../../store/ui';
 import { canAccessPath } from '../../router/permissions';
@@ -33,12 +33,12 @@ const Login: React.FC = () => {
 
   const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname || '/dashboard';
 
-  const onFinish = async (values: { username: string; password: string }) => {
+  const onFinish = async (values: { username: string; password: string; remember?: boolean }) => {
     setLoading(true);
     try {
       const email = values.username.includes('@')
         ? values.username.trim()
-        : `${values.username.trim()}@convex-wms.local`;
+        : `${values.username.trim()}@cherry-wms.local`;
 
       const res: any = await request.post('/auth/login', {
         email,
@@ -49,6 +49,9 @@ const Login: React.FC = () => {
       if (!payload?.accessToken) {
         throw new Error(tr('Login response missing accessToken', '登录返回缺少 accessToken'));
       }
+
+      // PRD-404: Honor the "Remember me" checkbox via sessionStorage vs localStorage persistence
+      setAuthRememberPreference(values.remember !== false);
 
       const nextRole = payload.user?.role ?? 'OPERATOR';
       message.success(tr('Signed in successfully', '登录成功'));

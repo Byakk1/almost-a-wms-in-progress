@@ -17,6 +17,8 @@ export interface RequestActor {
   role?: string;
   warehouseId?: string | null;
   customerId?: string | null;
+  ip?: string | null;
+  userAgent?: string | null;
 }
 
 const storage = new AsyncLocalStorage<RequestActor>();

@@ -78,6 +78,8 @@ model User {
   isActive           Boolean        @default(true)
   mustChangePassword Boolean        @default(false) // P2-08: force password rotation on first login / reset
   tokenVersion       Int            @default(0)
+  failedLoginAttempts Int           @default(0)
+  lockedUntil        DateTime?
   lastLoginAt   DateTime?
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
@@ -98,6 +100,7 @@ model User {
 model RefreshToken {
   id        String    @id @default(cuid())
   tokenHash String    @unique
+  familyId  String?
   userId    String
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime
@@ -105,6 +108,7 @@ model RefreshToken {
   createdAt DateTime  @default(now())
 
   @@index([userId])
+  @@index([familyId])
   @@index([expiresAt])
 }
 
@@ -408,6 +412,7 @@ model Inventory {
   // ─── Step 4: Batch / Expiry / FIFO ────────────────
   expiryDate      DateTime? // 效期
   inventoryStatus String    @default("QUALIFIED") // 待检 PENDING_CHECK | 合格 QUALIFIED | 冻结 FROZEN | 残品 DAMAGED
+  freezeReason    String? // PRD-402: SHORT_PICK | QUALITY_HOLD | RECALL | DAMAGED_RETURN
   serialNo        String? // 序列号
   containerNo     String? // 容器号
   inboundDate     DateTime? // 入库日期 (used for FIFO sorting, and as the start of storage age)
@@ -427,6 +432,7 @@ model Inventory {
   @@index([locationId])
   @@index([expiryDate])
   @@index([inboundDate])
+  @@index([warehouseId, customerId, productId, locationId, inventoryStatus, storageType, batchNo, expiryDate], map: "Inventory_bucket_lookup_idx")
 }
 
 model ReceivingOrder {
@@ -960,6 +966,7 @@ model InventoryTransaction {
   id           String   @id @default(cuid())
   warehouseId  String
   customerId   String?
+  inventoryId  String? // PRD-402: exact Inventory row attribution for StockCount movement reconciliation
   productId    String
   locationId   String?
   batchNo      String?
@@ -977,6 +984,7 @@ model InventoryTransaction {
   createdAt    DateTime @default(now())
 
   @@index([warehouseId, productId])
+  @@index([inventoryId, createdAt])
   @@index([refType, refId])
   @@index([operatorId])
   @@index([createdAt])
@@ -992,6 +1000,7 @@ model OperationLog {
   description  String? // Human-readable description of the change
   operatorId   String?
   operatorName String?
+  warehouseId  String?
   ip           String?
   userAgent    String?
   prevHash     String? // P2-08: SHA-256 chain link to previous hashed log row (or GENESIS)
@@ -1000,6 +1009,7 @@ model OperationLog {
 
   @@index([entityType, entityId])
   @@index([operatorId])
+  @@index([warehouseId, createdAt])
   @@index([createdAt])
   @@index([entryHash])
 }
@@ -2052,22 +2062,37 @@ model SecondarySortBatch {
 }
 
 model SecondarySortSlot {
-  id              String             @id @default(cuid())
+  id              String                  @id @default(cuid())
   batchId         String
-  batch           SecondarySortBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  batch           SecondarySortBatch      @relation(fields: [batchId], references: [id], onDelete: Cascade)
   slotNo          Int
   outboundOrderId String
-  outboundOrder   OutboundOrder      @relation(fields: [outboundOrderId], references: [id], onDelete: Cascade)
+  outboundOrder   OutboundOrder           @relation(fields: [outboundOrderId], references: [id], onDelete: Cascade)
   orderNo         String
   requiredQty     Int
-  sortedQty       Int                @default(0)
-  status          String             @default("PENDING") // PENDING | SORTING | READY_TO_PACK
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  sortedQty       Int                     @default(0)
+  status          String                  @default("PENDING") // PENDING | SORTING | READY_TO_PACK
+  items           SecondarySortSlotItem[]
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
 
   @@unique([batchId, slotNo])
   @@unique([batchId, outboundOrderId])
   @@index([outboundOrderId])
+}
+
+model SecondarySortSlotItem {
+  id          String            @id @default(cuid())
+  slotId      String
+  slot        SecondarySortSlot @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  productId   String
+  requiredQty Int
+  sortedQty   Int               @default(0)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  @@unique([slotId, productId])
+  @@index([slotId])
 }
 
 // ─── Phase 2: Warehouse Deep Config, Serials, Unclaimed, Logistics Rules, Master Data, Transit Ops ─

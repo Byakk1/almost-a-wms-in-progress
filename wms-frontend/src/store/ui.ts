@@ -11,6 +11,7 @@ interface UiState {
   workspaceMode: WorkspaceMode;
   sidebarCollapsed: boolean;
   selectedWarehouse: string;
+  selectedWarehouseId: string;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeMode: () => void;
   setLocale: (locale: LocaleMode) => void;
@@ -18,7 +19,7 @@ interface UiState {
   setWorkspaceMode: (mode: WorkspaceMode) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebarCollapsed: () => void;
-  setSelectedWarehouse: (code: string) => void;
+  setSelectedWarehouse: (code: string, id?: string) => void;
 }
 
 export const useUiStore = create<UiState>()(
@@ -29,6 +30,7 @@ export const useUiStore = create<UiState>()(
       workspaceMode: 'ops',
       sidebarCollapsed: false,
       selectedWarehouse: '',
+      selectedWarehouseId: '',
 
       setThemeMode: (themeMode) => set({ themeMode }),
       toggleThemeMode: () =>
@@ -44,7 +46,11 @@ export const useUiStore = create<UiState>()(
       toggleSidebarCollapsed: () =>
         set({ sidebarCollapsed: !get().sidebarCollapsed }),
 
-      setSelectedWarehouse: (selectedWarehouse) => set({ selectedWarehouse }),
+      setSelectedWarehouse: (selectedWarehouse, selectedWarehouseId) =>
+        set({
+          selectedWarehouse,
+          selectedWarehouseId: selectedWarehouse ? (selectedWarehouseId ?? get().selectedWarehouseId) : '',
+        }),
     }),
     {
       name: 'cherry-wms-v4-preferences',

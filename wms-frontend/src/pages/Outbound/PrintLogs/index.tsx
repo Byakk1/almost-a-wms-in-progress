@@ -7,6 +7,14 @@ import { useI18n } from '../../../i18n';
 import { useCan } from '../../../router/permissions';
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
+import {
+  loadWorkstationPrintConfig,
+  probeLocalPrintAgent,
+  probeQzTray,
+  saveWorkstationPrintConfig,
+  type PrintTransportMode,
+  type WorkstationPrintConfig,
+} from '../../../utils/silentPrint';
 
 interface PrintLogRow {
   id: string;
@@ -46,6 +54,44 @@ const PrintLogsPage: React.FC = () => {
   const [editingPrinter, setEditingPrinter] = useState<PrinterRow | null>(null);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [wsPrintCfg, setWsPrintCfg] = useState<WorkstationPrintConfig>(() => loadWorkstationPrintConfig());
+  const [testingBridge, setTestingBridge] = useState(false);
+  const [bridgeStatus, setBridgeStatus] = useState<{ agent?: string; qz?: string } | null>(null);
+
+  const handleSaveWsPrint = (patch: Partial<WorkstationPrintConfig>) => {
+    const next = saveWorkstationPrintConfig(patch);
+    setWsPrintCfg(next);
+  };
+
+  const handleProbeBridges = async () => {
+    setTestingBridge(true);
+    try {
+      const [agent, qz] = await Promise.all([
+        probeLocalPrintAgent(wsPrintCfg.agentUrl),
+        probeQzTray(wsPrintCfg.qzWsUrl),
+      ]);
+      setBridgeStatus({
+        agent: agent.reachable
+          ? tr(`Connected (v${agent.version ?? '1.0'})`, `已连接 (v${agent.version ?? '1.0'})`)
+          : tr(`Offline (${agent.error ?? 'not running'})`, `未运行（${agent.error ?? '不可达'}）`),
+        qz: qz.reachable
+          ? tr(`Connected (${qz.version ?? 'OK'})`, `已连接 (${qz.version ?? 'OK'})`)
+          : tr('Not detected on 8181/8182', '未检测到 QZ Tray (8181/8182)'),
+      });
+      if (agent.reachable || qz.reachable) {
+        message.success(tr('Silent thermal print bridge ready', '静默热敏打印桥接已就绪'));
+      } else {
+        message.warning(
+          tr(
+            'No local print bridge detected — will use sandboxed browser fallback until Cherry Print Agent or QZ Tray is started',
+            '未检测到本地打印桥接，将回退至沙箱浏览器打印（启动 Cherry Print Agent 或 QZ Tray 后自动启用零弹窗静默打印）',
+          ),
+        );
+      }
+    } finally {
+      setTestingBridge(false);
+    }
+  };
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -170,7 +216,67 @@ const PrintLogsPage: React.FC = () => {
               key: 'printers',
               label: tr('Printer Settings', '打印机设置'),
               children: (
-                <div className="space-y-3">
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-v4-border bg-v4-elevated/60 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[13.5px] font-bold text-v4-heading">
+                          {tr('Workstation Silent Thermal Print Transport (Local Browser)', '本工位静默热敏打印传输通道（本机配置）')}
+                        </div>
+                        <div className="text-[12px] text-v4-muted">
+                          {tr(
+                            'Zero-dialog ZPL/PDF printing via Cherry Local Print Agent (node packages/print-agent/index.mjs -> TCP :9100 / OS spooler) or QZ Tray WebSocket.',
+                            '支持 Cherry Local Print Agent（直连局域网 TCP :9100 或系统队列，零授权费）与 QZ Tray WebSocket 双通道零弹窗静默打单，未启动时自动回退沙箱浏览器打印。',
+                          )}
+                        </div>
+                      </div>
+                      <Button size="small" type="primary" loading={testingBridge} onClick={() => void handleProbeBridges()}>
+                        {tr('Test Print Bridges', '检测本机打印通道')}
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <Select<PrintTransportMode>
+                        value={wsPrintCfg.mode}
+                        onChange={(v) => {
+                          handleSaveWsPrint({ mode: v });
+                          message.success(tr('Workstation print transport saved', '工位打印通道已保存'));
+                        }}
+                        options={[
+                          { value: 'AUTO', label: tr('Auto (Agent → QZ → Browser)', '自动探测（Agent → QZ → 浏览器）') },
+                          { value: 'LOCAL_AGENT', label: tr('Cherry Local Print Agent', 'Cherry Local Print Agent') },
+                          { value: 'QZ_TRAY', label: 'QZ Tray (WebSocket)' },
+                          { value: 'BROWSER', label: tr('Sandboxed Browser Fallback', '仅沙箱浏览器打印') },
+                        ]}
+                      />
+                      <Input
+                        value={wsPrintCfg.agentUrl}
+                        onChange={(e) => handleSaveWsPrint({ agentUrl: e.target.value })}
+                        placeholder="http://127.0.0.1:19100"
+                        addonBefore="Agent"
+                      />
+                      <Input.Password
+                        value={wsPrintCfg.agentToken}
+                        onChange={(e) => handleSaveWsPrint({ agentToken: e.target.value })}
+                        placeholder={tr('Optional Agent Token', '可选 Agent 密钥')}
+                      />
+                      <Input
+                        value={wsPrintCfg.qzWsUrl}
+                        onChange={(e) => handleSaveWsPrint({ qzWsUrl: e.target.value })}
+                        placeholder="wss://localhost:8181"
+                        addonBefore="QZ"
+                      />
+                    </div>
+                    {bridgeStatus && (
+                      <div className="flex flex-wrap gap-2 text-[12px]">
+                        <Tag color={bridgeStatus.agent?.includes('Connected') || bridgeStatus.agent?.includes('已连接') ? 'green' : 'default'}>
+                          Cherry Agent: {bridgeStatus.agent}
+                        </Tag>
+                        <Tag color={bridgeStatus.qz?.includes('Connected') || bridgeStatus.qz?.includes('已连接') ? 'green' : 'default'}>
+                          QZ Tray: {bridgeStatus.qz}
+                        </Tag>
+                      </div>
+                    )}
+                  </div>
                   {canWritePrinter && (
                     <div className="flex justify-end">
                       <button

@@ -1142,6 +1142,12 @@ paths:
     post:
       operationId: CustomersController_create
       parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerDto'
+        required: true
       responses:
         '201':
           description: ''
@@ -1182,6 +1188,12 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCustomerDto'
+        required: true
       responses:
         '200':
           description: ''
@@ -1196,6 +1208,12 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeCustomerStatusDto'
+        required: true
       responses:
         '200':
           description: ''
@@ -1210,6 +1228,11 @@ paths:
           required: true
           schema:
             type: number
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1218,7 +1241,12 @@ paths:
   /api/v1/dashboard/stats:
     get:
       operationId: DashboardController_stats
-      parameters: []
+      parameters:
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1227,7 +1255,12 @@ paths:
   /api/v1/dashboard/todos:
     get:
       operationId: DashboardController_todos
-      parameters: []
+      parameters:
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1242,6 +1275,11 @@ paths:
           required: true
           schema:
             type: number
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1250,7 +1288,12 @@ paths:
   /api/v1/dashboard/warehouse-utilization:
     get:
       operationId: DashboardController_warehouseUtilization
-      parameters: []
+      parameters:
+        - in: query
+          name: warehouseId
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1317,6 +1360,12 @@ paths:
     post:
       operationId: DictionaryController_create
       parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDictionaryDto'
+        required: true
       responses:
         '201':
           description: ''
@@ -1326,6 +1375,12 @@ paths:
     post:
       operationId: DictionaryController_bulkCreate
       parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkCreateDictionaryDto'
+        required: true
       responses:
         '201':
           description: ''
@@ -1376,6 +1431,12 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDictionaryDto'
+        required: true
       responses:
         '200':
           description: ''
@@ -2770,6 +2831,11 @@ paths:
             type: string
         - in: query
           name: warehouseId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: reportingCurrency
           required: true
           schema:
             type: string
@@ -9245,6 +9311,9 @@ components:
     BindSerialsToOrderDto:
       properties: {}
       type: object
+    BulkCreateDictionaryDto:
+      properties: {}
+      type: object
     BulkImportDto:
       properties: {}
       type: object
@@ -9267,6 +9336,9 @@ components:
       properties: {}
       type: object
     CancelVasDto:
+      properties: {}
+      type: object
+    ChangeCustomerStatusDto:
       properties: {}
       type: object
     ChangePasswordDto:
@@ -9323,10 +9395,16 @@ components:
     CreateCurrencyExchangeDto:
       properties: {}
       type: object
+    CreateCustomerDto:
+      properties: {}
+      type: object
     CreateCustomerTransactionDto:
       properties: {}
       type: object
     CreateDepartmentDto:
+      properties: {}
+      type: object
+    CreateDictionaryDto:
       properties: {}
       type: object
     CreateDockAppointmentDto:
@@ -9761,7 +9839,13 @@ components:
     UpdateCarrierProviderDto:
       properties: {}
       type: object
+    UpdateCustomerDto:
+      properties: {}
+      type: object
     UpdateDepartmentDto:
+      properties: {}
+      type: object
+    UpdateDictionaryDto:
       properties: {}
       type: object
     UpdateDockAppointmentDto:

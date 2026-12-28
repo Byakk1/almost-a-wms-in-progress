@@ -3,6 +3,7 @@ import { Form, Input, InputNumber, Modal, Select, Switch } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import request from '../../utils/request';
 import { useCan } from '../../router/permissions';
+import { useAuthStore } from '../../store/auth';
 import { message, modal } from '../../utils/feedback';
 import { useTabStore } from '../../store/tabs';
 import { useI18n } from '../../i18n';
@@ -42,6 +43,8 @@ interface CustomerItem {
 const CustomerList: React.FC = () => {
   const { tr } = useI18n();
   const canWrite = useCan('customer.write');
+  const userRole = useAuthStore((s) => s.userInfo?.role);
+  const canEditFinanceFields = userRole === 'SUPER_ADMIN' || userRole === 'FINANCE';
   const navigate = useNavigate();
   const addTab = useTabStore((s) => s.addTab);
 
@@ -115,11 +118,25 @@ const CustomerList: React.FC = () => {
     const vals = await form.validateFields();
     setSaving(true);
     try {
+      const payload = { ...vals };
+      const requestedStatus = payload.status;
+      delete payload.status;
+      if (!canEditFinanceFields) {
+        delete payload.creditLimit;
+        delete payload.enforcePrepaidHold;
+        delete payload.minMonthlyCharge;
+        delete payload.freeStorageDays;
+        delete payload.billingCurrency;
+        delete payload.customDimDivisor;
+      }
       if (editing) {
-        await request.put(`/customers/${editing.id}`, vals);
+        await request.put(`/customers/${editing.id}`, payload);
+        if (requestedStatus && requestedStatus !== editing.status) {
+          await request.put(`/customers/${editing.id}/status`, { status: requestedStatus });
+        }
         message.success(tr('Customer updated', '客户信息已更新'));
       } else {
-        await request.post('/customers', vals);
+        await request.post('/customers', payload);
         message.success(tr('Customer created', '客户已新增'));
       }
       setModalOpen(false);
@@ -139,7 +156,7 @@ const CustomerList: React.FC = () => {
           ? tr(`Deactivate ${item.name}?`, `确认停用客户 ${item.name}？`)
           : tr(`Reactivate ${item.name}?`, `确认重新启用 ${item.name}？`),
       onOk: async () => {
-        await request.put(`/customers/${item.id}`, { status: nextStatus });
+        await request.put(`/customers/${item.id}/status`, { status: nextStatus });
         message.success(tr('Customer status updated', '客户状态已更新'));
         void fetchCustomers();
       },
@@ -539,7 +556,7 @@ const CustomerList: React.FC = () => {
               />
             </Form.Item>
             <Form.Item name="creditLimit" label={tr('Credit Limit', '信用额度')}>
-              <InputNumber min={0} style={{ width: '100%' }} />
+              <InputNumber min={0} disabled={!canEditFinanceFields} style={{ width: '100%' }} />
             </Form.Item>
           </div>
           <div className="grid grid-cols-3 gap-3">
@@ -556,14 +573,14 @@ const CustomerList: React.FC = () => {
               label={tr('Custom DIM Divisor', '专属体积重除数')}
               tooltip={tr('Leave empty to use rate card default (5000)', '留空则沿用价卡默认除数')}
             >
-              <InputNumber min={100} max={100000} precision={0} style={{ width: '100%' }} placeholder="5000 / 6000" />
+              <InputNumber min={100} max={100000} precision={0} disabled={!canEditFinanceFields} style={{ width: '100%' }} placeholder="5000 / 6000" />
             </Form.Item>
             <Form.Item
               name="enforcePrepaidHold"
               label={tr('Funds Hold Gate', '欠费自动挂起')}
               valuePropName="checked"
             >
-              <Switch />
+              <Switch disabled={!canEditFinanceFields} />
             </Form.Item>
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -572,14 +589,14 @@ const CustomerList: React.FC = () => {
               label={tr('Min Monthly Charge', '月最低消费保底')}
               tooltip={tr('If monthly bill is below this floor, auto-bill shortfall', '月账单低于合同保底额时自动补差')}
             >
-              <InputNumber min={0} precision={2} style={{ width: '100%' }} placeholder="0.00" />
+              <InputNumber min={0} precision={2} disabled={!canEditFinanceFields} style={{ width: '100%' }} placeholder="0.00" />
             </Form.Item>
             <Form.Item
               name="freeStorageDays"
               label={tr('Free Storage Days', '入库免仓租天数')}
               tooltip={tr('Waive daily storage rent for lots within N days of inbound', '入库前 N 天免收仓租（留空走价卡默认）')}
             >
-              <InputNumber min={0} max={365} precision={0} style={{ width: '100%' }} placeholder="0" />
+              <InputNumber min={0} max={365} precision={0} disabled={!canEditFinanceFields} style={{ width: '100%' }} placeholder="0" />
             </Form.Item>
           </div>
           <Form.Item

@@ -154,11 +154,18 @@ describe('P1-1 VAS Work Order Engine (Atomic Inventory Conversion, Storage-Age I
         findFirst: jest.fn(async () => null),
         updateMany: jest.fn(async ({ where, data }: any) => {
           const row = invStore[where.id];
-          if (!row || row.availableQty < (where.availableQty?.gte ?? 0)) return { count: 0 };
+          if (!row) return { count: 0 };
+          if (where.availableQty?.gte !== undefined && row.availableQty < where.availableQty.gte) return { count: 0 };
+          if (where.frozenQty?.gte !== undefined && row.frozenQty < where.frozenQty.gte) return { count: 0 };
+          if (where.totalQty?.gte !== undefined && row.totalQty < where.totalQty.gte) return { count: 0 };
           if (data.availableQty?.decrement) row.availableQty -= data.availableQty.decrement;
+          if (data.availableQty?.increment) row.availableQty += data.availableQty.increment;
           if (data.frozenQty?.increment) row.frozenQty += data.frozenQty.increment;
+          if (data.frozenQty?.decrement) row.frozenQty -= data.frozenQty.decrement;
+          if (data.totalQty?.decrement) row.totalQty -= data.totalQty.decrement;
           return { count: 1 };
         }),
+        aggregate: jest.fn(async () => ({ _sum: { totalQty: 1 } })),
         update: jest.fn(async ({ where, data }: any) => {
           const row = invStore[where.id];
           if (data.frozenQty?.decrement) row.frozenQty -= data.frozenQty.decrement;

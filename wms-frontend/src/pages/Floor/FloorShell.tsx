@@ -3,24 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import { IconChevronLeft, V4StatusPill } from '../../components/v4';
 import { useI18n } from '../../i18n';
 import request from '../../utils/request';
+import { playErrorBuzz, playSuccessBeep } from '../PDA/pdaFeedback';
 
+// PRD-404: Delegate to shared singleton AudioContext in pdaFeedback.ts (eliminates per-scan AudioContext leak)
+// eslint-disable-next-line react-refresh/only-export-components
 export function playScanTone(kind: 'ok' | 'err') {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = kind === 'ok' ? 'sine' : 'sawtooth';
-    osc.frequency.value = kind === 'ok' ? 880 : 240;
-    gain.gain.value = 0.06;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (kind === 'ok' ? 0.11 : 0.24));
-  } catch {
-    // Ignore audio context restrictions
-  }
+  if (kind === 'ok') playSuccessBeep(true);
+  else playErrorBuzz(true);
 }
 
 export interface FloorShellProps {

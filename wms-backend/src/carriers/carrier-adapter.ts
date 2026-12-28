@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { safeDownloadBuffer, safeExternalFetch } from '../common/safe-http.util';
 import { createDefaultConnectorRegistry, type CarrierConnector } from '../connector-sdk';
 
 export type CarrierAdapterType =
@@ -147,9 +148,9 @@ async function fetchJsonWithTimeout(
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
-  const resp = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(timeoutMs),
+  const resp = await safeExternalFetch(url, init, {
+    timeoutMs,
+    allowHttp: false,
   });
   const text = await resp.text();
   let parsed: Record<string, unknown> = {};
@@ -175,11 +176,11 @@ async function fetchJsonWithTimeout(
 }
 
 async function downloadAsBase64(url: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<string> {
-  const resp = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!resp.ok) {
-    throw new Error(`Failed to download carrier label asset (HTTP ${resp.status})`);
-  }
-  const buf = Buffer.from(await resp.arrayBuffer());
+  const buf = await safeDownloadBuffer(url, {
+    timeoutMs,
+    allowHttp: false,
+    maxBytes: 5 * 1024 * 1024,
+  });
   return buf.toString('base64');
 }
 

@@ -580,7 +580,10 @@ describe('P1-2 Regression: FBA LPN Containers, Receiving Over-Receipt/Shortage C
       expect(createdInventories).toHaveLength(2);
       expect(createdInventories.every((inv) => inv.storageType === 'FBA')).toBe(true);
       expect(createdInventories.find((inv) => inv.inventoryStatus === 'QUALIFIED')?.availableQty).toBe(1);
-      expect(createdInventories.find((inv) => inv.inventoryStatus === 'DAMAGED')?.availableQty).toBe(1);
+      // PRD-402: DAMAGED returns are quarantined into frozenQty (availableQty=0), never inflating sellable stock.
+      const dmgInv = createdInventories.find((inv) => inv.inventoryStatus === 'DAMAGED');
+      expect(dmgInv?.availableQty).toBe(0);
+      expect(dmgInv?.frozenQty).toBe(1);
     });
   });
 });

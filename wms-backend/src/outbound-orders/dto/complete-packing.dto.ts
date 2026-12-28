@@ -97,4 +97,11 @@ export class CompletePackingDto {
   @ValidateNested({ each: true })
   @Type(() => PackagingConsumptionItemDto)
   packagingMaterials?: PackagingConsumptionItemDto[];
+
+  /** PRD-403: Optional locked USB scale reading (kg) for server-side under-weighing anti-cheat. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 3 }, { message: '电子秤锁定重量最多 3 位小数（kg）' })
+  @IsPositive({ message: '电子秤锁定重量必须大于 0（kg）' })
+  scaleWeightKg?: number;
 }

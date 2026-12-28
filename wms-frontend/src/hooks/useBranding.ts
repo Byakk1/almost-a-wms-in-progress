@@ -13,12 +13,16 @@ export interface BrandingConfig {
   supportEmail: string | null;
 }
 
+const DEFAULT_FALLBACK_COLOR = '#2563EB';
+const SAFE_HEX_COLOR = /^#([0-9a-fA-F]{6})$/;
+const SAFE_FAVICON_URL = /^(https?:\/\/|\/|data:image\/(png|jpeg|svg\+xml|x-icon|webp);base64,)/i;
+
 const FALLBACK: BrandingConfig = {
   brandName: 'Cherry WMS',
   brandSubtitle: 'Global 3PL Fulfillment & Warehouse OS',
   logoUrl: null,
   faviconUrl: null,
-  primaryColor: '#2563EB',
+  primaryColor: DEFAULT_FALLBACK_COLOR,
   loginHeadline: 'Cherry WMS Enterprise',
   loginSubtitle: 'Sign in to access your fulfillment operations',
   invoiceFooter: 'Thank you for partnering with Cherry Logistics.',
@@ -39,16 +43,43 @@ function normalizeBranding(partial: Partial<BrandingConfig>): BrandingConfig {
   };
 }
 
-function syncDocumentTitle(config: BrandingConfig): void {
-  if (typeof document !== 'undefined') {
-    document.title = config.brandName || FALLBACK.brandName;
+/**
+ * PRD-404: Sync document.title, faviconUrl, and explicit custom white-label primaryColor.
+ * Preserves Cherry WMS V4 dual-theme tokens (Light Deep Navy #122E8A / Dark Cherry Magenta #E6397C)
+ * whenever the tenant uses the default fallback color (`#2563EB`).
+ */
+function syncDocumentBranding(config: BrandingConfig): void {
+  if (typeof document === 'undefined') return;
+  document.title = config.brandName || FALLBACK.brandName;
+
+  if (config.faviconUrl && SAFE_FAVICON_URL.test(config.faviconUrl)) {
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      document.head.appendChild(link);
+    }
+    if (link.href !== config.faviconUrl) {
+      link.href = config.faviconUrl;
+    }
+  }
+
+  const rawColor = (config.primaryColor || '').trim();
+  const isCustomPrimary =
+    SAFE_HEX_COLOR.test(rawColor) &&
+    rawColor.toUpperCase() !== DEFAULT_FALLBACK_COLOR.toUpperCase();
+  if (isCustomPrimary) {
+    document.documentElement.style.setProperty('--primary', rawColor);
+  } else {
+    // Restore V4 CSS theme token cascade (Light #122E8A / Dark #E6397C)
+    document.documentElement.style.removeProperty('--primary');
   }
 }
 
 export function applyBrandingUpdate(partial: Partial<BrandingConfig>): BrandingConfig {
   const next = normalizeBranding(partial);
   cachedBranding = next;
-  syncDocumentTitle(next);
+  syncDocumentBranding(next);
   for (const listener of brandingListeners) {
     listener(next);
   }
@@ -68,15 +99,13 @@ function fetchBrandingOnce(): Promise<BrandingConfig | null> {
 }
 
 export function useBranding(): BrandingConfig {
-  const [branding, setBranding] = useState<BrandingConfig>(cachedBranding ?? FALLBACK);
+  const [branding, setBranding] = useState<BrandingConfig>(() => cachedBranding ?? FALLBACK);
 
   useEffect(() => {
     brandingListeners.add(setBranding);
-    syncDocumentTitle(cachedBranding ?? FALLBACK);
+    syncDocumentBranding(cachedBranding ?? FALLBACK);
 
-    if (cachedBranding) {
-      setBranding(cachedBranding);
-    } else {
+    if (!cachedBranding) {
       void fetchBrandingOnce();
     }
 

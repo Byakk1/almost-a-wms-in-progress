@@ -126,6 +126,7 @@ export async function releaseOrderAllocations(
           {
             warehouseId: postInv.warehouseId,
             customerId: postInv.customerId,
+            inventoryId: postInv.id,
             productId: postInv.productId,
             locationId: postInv.locationId,
             batchNo: postInv.batchNo ?? undefined,
@@ -164,6 +165,7 @@ export async function releaseOrderAllocations(
             storageType: postInv.storageType ?? null,
             originInboundDate: postInv.inboundDate ?? null,
             originBatchNo: postInv.batchNo ?? null,
+            expiryDate: postInv.expiryDate ?? null,
             productId: item.productId,
             warehouseId: order.warehouseId,
             locationId: null,

@@ -367,3 +367,19 @@ export const findRouteNameByPath = (path: string, routes: RouteConfig[] = menuRo
   }
   return '';
 };
+
+export const findModuleKeyForPath = (
+  path: string,
+  routes: RouteConfig[] = menuRoutes,
+  inherited?: RouteModuleKey,
+): RouteModuleKey | undefined => {
+  for (const route of routes) {
+    const mod = route.moduleKey ?? inherited;
+    if (route.path === path) return mod;
+    if (route.routes) {
+      const found = findModuleKeyForPath(path, route.routes, mod);
+      if (found) return found;
+    }
+  }
+  return undefined;
+};

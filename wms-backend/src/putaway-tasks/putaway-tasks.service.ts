@@ -501,6 +501,7 @@ export class PutawayTasksService {
               locationTypeConfigId: true,
             },
             orderBy: [{ status: 'asc' }, { zone: 'asc' }, { code: 'asc' }],
+            take: 100,
           }),
         ]);
 
@@ -798,7 +799,7 @@ export class PutawayTasksService {
         const targetBatchNo = task.originBatchNo?.trim() || null;
         const targetExpiryDate = (task as { expiryDate?: Date | null }).expiryDate ?? null;
 
-        // S1-T2: Never merge rows with different inventoryStatus, batchNo, or expiryDate.
+        // S1-T2 / PRD-402: Never merge rows with different inventoryStatus, batchNo (including explicit NULL), or expiryDate.
         const existing = await tx.inventory.findFirst({
           where: {
             warehouseId: task.warehouseId,
@@ -807,7 +808,7 @@ export class PutawayTasksService {
             storageType,
             inventoryStatus: targetInventoryStatus,
             expiryDate: targetExpiryDate,
-            ...(targetBatchNo ? { batchNo: targetBatchNo } : {}),
+            batchNo: targetBatchNo,
             inboundDate: { gte: dayStart, lt: dayEnd },
           },
         });
@@ -866,6 +867,7 @@ export class PutawayTasksService {
           {
             warehouseId: stock.warehouseId,
             customerId: stock.customerId,
+            inventoryId: stock.id,
             productId: stock.productId,
             locationId: stock.locationId,
             batchNo: stock.batchNo ?? undefined,

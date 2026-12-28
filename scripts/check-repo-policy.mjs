@@ -496,6 +496,45 @@ check('frontend-pages-bilingual-i18n', () => {
   }
 });
 
+// ── Rule 26 (PRD-401): No raw global fetch() in egress integration/carrier/ERP services ─
+check('no-raw-fetch-without-ssrf-guard', () => {
+  const dirs = [
+    'wms-backend/src/integrations',
+    'wms-backend/src/carriers',
+    'wms-backend/src/erp-connectors',
+  ];
+  const rawFetchRe = /\bfetch\s*\(/;
+  for (const dir of dirs) {
+    const files = walkFiles(dir, ['.ts']).filter((f) => !f.endsWith('.spec.ts'));
+    for (const rel of files) {
+      const code = stripComments(read(rel));
+      if (rawFetchRe.test(code)) {
+        throw new Error(`${rel}: raw fetch() bypasses DNS-safe SSRF guard; use safeExternalFetch() / safeDownloadBuffer()`);
+      }
+    }
+  }
+});
+
+// ── Rule 27 (PRD-401): Security-critical services must enforce warehouse scope & RBAC ─
+check('prd401-scope-and-sod-guards', () => {
+  const opLogSrc = stripComments(read('wms-backend/src/common/operation-log.service.ts'));
+  assert(
+    /\bscopedWarehouseId\s*\(/.test(opLogSrc),
+    'operation-log.service.ts must enforce scopedWarehouseId() on audit queries',
+  );
+  const vasSrc = stripComments(read('wms-backend/src/vas/vas.service.ts'));
+  assert(
+    !/query\.customerId\s*\?\s*null\s*:\s*scopedWarehouseId/.test(vasSrc),
+    'vas.service.ts must not bypass scopedWarehouseId() via staff-supplied query.customerId',
+  );
+  const dictCtrl = stripComments(read('wms-backend/src/common/dictionary.controller.ts'));
+  assert(
+    /@Roles\([^)]*\)\s*@Get\(\s*['"`]categories['"`]\s*\)/.test(dictCtrl) &&
+      /@Roles\([^)]*\)\s*@Get\(\s*['"`]by-category\/:category['"`]\s*\)/.test(dictCtrl),
+    'dictionary.controller.ts GET routes must carry explicit @Roles(...) decorators',
+  );
+});
+
 if (failures.length > 0) {
   console.error(`POLICY CHECK FAILED (${failures.length} failure(s) across ${checksRun} checks):`);
   for (const f of failures) console.error(`  ✗ ${f}`);

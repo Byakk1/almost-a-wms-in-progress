@@ -3,6 +3,7 @@ import { DatePicker, Select, Space, Table, Tabs, Tag } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import request from '../../../utils/request';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { V4Card, V4ExportButton, V4PageHeader } from '../../../components/v4';
 
 const { RangePicker } = DatePicker;
@@ -138,7 +139,7 @@ const ReportsPage: React.FC = () => {
               style={{ width: 180 }}
               value={customerId || undefined}
               onChange={(v) => setCustomerId(v || '')}
-              options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))}
+              options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))}
             />
             <V4ExportButton
               entityType="REPORT"

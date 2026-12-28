@@ -3,6 +3,7 @@ import { Button, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs, Ta
 import request from '../../../utils/request';
 import { message } from '../../../utils/feedback';
 import { useI18n } from '../../../i18n';
+import { formatCustomerLabel } from '../../../utils/customerLabel';
 import { V4Card, V4PageHeader } from '../../../components/v4';
 
 const FbaFeesPage: React.FC = () => {
@@ -142,7 +143,7 @@ const FbaFeesPage: React.FC = () => {
       <Modal open={chargeOpen} title={tr('Log Manual FBA Charge', '手工记账 FBA 费用')} onCancel={() => setChargeOpen(false)} onOk={saveCharge}>
         <Form form={chargeForm} layout="vertical" initialValues={{ qty: 1, billable: true }}>
           <Form.Item name="customerId" label={tr('Customer', '客户')} rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: `${c.code} · ${c.name}` }))} />
+            <Select showSearch optionFilterProp="label" options={customers.map((c) => ({ value: c.id, label: formatCustomerLabel(c) }))} />
           </Form.Item>
           <Form.Item name="feeRuleCode" label={tr('Fee Rule', '费用规则（可选）')}>
             <Select allowClear options={rules.map((r) => ({ value: r.code, label: `${r.code} · ${r.name} (${r.unitPrice} ${r.currency})` }))} />

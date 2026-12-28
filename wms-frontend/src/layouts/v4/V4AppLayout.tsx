@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { Spin } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/auth';
+import { clearCurrentUserPdaCache } from '../../pages/PDA/pdaOfflineDb';
 import { useTabStore } from '../../store/tabs';
 import { useUiStore } from '../../store/ui';
 import {
+  findModuleKeyForPath,
   findRouteNameByPath,
   menuRoutes,
   routeElements,
@@ -16,11 +19,13 @@ import {
 } from '../../router/permissions';
 import request from '../../utils/request';
 import NoPermission from '../../components/NoPermission';
+import { ErrorBoundary } from '../../components/v4/ErrorBoundary';
 import QuickOrderModal from '../../components/workbench/QuickOrderModal';
 import { V4OrbitBackdrop } from '../../components/v4/V4Primitives';
 import GlobalCommandSearch from '../../components/v4/GlobalCommandSearch';
 import AsyncExportDrawer from '../../components/v4/AsyncExportDrawer';
 import FirstLoginModeModal from '../../components/v4/FirstLoginModeModal';
+import { ActiveTabProvider } from '../../contexts/ActiveTabContext';
 import { useSystemModules } from '../../contexts/SystemModulesContext';
 import { useI18n } from '../../i18n';
 import V4IconRail from './V4IconRail';
@@ -62,6 +67,7 @@ export const V4AppLayout: React.FC = () => {
   const setSidebarCollapsed = useUiStore((s) => s.setSidebarCollapsed);
   const toggleSidebarCollapsed = useUiStore((s) => s.toggleSidebarCollapsed);
   const selectedWarehouse = useUiStore((s) => s.selectedWarehouse);
+  const selectedWarehouseId = useUiStore((s) => s.selectedWarehouseId);
   const setSelectedWarehouse = useUiStore((s) => s.setSelectedWarehouse);
 
   const {
@@ -112,7 +118,14 @@ export const V4AppLayout: React.FC = () => {
         .get('/warehouses')
         .then((res: unknown) => {
           const payload = (res as { data?: WarehouseOption[] })?.data;
-          setWarehouses(Array.isArray(payload) ? payload : []);
+          const list = Array.isArray(payload) ? payload : [];
+          setWarehouses(list);
+          // Keep persisted selectedWarehouseId aligned with selectedWarehouse code
+          const curCode = useUiStore.getState().selectedWarehouse;
+          if (curCode) {
+            const matched = list.find((w) => w.code === curCode);
+            useUiStore.getState().setSelectedWarehouse(matched ? matched.code : '', matched ? matched.id : '');
+          }
         })
         .catch(() => undefined);
     };
@@ -146,7 +159,7 @@ export const V4AppLayout: React.FC = () => {
       window.removeEventListener('cherry-wms:messages-updated', loadUnreadMessages);
       window.removeEventListener('cherry-wms:warehouses-updated', loadWarehouses);
     };
-  }, [token, role, setUserInfo, setWarehouseId]);
+  }, [token, role, selectedWarehouseId, setUserInfo, setWarehouseId]);
 
   // Global Ctrl+K / Cmd+K shortcut for alias quick-jump search
   useEffect(() => {
@@ -220,6 +233,7 @@ export const V4AppLayout: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    const authState = useAuthStore.getState();
     try {
       await request.post('/auth/logout', {
         refreshToken: refreshToken ?? undefined,
@@ -227,6 +241,7 @@ export const V4AppLayout: React.FC = () => {
     } catch {
       // Clear local session regardless
     } finally {
+      await clearCurrentUserPdaCache(authState.userInfo?.id, authState.warehouseId);
       logout();
       navigate('/login', { replace: true });
     }
@@ -275,6 +290,75 @@ export const V4AppLayout: React.FC = () => {
   const activeRoutePath = activeTab?.path ?? location.pathname;
   const pageTitle = routeLabel(activeRoutePath, findRouteNameByPath(activeRoutePath) || 'Overview Dashboard');
 
+  const handleSelectWarehouse = (code: string) => {
+    const matched = code ? warehouses.find((w) => w.code === code) : undefined;
+    setSelectedWarehouse(matched ? matched.code : '', matched ? matched.id : '');
+  };
+
+  const renderGuardedRoute = (routePath: string, tabTitle?: string) => {
+    if (!canAccessPath(routePath, role)) {
+      return <NoPermission />;
+    }
+    const modKey = findModuleKeyForPath(routePath);
+    if (modulesLoaded && modKey && !isModuleEnabled(modKey)) {
+      return (
+        <div className="v4-card mx-auto mt-10 max-w-[520px] p-8 text-center space-y-3">
+          <h2 className="m-0 text-[17px] font-bold text-v4-heading">
+            {tr('Feature Module Disabled', '该功能模块已关闭')}
+          </h2>
+          <p className="m-0 text-[13px] text-v4-muted">
+            {tr(
+              `This page belongs to the "${modKey}" module which is currently disabled for this workspace.`,
+              `当前页面隶属「${modKey}」功能模块，已在系统模块开关中停用。`,
+            )}
+          </p>
+          <div className="pt-2 flex items-center justify-center gap-2.5">
+            {role === 'SUPER_ADMIN' && (
+              <button
+                type="button"
+                className="v4-btn-primary h-9 px-4"
+                onClick={() => openRoute('/settings/modules', 'Feature Modules')}
+              >
+                {tr('Open Feature Modules', '前往功能模块开关')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="v4-btn-ghost h-9 px-4"
+              onClick={() => openRoute('/dashboard', 'Overview Dashboard')}
+            >
+              {tr('Back to Dashboard', '返回运营看板')}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const element = routeElements[routePath];
+    if (!element) {
+      return (
+        <div className="v4-card p-12 text-center text-v4-muted">
+          {tr('Page not found (404)', '页面未找到 404')}
+        </div>
+      );
+    }
+
+    const whKey = boundWarehouse ? boundWarehouse.id : selectedWarehouseId || 'all';
+    return (
+      <ErrorBoundary scope="tab" tabTitle={tabTitle} resetKey={`${routePath}:${whKey}`}>
+        <Suspense
+          fallback={
+            <div className="flex min-h-[260px] items-center justify-center">
+              <Spin size="large" />
+            </div>
+          }
+        >
+          <React.Fragment key={whKey}>{element}</React.Fragment>
+        </Suspense>
+      </ErrorBoundary>
+    );
+  };
+
   return (
     <>
       <V4OrbitBackdrop />
@@ -317,7 +401,7 @@ export const V4AppLayout: React.FC = () => {
             warehouses={boundWarehouse ? [boundWarehouse] : warehouses}
             activeWarehouseCode={activeWarehouseCode}
             activeWarehouseLabel={activeWarehouseLabel}
-            onSelectWarehouse={boundWarehouse ? undefined : setSelectedWarehouse}
+            onSelectWarehouse={boundWarehouse ? undefined : handleSelectWarehouse}
             themeMode={themeMode}
             onSetTheme={setThemeMode}
             workspaceMode={role !== 'CUSTOMER' ? effectiveWorkspaceMode : undefined}
@@ -344,26 +428,16 @@ export const V4AppLayout: React.FC = () => {
                 const isCurrent = tab.key === activeKey;
                 return (
                   <div key={tab.key} className={isCurrent ? 'block min-h-full' : 'hidden'}>
-                    {!canAccessPath(tab.path, role) ? (
-                      <NoPermission />
-                    ) : (
-                      routeElements[tab.path] || (
-                        <div className="v4-card p-12 text-center text-v4-muted">
-                          {tr('Page not found (404)', '页面未找到 404')}
-                        </div>
-                      )
-                    )}
+                    <ActiveTabProvider isActive={isCurrent}>
+                      {renderGuardedRoute(tab.path, tab.title)}
+                    </ActiveTabProvider>
                   </div>
                 );
               })
-            ) : !canAccessPath(activeRoutePath, role) ? (
-              <NoPermission />
             ) : (
-              routeElements[activeRoutePath] || (
-                <div className="v4-card p-12 text-center text-v4-muted">
-                  {tr('Page not found (404)', '页面未找到 404')}
-                </div>
-              )
+              <ActiveTabProvider isActive={true}>
+                {renderGuardedRoute(activeRoutePath, pageTitle)}
+              </ActiveTabProvider>
             )}
           </main>
         </div>

@@ -20,9 +20,6 @@ let notifApi: NotificationInstance = staticNotification;
  */
 export const FeedbackBridge: React.FC = () => {
   const { message, modal, notification } = AntdApp.useApp();
-  msgApi = message;
-  modalApi = modal;
-  notifApi = notification;
 
   useEffect(() => {
     msgApi = message;

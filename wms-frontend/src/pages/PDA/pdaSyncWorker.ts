@@ -6,7 +6,9 @@
 import request, { serverMessage } from '../../utils/request';
 import {
   deleteOutboxItem,
+  getWaveBundle,
   listOutboxItems,
+  saveWaveBundle,
   updateOutboxItem,
   type PdaOutboxItem,
 } from './pdaOfflineDb';
@@ -30,7 +32,6 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
     const items = await listOutboxItems();
     const pending = items.filter((i) => i.status === 'PENDING');
     let syncedCount = 0;
-    let conflictCount = items.filter((i) => i.status === 'CONFLICT').length;
     let pausedByNetwork = false;
 
     for (const item of pending) {
@@ -61,7 +62,6 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
             lastError: serverMessage(err) || err?.message || `HTTP ${status}`,
           };
           await updateOutboxItem(updated);
-          conflictCount += 1;
           // Non-blocking: continue replaying subsequent independent tasks
           continue;
         }
@@ -108,5 +108,27 @@ export async function retryConflictAction(id: string): Promise<PdaSyncSummary> {
 }
 
 export async function dismissConflictAction(id: string): Promise<void> {
+  // PRD-403: Roll back localPickedQty in cached wave bundle when dismissing a rejected WAVE_PICK,
+  // or restore shortPickedOrderIds when dismissing a rejected SHORT_PICK.
+  const items = await listOutboxItems();
+  const target = items.find((i) => i.id === id);
+  if (target?.kind === 'WAVE_PICK' && target.waveId && target.stepId) {
+    const qtyToRollback = Math.max(1, Number(target.payload?.qty) || 1);
+    const bundle = await getWaveBundle(target.waveId);
+    if (bundle) {
+      const updatedSteps = bundle.steps.map((s) =>
+        s.stepId === target.stepId
+          ? { ...s, localPickedQty: Math.max(0, (s.localPickedQty ?? 0) - qtyToRollback) }
+          : s,
+      );
+      await saveWaveBundle({ ...bundle, steps: updatedSteps });
+    }
+  } else if (target?.kind === 'SHORT_PICK' && target.waveId && target.outboundOrderId) {
+    const bundle = await getWaveBundle(target.waveId);
+    if (bundle && Array.isArray(bundle.shortPickedOrderIds)) {
+      const nextShortOrders = bundle.shortPickedOrderIds.filter((oid) => oid !== target.outboundOrderId);
+      await saveWaveBundle({ ...bundle, shortPickedOrderIds: nextShortOrders });
+    }
+  }
   await deleteOutboxItem(id);
 }
