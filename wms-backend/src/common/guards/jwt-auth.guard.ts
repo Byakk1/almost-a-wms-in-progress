@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   CanActivate,
   ExecutionContext,
@@ -8,10 +8,18 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
+import { ALLOW_METRICS_TOKEN_KEY } from '../decorators/allow-metrics-token.decorator';
 import { ALLOW_PASSWORD_CHANGE_PENDING_KEY } from '../decorators/allow-password-change-pending.decorator';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { jwtSecret } from '../secrets';
 import { PrismaService } from '../../prisma/prisma.service';
+
+function verifyConstantTimeToken(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = createHash('sha256').update(provided).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
+}
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
@@ -31,6 +39,34 @@ export class JwtAuthGuard implements CanActivate {
     const req = context.switchToHttp().getRequest();
     const rawHeaderKey = req.headers['x-api-key'];
     const authorization = req.headers['authorization'];
+
+    // PRD-408: Dedicated constant-time METRICS_TOKEN auth for observability scrapers.
+    // Only honored on routes decorated with @AllowMetricsToken() AND when METRICS_TOKEN is non-empty.
+    const allowMetricsToken = this.reflector.getAllAndOverride<boolean>(ALLOW_METRICS_TOKEN_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    const configuredMetricsToken = process.env.METRICS_TOKEN?.trim() ?? '';
+    if (allowMetricsToken && configuredMetricsToken.length >= 16) {
+      const rawMetricsHeader = req.headers['x-metrics-token'];
+      const candidate =
+        typeof rawMetricsHeader === 'string' && rawMetricsHeader.trim()
+          ? rawMetricsHeader.trim()
+          : typeof authorization === 'string' && authorization.startsWith('Bearer ')
+            ? authorization.slice(7).trim()
+            : '';
+      if (candidate && verifyConstantTimeToken(candidate, configuredMetricsToken)) {
+        req.user = {
+          sub: 'metrics-scraper',
+          email: 'metrics-scraper',
+          role: 'SUPER_ADMIN',
+          warehouseId: null,
+          customerId: null,
+          isMetricsToken: true,
+        };
+        return true;
+      }
+    }
     const apiKeyToken =
       typeof rawHeaderKey === 'string' && rawHeaderKey.trim()
         ? rawHeaderKey.trim()

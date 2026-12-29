@@ -7,6 +7,7 @@ import { StorageSnapshotService } from '../storage/storage-snapshot.service';
 import { ReplenishmentService } from '../replenishment/replenishment.service';
 import { WavesService } from '../waves/waves.service';
 import { SystemModulesService } from '../common/system-modules.service';
+import { shouldRunBackgroundWorkers } from '../common/worker-mode';
 import { GlobalFinanceService } from '../finance-ops/global-finance.service';
 import { JobLockService } from './job-lock.service';
 
@@ -24,6 +25,7 @@ export const REGISTERED_JOBS = [
   'wave.auto_dispatch',
   'ar.dunning',
   'fx.sync',
+  'housekeeping.prune',
 ] as const;
 
 export type RegisteredJobName = (typeof REGISTERED_JOBS)[number];
@@ -52,6 +54,7 @@ export class ScheduledJobsService implements OnModuleInit {
   ) {}
 
   private isCronEnabled(): boolean {
+    if (!shouldRunBackgroundWorkers()) return false;
     if (process.env.JOBS_ENABLED === 'false') return false;
     if (process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) return false;
     return true;
@@ -150,6 +153,108 @@ export class ScheduledJobsService implements OnModuleInit {
   async tickFxSync() {
     if (!this.isCronEnabled()) return;
     await this.runJobNow('fx.sync');
+  }
+
+  @Cron('15 3 * * *')
+  async tickHousekeepingPrune() {
+    if (!this.isCronEnabled()) return;
+    await this.runJobNow('housekeeping.prune');
+  }
+
+  /**
+   * PRD-408: Bounded daily retention pruning (5,000-row chunks, max 20 chunks/table per run)
+   * keeping operational telemetry tables bounded without blocking PostgreSQL autovacuum.
+   * Preserves DEAD_LETTER outbox deliveries and FAILED inbound webhook DLQ rows for operator triage.
+   */
+  async pruneOperationalTables(opts?: {
+    now?: Date;
+    chunkSize?: number;
+    maxChunksPerTable?: number;
+    dryRun?: boolean;
+  }): Promise<{
+    dryRun: boolean;
+    chunkSize: number;
+    jobRunsDeleted: number;
+    idempotencyRecordsDeleted: number;
+    outboxDeliveriesDeleted: number;
+    inboundWebhookLogsDeleted: number;
+  }> {
+    const now = opts?.now ?? new Date();
+    const chunkSize = Math.max(100, Math.min(5000, Math.floor(opts?.chunkSize ?? 5000)));
+    const maxChunks = Math.max(1, Math.min(50, Math.floor(opts?.maxChunksPerTable ?? 20)));
+    const dryRun = Boolean(opts?.dryRun);
+
+    const dayMs = 24 * 60 * 60 * 1000;
+    const jobRunDays = Math.max(7, Number(process.env.PRUNE_JOB_RUN_DAYS ?? 30) || 30);
+    const idempotencyDays = Math.max(1, Number(process.env.PRUNE_IDEMPOTENCY_DAYS ?? 7) || 7);
+    const outboxDays = Math.max(7, Number(process.env.PRUNE_OUTBOX_DELIVERY_DAYS ?? 30) || 30);
+    const webhookDays = Math.max(14, Number(process.env.PRUNE_INBOUND_WEBHOOK_DAYS ?? 60) || 60);
+
+    const jobRunCutoff = new Date(now.getTime() - jobRunDays * dayMs);
+    const idempotencyCutoff = new Date(now.getTime() - idempotencyDays * dayMs);
+    const outboxCutoff = new Date(now.getTime() - outboxDays * dayMs);
+    const webhookCutoff = new Date(now.getTime() - webhookDays * dayMs);
+
+    const pruneDelegate = async (
+      delegate: {
+        findMany?: (args: any) => Promise<Array<{ id: string }>>;
+        deleteMany?: (args: any) => Promise<{ count: number }>;
+        count?: (args: any) => Promise<number>;
+      } | undefined,
+      where: Record<string, unknown>,
+    ): Promise<number> => {
+      if (!delegate) return 0;
+      if (dryRun && typeof delegate.count === 'function') {
+        return delegate.count({ where });
+      }
+      if (typeof delegate.findMany !== 'function' || typeof delegate.deleteMany !== 'function') {
+        return 0;
+      }
+      let total = 0;
+      for (let i = 0; i < maxChunks; i += 1) {
+        const batch = await delegate.findMany({
+          where,
+          select: { id: true },
+          take: chunkSize,
+        });
+        if (!batch.length) break;
+        const ids = batch.map((r) => r.id);
+        if (dryRun) {
+          total += ids.length;
+          break;
+        }
+        const deleted = await delegate.deleteMany({
+          where: { id: { in: ids } },
+        });
+        total += deleted.count;
+        if (batch.length < chunkSize) break;
+      }
+      return total;
+    };
+
+    const jobRunsDeleted = await pruneDelegate((this.prisma as any).jobRun, {
+      startedAt: { lt: jobRunCutoff },
+    });
+    const idempotencyRecordsDeleted = await pruneDelegate((this.prisma as any).idempotencyRecord, {
+      expiresAt: { lt: idempotencyCutoff },
+    });
+    const outboxDeliveriesDeleted = await pruneDelegate((this.prisma as any).outboxDelivery, {
+      status: 'DELIVERED',
+      deliveredAt: { lt: outboxCutoff },
+    });
+    const inboundWebhookLogsDeleted = await pruneDelegate((this.prisma as any).inboundWebhookLog, {
+      status: { in: ['PROCESSED', 'REPLAYED'] },
+      createdAt: { lt: webhookCutoff },
+    });
+
+    return {
+      dryRun,
+      chunkSize,
+      jobRunsDeleted,
+      idempotencyRecordsDeleted,
+      outboxDeliveriesDeleted,
+      inboundWebhookLogsDeleted,
+    };
   }
 
   async expireOverdueLocationReservations(): Promise<{ expiredCount: number }> {
@@ -316,6 +421,10 @@ export class ScheduledJobsService implements OnModuleInit {
       case 'fx.sync':
         return this.lock.runWithLock<unknown>('fx.sync', 120, async () =>
           this.globalFinance ? this.globalFinance.syncFxRatesFromFeed({ source: 'ECB' }) : { skipped: true },
+        );
+      case 'housekeeping.prune':
+        return this.lock.runWithLock<unknown>('housekeeping.prune', 300, async () =>
+          this.pruneOperationalTables(),
         );
       default:
         throw new BadRequestException(

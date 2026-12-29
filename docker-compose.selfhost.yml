@@ -67,6 +67,8 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3001
+      # PRD-408: `all` (single-container default) | `api` (pair with `--profile worker`)
+      WORKER_MODE: ${WORKER_MODE:-all}
       ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
       SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
       BILLING_TIMEZONE: ${BILLING_TIMEZONE:-UTC}
@@ -75,6 +77,9 @@ services:
       EXTRA_CORS_ORIGINS: ${EXTRA_CORS_ORIGINS:-}
       OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
       EASYPOST_WEBHOOK_SECRET: ${EASYPOST_WEBHOOK_SECRET:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      SLOW_REQUEST_MS: ${SLOW_REQUEST_MS:-500}
+      STRUCTURED_HTTP_LOGS: ${STRUCTURED_HTTP_LOGS:-false}
       DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}@postgres:5432/${POSTGRES_DB:-cherry_wms}
       JWT_SECRET: ${JWT_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_REFRESH_SECRET}
@@ -96,9 +101,54 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          "fetch('http://127.0.0.1:3001/api/v1/health/live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
         ]
       interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # Optional dedicated background worker (zero Redis/Kafka/Jaeger required; coordinates via Postgres JobLock).
+  # Enable for high-volume warehouses by setting WORKER_MODE=api in .env and launching with `--profile worker`.
+  worker:
+    image: ${CHERRY_WMS_REGISTRY:-ghcr.io/byakk1}/cherry-wms-backend:${CHERRY_WMS_TAG:-latest}
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+      target: runner
+    profiles: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-db:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      WORKER_MODE: worker
+      WORKER_HEALTH_PORT: "3002"
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
+      BILLING_TIMEZONE: ${BILLING_TIMEZONE:-UTC}
+      SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-UTC}
+      OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:?Run "node scripts/init-env.mjs" first}@postgres:5432/${POSTGRES_DB:-cherry_wms}
+      JWT_SECRET: ${JWT_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_REFRESH_SECRET}
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?Run "node scripts/init-env.mjs" first to generate CREDENTIALS_ENCRYPTION_KEY}
+      EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
+    volumes:
+      - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3002/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
       timeout: 5s
       retries: 5
       start_period: 25s

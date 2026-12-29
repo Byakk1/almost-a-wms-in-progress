@@ -53,7 +53,8 @@ Verify containers are healthy:
 
 ```bash
 docker compose -f docker-compose.selfhost.yml ps
-curl -fsS "http://127.0.0.1:8080/api/v1/health?mode=live"
+curl -fsS "http://127.0.0.1:8080/api/v1/health/live"
+curl -fsS "http://127.0.0.1:8080/api/v1/health/ready"
 ```
 
 Sign in at `http://127.0.0.1:8080` (or your HTTPS domain) with `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` from `.env`. On first login:
@@ -97,39 +98,76 @@ Never upgrade blindly. Always use `scripts/safe-upgrade.mjs`:
 ```bash
 git pull --ff-only
 
-# Preview planned steps without touching DB or containers:
+# Preview planned steps without touching DB, containers, or volumes:
 node scripts/safe-upgrade.mjs upgrade --dry-run
 
+# Optional standalone verified backup (DB + 12-table TOC + SHA-256 + manifest + evidence tar):
+node scripts/safe-upgrade.mjs backup --dry-run --include-evidence
+node scripts/safe-upgrade.mjs backup --include-evidence
+
 # Run verified upgrade (pulls prebuilt GHCR images by default; pass --build to compile locally):
-#   1) Creates custom-format pg_dump in ./backups/upgrades/
-#   2) Verifies core table TOC + writes & verifies .sha256 sidecar
-#   3) Pulls updated GHCR images (or builds locally with --build)
-#   4) Applies pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
-#   5) Rolls out backend + frontend & probes /api/v1/health?mode=live
+#   1) Records pre-upgrade Docker image IDs/digests in <dump>.manifest.json
+#   2) Creates custom-format pg_dump in ./backups/upgrades/
+#   3) Verifies 12 core tables in TOC + writes & verifies .sha256 sidecar
+#   4) Pulls updated GHCR images (or builds locally with --build)
+#   5) Applies pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
+#   6) Rolls out backend + frontend & probes health endpoint
 node scripts/safe-upgrade.mjs upgrade
 ```
 
-### Rolling Back to a Verified Backup
+### Rolling Back to a Verified Backup (DB + Container Images)
 
-If anything goes wrong after an upgrade, restore the exact pre-upgrade database state in one command:
+If anything goes wrong after an upgrade, drill first with `--dry-run`, then restore both the exact pre-upgrade database dump AND recorded pre-upgrade container images in one command (persistent volumes are never removed):
 
 ```bash
-# Optional standalone integrity check:
+# Optional standalone integrity check (verifies dump + evidence archive if present in manifest):
 node scripts/safe-upgrade.mjs verify-backup \
   --backup backups/upgrades/pre-upgrade-YYYYMMDD-HHMMSS.dump
 
-# Verified rollback (checks SHA-256 + TOC BEFORE stopping API or wiping public schema):
+# Safe non-destructive rollback drill (verifies SHA-256 and prints DB + image rollback plan):
+node scripts/safe-upgrade.mjs rollback \
+  --backup backups/upgrades/pre-upgrade-YYYYMMDD-HHMMSS.dump \
+  --dry-run
+
+# Confirmed rollback (requires explicit --yes; verifies SHA-256 + 12-table TOC BEFORE stopping API):
 node scripts/safe-upgrade.mjs rollback \
   --backup backups/upgrades/pre-upgrade-YYYYMMDD-HHMMSS.dump \
   --yes
 ```
 
 > **Using an external PostgreSQL database (`docker-compose.prod.yml` or bare metal)?**
-> Pass `--direct --env-file wms-backend/.env` to both `upgrade` and `rollback`.
+> Pass `--direct --env-file wms-backend/.env` to `backup`, `upgrade`, and `rollback`.
 
 ---
 
-## 5. Backups & Disaster Recovery
+## 5. Scaling Out a Dedicated Worker Process (Zero External Broker)
+
+Small and medium warehouses run cleanly in the default single-container mode (`WORKER_MODE=all`). When export jobs, channel syncs, or daily billing snapshots grow heavy, split background workers into an isolated container with **zero Redis/Kafka/Jaeger dependency** (mutual exclusion is coordinated via PostgreSQL `JobLock` with automatic `TTL/3` lease heartbeats and `FOR UPDATE SKIP LOCKED`):
+
+```bash
+# 1. Set WORKER_MODE=api in .env so the HTTP API container focuses solely on interactive traffic
+# 2. Launch with the optional worker profile (shares export_data/evidence_data volumes)
+docker compose -f docker-compose.selfhost.yml --profile backup --profile worker up -d
+```
+
+The standalone worker (`node dist/worker` or `WORKER_MODE=worker`) exposes a loopback-only health endpoint (`http://127.0.0.1:3002/health/ready`) inside the container and runs daily bounded `housekeeping.prune` (5,000-row chunks) to keep `JobRun`, `IdempotencyRecord`, delivered `OutboxDelivery`, and processed `InboundWebhookLog` tables bounded.
+
+---
+
+## 6. Observability, Health Probes & Protected Metrics
+
+- **Liveness & Readiness Probes**:
+  - `GET /api/v1/health/live` — fast process check (`status`, `workerMode`, `uptimeSec`).
+  - `GET /api/v1/health/ready` — verifies PostgreSQL `SELECT 1` connectivity (`db: "up"`, `dbLatencyMs`); returns HTTP `503` without leaking internal DB errors when degraded.
+- **Protected Prometheus `/api/v1/metrics` (and `/api/v1/metrics/json`)**:
+  - Never exposed unauthenticated. Requires either an Admin JWT/API Key (`SUPER_ADMIN` / `WAREHOUSE_ADMIN`) OR a constant-time `METRICS_TOKEN` (minimum 16 characters, auto-generated by `scripts/init-env.mjs`) sent via `X-Metrics-Token` or `Authorization: Bearer <METRICS_TOKEN>`.
+  - Exports HTTP p50/p95/p99 latency histograms, slow/error counters, DB readiness latency, Outbox/DLQ backlog, ExportJob backlog, active `JobLock` leases, and 24h failed `JobRun` counts.
+- **Redacted Trace Logging (`X-Request-Id`)**:
+  - Every response echoes a sanitized `X-Request-Id` header. Slow requests (`>= SLOW_REQUEST_MS`, default `500ms`) and 5xx errors emit structured JSON logs with `requestId`, `warehouseId`, and `durationMs` while strictly omitting/redacting `Authorization`, `Cookie`, secrets, query strings, and customer PII.
+
+---
+
+## 7. Backups & Disaster Recovery
 
 - **Daily backups**: With `--profile backup` enabled, `db-backup` writes custom-format dumps + `.sha256` checksums to `./backups/scheduled/` (30-day retention by default via `BACKUP_RETENTION_DAYS`).
 - **Off-host copy**: Sync `./backups/` (and your `.env` in encrypted form) off the NAS/VPS using Synology Hyper Backup, `rclone`, or `restic` to S3 / Backblaze B2 / another host.

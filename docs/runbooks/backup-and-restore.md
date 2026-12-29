@@ -16,6 +16,32 @@ Each run produces `wms-YYYYMMDD-HHMMSS.dump` + a `.sha256` sidecar (custom forma
 
 ## Taking a backup
 
+### Recommended: Cross-Platform Verified Backup & Rollback Tool (`scripts/safe-upgrade.mjs`)
+
+Works identically on Linux, macOS, and Windows (Docker Compose or `--direct` PostgreSQL), verifies a 12-table TOC + SHA-256 checksum, records container image digests in `<dump>.manifest.json`, and supports `--dry-run` drills without touching production volumes:
+
+```bash
+# Non-destructive drill: preview backup steps
+node scripts/safe-upgrade.mjs backup --dry-run
+
+# Take verified backup (add --include-evidence in Compose mode to archive /app/data/evidence)
+node scripts/safe-upgrade.mjs backup --include-evidence
+
+# Direct PostgreSQL mode (reads DATABASE_URL from wms-backend/.env — never hardcode credentials)
+node scripts/safe-upgrade.mjs backup --direct --env-file wms-backend/.env
+
+# Verify dump + evidence checksums anytime
+node scripts/safe-upgrade.mjs verify-backup --backup backups/upgrades/<file>.dump
+
+# Drill rollback plan safely without mutating DB or containers
+node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/<file>.dump --dry-run
+
+# Confirmed rollback (explicit --yes required; never wipes persistent Docker volumes)
+node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/<file>.dump --yes
+```
+
+### Shell Backup Script (`wms-backend/scripts/backup-db.sh`)
+
 ```bash
 cd wms-backend
 BACKUP_DIR=/var/backups/cherry-wms bash scripts/backup-db.sh

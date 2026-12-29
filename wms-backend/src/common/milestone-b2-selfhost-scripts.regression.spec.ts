@@ -198,19 +198,18 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
 
     it('validates pg_restore TOC for core Cherry WMS tables and prints dry-run upgrade plan', () => {
       const tocRes = runNodeEsm<{ good: { ok: boolean }; bad: { ok: boolean; missing: string[] } }>(`
-        import { validateDumpToc } from ${JSON.stringify(safeUpgradeUrl)};
-        const good = validateDumpToc([
-          '3001; 0 1234 TABLE DATA public "User" cherry',
-          '3002; 0 1235 TABLE DATA public "Warehouse" cherry',
-          '3003; 0 1236 TABLE DATA public OutboundOrder cherry',
-          '3004; 0 1237 TABLE DATA public Inventory cherry',
-        ].join('\\n'));
+        import { CORE_TOC_TABLES, validateDumpToc } from ${JSON.stringify(safeUpgradeUrl)};
+        const fullToc = CORE_TOC_TABLES.map((t, i) => (3001 + i) + '; 0 1234 TABLE DATA public "' + t + '" cherry').join('\\n');
+        const good = validateDumpToc(fullToc);
         const bad = validateDumpToc('3001; 0 1234 TABLE DATA public "User" cherry');
         console.log(JSON.stringify({ good, bad }));
       `);
       expect(tocRes.good.ok).toBe(true);
       expect(tocRes.bad.ok).toBe(false);
-      expect(tocRes.bad.missing).toEqual(['Warehouse', 'OutboundOrder', 'Inventory']);
+      expect(tocRes.bad.missing).toContain('Warehouse');
+      expect(tocRes.bad.missing).toContain('OutboundOrder');
+      expect(tocRes.bad.missing).toContain('Inventory');
+      expect(tocRes.bad.missing.length).toBe(11);
 
       // Dry-run prints all planned upgrade steps without mutating anything
       const envFile = path.join(tmpDir, '.env');

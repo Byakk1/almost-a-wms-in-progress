@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import * as os from 'node:os';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveWorkerMode } from '../common/worker-mode';
 
 export interface RunWithLockResult<T> {
   acquired: boolean;
   job: string;
   ownerId: string;
+  heartbeatRenewals?: number;
   result?: T;
   error?: string;
 }
@@ -41,6 +43,18 @@ export class JobLockService {
     return Array.isArray(rows) && rows.length > 0;
   }
 
+  async extendLock(job: string, ttlSeconds: number, ownerId = this.defaultOwnerId): Promise<boolean> {
+    const safeTtl = Math.max(5, Math.min(3600, Math.floor(ttlSeconds)));
+    const rows = await this.prisma.$queryRaw<Array<{ job: string }>>`
+      UPDATE "JobLock"
+      SET "lockedUntil" = NOW() + (${safeTtl} * INTERVAL '1 second'),
+          "updatedAt" = NOW()
+      WHERE "job" = ${job} AND "ownerId" = ${ownerId} AND "lockedUntil" > NOW()
+      RETURNING "job"
+    `;
+    return Array.isArray(rows) && rows.length > 0;
+  }
+
   async release(job: string, ownerId = this.defaultOwnerId): Promise<void> {
     await this.prisma.$executeRaw`
       UPDATE "JobLock"
@@ -54,8 +68,10 @@ export class JobLockService {
     ttlSeconds: number,
     fn: () => Promise<T>,
     ownerId = this.defaultOwnerId,
+    options?: { heartbeatIntervalMs?: number },
   ): Promise<RunWithLockResult<T>> {
-    const acquired = await this.acquire(job, ttlSeconds, ownerId);
+    const safeTtl = Math.max(5, Math.min(3600, Math.floor(ttlSeconds)));
+    const acquired = await this.acquire(job, safeTtl, ownerId);
     if (!acquired) {
       return { acquired: false, job, ownerId };
     }
@@ -67,6 +83,36 @@ export class JobLockService {
         startedAt: new Date(),
       },
     });
+
+    // PRD-408: Automatic lease-renewal heartbeat every TTL/3 so long-running jobs
+    // (storage.snapshot, channel.pull, housekeeping.prune) never lose mutual exclusion.
+    const heartbeatMs = Math.max(
+      100,
+      Math.floor(options?.heartbeatIntervalMs ?? (safeTtl * 1000) / 3),
+    );
+    let heartbeatRenewals = 0;
+    let renewing = false;
+    const heartbeatTimer = setInterval(() => {
+      if (renewing) return;
+      renewing = true;
+      void this.extendLock(job, safeTtl, ownerId)
+        .then((extended) => {
+          if (extended) {
+            heartbeatRenewals += 1;
+          } else {
+            this.logger.warn(`JobLock heartbeat could not renew "${job}" (lease lost or expired).`);
+          }
+        })
+        .catch((err) => {
+          this.logger.warn(
+            `JobLock heartbeat error for "${job}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        })
+        .finally(() => {
+          renewing = false;
+        });
+    }, heartbeatMs);
+    heartbeatTimer.unref?.();
 
     try {
       const result = await fn();
@@ -82,7 +128,7 @@ export class JobLockService {
           detail,
         },
       });
-      return { acquired: true, job, ownerId, result };
+      return { acquired: true, job, ownerId, heartbeatRenewals, result };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(`Scheduled job "${job}" failed: ${msg}`);
@@ -94,8 +140,9 @@ export class JobLockService {
           detail: msg.slice(0, 1000),
         },
       });
-      return { acquired: true, job, ownerId, error: msg };
+      return { acquired: true, job, ownerId, heartbeatRenewals, error: msg };
     } finally {
+      clearInterval(heartbeatTimer);
       await this.release(job, ownerId).catch((releaseErr) => {
         this.logger.warn(
           `Failed releasing JobLock "${job}": ${releaseErr instanceof Error ? releaseErr.message : String(releaseErr)}`,
@@ -129,6 +176,9 @@ export class JobLockService {
         'shopify.inventory.push',
         'storage.snapshot',
         'location.reservation.expire',
+        'ar.dunning',
+        'fx.sync',
+        'housekeeping.prune',
         ...lockMap.keys(),
         ...latestByJob.keys(),
       ]),
@@ -150,6 +200,7 @@ export class JobLockService {
     });
 
     return {
+      workerMode: resolveWorkerMode(),
       jobs,
       recentRuns,
       deliveryQueue: {

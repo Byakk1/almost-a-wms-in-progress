@@ -5,8 +5,16 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { AuthService } from './auth/auth.service';
 import { jwtRefreshSecret, jwtSecret } from './common/secrets';
+import { resolveWorkerMode } from './common/worker-mode';
+import { bootstrapWorker } from './worker';
 
 async function bootstrap() {
+  const workerMode = resolveWorkerMode();
+  if (workerMode === 'worker') {
+    await bootstrapWorker();
+    return;
+  }
+
   // Fail fast with a clear message before any DI wiring or port binding.
   jwtSecret();
   jwtRefreshSecret();
@@ -64,7 +72,7 @@ async function bootstrap() {
   app.enableCors({
     origin: corsOrigins,
     credentials: true,
-    exposedHeaders: ['Content-Disposition', 'Content-Type'],
+    exposedHeaders: ['Content-Disposition', 'Content-Type', 'X-Request-Id'],
   });
 
   app.useGlobalPipes(
@@ -97,7 +105,7 @@ async function bootstrap() {
   // deliberate act: set HOST=0.0.0.0 and put TLS/authz at the edge.
   const host = process.env.HOST ?? '127.0.0.1';
   await app.listen(Number(process.env.PORT ?? 3001), host);
-  console.log(`WMS API listening on http://${host}:${process.env.PORT ?? 3001}/api/v1`);
+  console.log(`WMS API listening on http://${host}:${process.env.PORT ?? 3001}/api/v1 (WORKER_MODE=${workerMode})`);
   // S3-T1: Daily storage.snapshot is now orchestrated by ScheduledJobsService under Postgres JobLock.
 }
 

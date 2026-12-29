@@ -32,6 +32,7 @@ export class ActorContextInterceptor implements NestInterceptor {
       role: user.role,
       warehouseId: user.warehouseId ?? null,
       customerId: user.customerId ?? null,
+      requestId: typeof req?.requestId === 'string' ? req.requestId : null,
       ip,
       userAgent,
     };

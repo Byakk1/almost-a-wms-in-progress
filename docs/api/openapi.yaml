@@ -3634,6 +3634,24 @@ paths:
           description: ''
       tags:
         - App
+  /api/v1/health/live:
+    get:
+      operationId: AppController_healthLive
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - App
+  /api/v1/health/ready:
+    get:
+      operationId: AppController_healthReady
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - App
   /api/v1/integrations/deliveries:
     get:
       operationId: IntegrationsController_listDeliveries
@@ -4785,6 +4803,24 @@ paths:
           description: ''
       tags:
         - Messages
+  /api/v1/metrics:
+    get:
+      operationId: MetricsController_prometheusMetrics
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - Metrics
+  /api/v1/metrics/json:
+    get:
+      operationId: MetricsController_structuredMetrics
+      parameters: []
+      responses:
+        '200':
+          description: ''
+      tags:
+        - Metrics
   /api/v1/open/erp/inventory:
     get:
       operationId: OpenErpController_getInventory

@@ -17,6 +17,7 @@ export interface RequestActor {
   role?: string;
   warehouseId?: string | null;
   customerId?: string | null;
+  requestId?: string | null;
   ip?: string | null;
   userAgent?: string | null;
 }

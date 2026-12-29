@@ -1,27 +1,40 @@
 #!/usr/bin/env node
 /**
- * Cherry WMS — Zero-Anxiety Self-Hosted Upgrade, Backup Verification & Rollback
+ * Cherry WMS — Zero-Anxiety Self-Hosted Backup, Upgrade, Verification & Rollback 2.0 (PRD-408)
  *
  * Designed for NAS (Synology / TrueNAS / Unraid) and single-VPS Docker deployments,
  * as well as direct PostgreSQL deployments (`--direct`).
  *
+ * Safety Guarantees:
+ * - Zero hardcoded credentials; strictly redacts DB URLs, tokens, and secrets from stderr/logs.
+ * - Supports `--dry-run` on backup, upgrade, and rollback for non-destructive operational drills.
+ * - Requires explicit `--yes` (or `--confirm-destructive`) before any destructive rollback.
+ * - Never destroys persistent Docker volumes (`pg_data`, `export_data`, `evidence_data`).
+ * - Records pre-upgrade Docker image IDs/digests in `<dump>.manifest.json` so rollback can
+ *   restore BOTH the verified PostgreSQL dump AND previous container images.
+ *
  * Commands:
- *   upgrade         1) Pre-upgrade custom-format pg_dump + TOC check + SHA-256 sidecar
+ *   backup          Create a verified custom-format pg_dump + 12-table TOC + SHA-256 + manifest
+ *                   (optional `--include-evidence` archives `/app/data/evidence` with SHA-256)
+ *   upgrade         1) Pre-upgrade verified backup + image digest manifest
  *                   2) Apply pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
- *                   3) Rebuild & roll out backend + frontend containers
- *                   4) Probe /api/v1/health?mode=live; print exact rollback command on any failure
- *   rollback        1) Verify backup SHA-256 sidecar & core-table TOC BEFORE touching DB
- *                   2) Stop API container (in Compose mode)
- *                   3) Cleanly restore public schema from verified dump
- *                   4) Restart API and verify /api/v1/health?mode=live
- *   verify-backup   Verify any .dump file against its .dump.sha256 sidecar
+ *                   3) Rebuild & roll out backend + frontend (+ worker if running)
+ *                   4) Probe health endpoint; print exact rollback command on any failure
+ *   rollback        1) Verify backup SHA-256 sidecar & 12-table TOC BEFORE touching DB
+ *                   2) Stop backend/worker containers (Compose mode; volumes untouched)
+ *                   3) Cleanly restore public schema from verified dump (`--exit-on-error`)
+ *                   4) Restore recorded pre-upgrade container image tags from manifest (if present)
+ *                   5) Restart services & verify health endpoint
+ *   verify-backup   Verify any .dump file against its .dump.sha256 sidecar (and evidence tar if in manifest)
  *
  * Usage:
- *   node scripts/safe-upgrade.mjs upgrade
+ *   node scripts/safe-upgrade.mjs backup --dry-run
+ *   node scripts/safe-upgrade.mjs backup --include-evidence
  *   node scripts/safe-upgrade.mjs upgrade --dry-run
- *   node scripts/safe-upgrade.mjs upgrade --direct --env-file wms-backend/.env
- *   node scripts/safe-upgrade.mjs verify-backup --backup backups/upgrades/pre-upgrade-20261223-120000.dump
- *   node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/pre-upgrade-20261223-120000.dump --yes
+ *   node scripts/safe-upgrade.mjs upgrade
+ *   node scripts/safe-upgrade.mjs verify-backup --backup backups/upgrades/pre-upgrade-20261228-120000.dump
+ *   node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/pre-upgrade-20261228-120000.dump --dry-run
+ *   node scripts/safe-upgrade.mjs rollback --backup backups/upgrades/pre-upgrade-20261228-120000.dump --yes
  */
 
 import crypto from 'node:crypto';
@@ -34,7 +47,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 
-export const CORE_TOC_TABLES = ['User', 'Warehouse', 'OutboundOrder', 'Inventory'];
+/** PRD-408: Expanded 12-table core TOC verification guard. */
+export const CORE_TOC_TABLES = [
+  'User',
+  'Warehouse',
+  'Customer',
+  'Product',
+  'Location',
+  'Inventory',
+  'ReceivingOrder',
+  'OutboundOrder',
+  'CustomerBill',
+  'OperationLog',
+  'InventoryTransaction',
+  'JobLock',
+];
 
 export function computeFileSha256(filePath) {
   const hash = crypto.createHash('sha256');
@@ -52,22 +79,22 @@ export function computeFileSha256(filePath) {
   return hash.digest('hex');
 }
 
-export function writeSha256Sidecar(dumpPath, digest = computeFileSha256(dumpPath)) {
-  const sidecarPath = `${dumpPath}.sha256`;
-  const line = `${digest}  ${path.basename(dumpPath)}\n`;
+export function writeSha256Sidecar(filePath, digest = computeFileSha256(filePath)) {
+  const sidecarPath = `${filePath}.sha256`;
+  const line = `${digest}  ${path.basename(filePath)}\n`;
   fs.writeFileSync(sidecarPath, line, 'utf8');
   return { sidecarPath, digest };
 }
 
-export function verifySha256Sidecar(dumpPath) {
-  if (!fs.existsSync(dumpPath)) {
-    throw new Error(`Backup dump file not found: ${dumpPath}`);
+export function verifySha256Sidecar(filePath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Backup file not found: ${filePath}`);
   }
-  const stat = fs.statSync(dumpPath);
+  const stat = fs.statSync(filePath);
   if (stat.size === 0) {
-    throw new Error(`Backup dump file is empty (0 bytes): ${dumpPath}`);
+    throw new Error(`Backup file is empty (0 bytes): ${filePath}`);
   }
-  const sidecarPath = `${dumpPath}.sha256`;
+  const sidecarPath = `${filePath}.sha256`;
   if (!fs.existsSync(sidecarPath)) {
     throw new Error(`Missing SHA-256 checksum sidecar: ${sidecarPath}`);
   }
@@ -77,12 +104,12 @@ export function verifySha256Sidecar(dumpPath) {
     throw new Error(`Invalid SHA-256 sidecar format in ${sidecarPath}`);
   }
   const expected = match[1].toLowerCase();
-  const actual = computeFileSha256(dumpPath).toLowerCase();
+  const actual = computeFileSha256(filePath).toLowerCase();
   const expectedBuf = Buffer.from(expected, 'hex');
   const actualBuf = Buffer.from(actual, 'hex');
   if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
     throw new Error(
-      `SHA-256 checksum mismatch for ${path.basename(dumpPath)}! expected=${expected} actual=${actual}`,
+      `SHA-256 checksum mismatch for ${path.basename(filePath)}! expected=${expected} actual=${actual}`,
     );
   }
   return { ok: true, digest: actual, bytes: stat.size, sidecarPath };
@@ -101,7 +128,44 @@ export function validateDumpToc(tocText, requiredTables = CORE_TOC_TABLES) {
 }
 
 export function redactSensitiveText(input) {
-  return String(input ?? '').replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s]+)(@)/gi, '$1***$3');
+  return String(input ?? '')
+    .replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s]+)(@)/gi, '$1***$3')
+    .replace(/\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 ***')
+    .replace(
+      /\b(PGPASSWORD|POSTGRES_PASSWORD|JWT_SECRET|JWT_REFRESH_SECRET|CREDENTIALS_ENCRYPTION_KEY|METRICS_TOKEN|password|secret|token)\s*=\s*([^\s,;'"&]+)/gi,
+      '$1=***',
+    );
+}
+
+export function manifestPathForDump(dumpPath) {
+  return `${dumpPath}.manifest.json`;
+}
+
+export function writeUpgradeManifest(dumpPath, payload) {
+  const manifestPath = manifestPathForDump(dumpPath);
+  const safePayload = {
+    version: 2,
+    createdAt: payload.createdAt || new Date().toISOString(),
+    mode: payload.mode || 'compose',
+    composeFile: payload.composeFile ? path.basename(payload.composeFile) : null,
+    dumpFile: path.basename(dumpPath),
+    dumpSha256: payload.dumpSha256 || null,
+    images: payload.images || {},
+    evidenceArchive: payload.evidenceArchive || null,
+  };
+  fs.writeFileSync(manifestPath, `${JSON.stringify(safePayload, null, 2)}\n`, 'utf8');
+  return { manifestPath, manifest: safePayload };
+}
+
+export function readUpgradeManifest(dumpPath) {
+  const manifestPath = manifestPathForDump(dumpPath);
+  if (!fs.existsSync(manifestPath)) return null;
+  const raw = fs.readFileSync(manifestPath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error(`Invalid upgrade manifest JSON: ${manifestPath}`);
+  }
+  return { manifestPath, manifest: parsed };
 }
 
 export function parseSimpleEnvFile(filePath) {
@@ -135,6 +199,7 @@ export function parseUpgradeArgs(argv = process.argv) {
     backupDir: path.join(ROOT, 'backups', 'upgrades'),
     backupPath: '',
     dbOnly: false,
+    includeEvidence: false,
     buildFromSource: false,
     noPull: false,
     noBuild: false,
@@ -147,7 +212,7 @@ export function parseUpgradeArgs(argv = process.argv) {
   };
 
   let idx = 2;
-  if (argv[idx] && ['upgrade', 'rollback', 'verify-backup'].includes(argv[idx])) {
+  if (argv[idx] && ['backup', 'upgrade', 'rollback', 'verify-backup'].includes(argv[idx])) {
     opts.command = argv[idx];
     idx += 1;
   }
@@ -162,6 +227,7 @@ export function parseUpgradeArgs(argv = process.argv) {
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--direct') opts.direct = true;
     else if (a === '--db-only') opts.dbOnly = true;
+    else if (a === '--include-evidence') opts.includeEvidence = true;
     else if (a === '--build') opts.buildFromSource = true;
     else if (a === '--no-pull') opts.noPull = true;
     else if (a === '--no-build') {
@@ -202,7 +268,10 @@ function makeTimestamp(now = new Date()) {
 
 export function buildUpgradePlan(opts, envVars = {}) {
   const stamp = makeTimestamp();
-  const dumpPath = path.join(opts.backupDir, `pre-upgrade-${stamp}.dump`);
+  const prefix = opts.command === 'backup' ? 'manual-backup' : 'pre-upgrade';
+  const dumpPath = path.join(opts.backupDir, `${prefix}-${stamp}.dump`);
+  const evidencePath = `${dumpPath}.evidence.tar.gz`;
+  const manifestPath = manifestPathForDump(dumpPath);
   const pgUser = envVars.POSTGRES_USER || 'cherry';
   const pgDb = envVars.POSTGRES_DB || 'cherry_wms';
   const httpPort = envVars.WMS_HTTP_PORT || '8080';
@@ -217,38 +286,54 @@ export function buildUpgradePlan(opts, envVars = {}) {
 
   const composeBase = ['compose', '--env-file', opts.envFile, '-f', opts.composeFile];
 
+  const backupSteps = opts.direct
+    ? [
+        `pg_dump --format=custom --compress=6 --no-owner --no-privileges -> ${dumpPath}`,
+        `verify 12-table TOC + write ${dumpPath}.sha256 + ${manifestPath}`,
+      ]
+    : [
+        `record pre-upgrade image digests (backend, frontend, worker) -> ${manifestPath}`,
+        `docker ${composeBase.join(' ')} exec -T postgres pg_dump -U ${pgUser} -d ${pgDb} --format=custom --compress=6 --no-owner --no-privileges > ${dumpPath}`,
+        `verify 12-table TOC + write ${dumpPath}.sha256`,
+        ...(opts.includeEvidence
+          ? [`archive /app/data/evidence -> ${evidencePath} + .sha256`]
+          : []),
+      ];
+
+  const upgradeSteps = opts.direct
+    ? [
+        ...backupSteps,
+        `node scripts/migrate-sql.mjs up --allow-prod`,
+        ...(opts.dbOnly ? [] : [`probe ${healthUrl}`]),
+      ]
+    : [
+        ...backupSteps,
+        ...(opts.buildFromSource
+          ? [`docker ${composeBase.join(' ')} build init-db`]
+          : opts.noPull
+            ? []
+            : [
+                `docker ${composeBase.join(' ')} pull ${opts.dbOnly ? 'init-db' : 'init-db backend frontend'}`,
+              ]),
+        `docker ${composeBase.join(' ')} run --rm init-db node /workspace-scripts/migrate-sql.mjs up --allow-prod`,
+        ...(opts.dbOnly
+          ? []
+          : [
+              `docker ${composeBase.join(' ')} up -d ${opts.buildFromSource ? '--build ' : ''}backend frontend`.trim(),
+              `probe ${healthUrl} (timeout ${opts.healthTimeoutSec}s)`,
+            ]),
+      ];
+
   return {
     mode: opts.direct ? 'direct' : 'compose',
     dumpPath,
+    evidencePath,
+    manifestPath,
     pgUser,
     pgDb,
     healthUrl,
     composeBase,
-    steps: opts.direct
-      ? [
-          `pg_dump --format=custom --compress=6 --no-owner --no-privileges -> ${dumpPath}`,
-          `verify TOC + write ${dumpPath}.sha256`,
-          `node scripts/migrate-sql.mjs up --allow-prod`,
-          ...(opts.dbOnly ? [] : [`probe ${healthUrl}`]),
-        ]
-      : [
-          `docker ${composeBase.join(' ')} exec -T postgres pg_dump -U ${pgUser} -d ${pgDb} --format=custom --compress=6 --no-owner --no-privileges > ${dumpPath}`,
-          `verify TOC + write ${dumpPath}.sha256`,
-          ...(opts.buildFromSource
-            ? [`docker ${composeBase.join(' ')} build init-db`]
-            : opts.noPull
-              ? []
-              : [
-                  `docker ${composeBase.join(' ')} pull ${opts.dbOnly ? 'init-db' : 'init-db backend frontend'}`,
-                ]),
-          `docker ${composeBase.join(' ')} run --rm init-db node /workspace-scripts/migrate-sql.mjs up --allow-prod`,
-          ...(opts.dbOnly
-            ? []
-            : [
-                `docker ${composeBase.join(' ')} up -d ${opts.buildFromSource ? '--build ' : ''}backend frontend`.trim(),
-                `probe ${healthUrl} (timeout ${opts.healthTimeoutSec}s)`,
-              ]),
-        ],
+    steps: opts.command === 'backup' ? backupSteps : upgradeSteps,
   };
 }
 
@@ -271,6 +356,81 @@ function runChecked(bin, args, options = {}) {
     throw new Error(`Command exited with code ${res.status}: ${bin} ${safeArgs}${stderr}`);
   }
   return res;
+}
+
+function captureComposeImageDigests(plan) {
+  const services = ['backend', 'frontend', 'worker'];
+  const images = {};
+  for (const svc of services) {
+    const ps = spawnSync('docker', [...plan.composeBase, 'ps', '-q', svc], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    const containerId = (ps.stdout || '').trim().split(/\r?\n/)[0]?.trim();
+    if (!containerId) continue;
+
+    const inspect = spawnSync(
+      'docker',
+      ['inspect', '--format', '{{.Config.Image}}||{{.Image}}', containerId],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' },
+    );
+    if (inspect.status !== 0) continue;
+    const [imageRef, imageId] = (inspect.stdout || '').trim().split('||');
+    if (!imageRef && !imageId) continue;
+
+    let repoDigest = null;
+    if (imageId) {
+      const digestRes = spawnSync(
+        'docker',
+        ['image', 'inspect', '--format', '{{index .RepoDigests 0}}', imageId],
+        { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' },
+      );
+      const rawDigest = (digestRes.stdout || '').trim();
+      if (digestRes.status === 0 && rawDigest && rawDigest !== '<no value>') {
+        repoDigest = rawDigest;
+      }
+    }
+    images[svc] = {
+      imageRef: imageRef || null,
+      imageId: imageId || null,
+      repoDigest,
+    };
+  }
+  return images;
+}
+
+function streamEvidenceBackupCompose(plan) {
+  fs.mkdirSync(path.dirname(plan.evidencePath), { recursive: true });
+  const fd = fs.openSync(plan.evidencePath, 'w', 0o600);
+  let failed = false;
+  try {
+    const res = spawnSync(
+      'docker',
+      [...plan.composeBase, 'exec', '-T', 'backend', 'tar', '-czf', '-', '-C', '/app/data/evidence', '.'],
+      { cwd: ROOT, stdio: ['ignore', fd, 'pipe'] },
+    );
+    if (res.error) throw new Error(`evidence tar failed: ${redactSensitiveText(res.error.message)}`);
+    if (res.status !== 0) {
+      throw new Error(
+        `evidence tar failed (exit ${res.status}): ${redactSensitiveText(String(res.stderr ?? '').trim())}`,
+      );
+    }
+  } catch (err) {
+    failed = true;
+    throw err;
+  } finally {
+    fs.closeSync(fd);
+    if (failed) {
+      try {
+        fs.unlinkSync(plan.evidencePath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+  const { digest } = writeSha256Sidecar(plan.evidencePath);
+  return { file: path.basename(plan.evidencePath), sha256: digest };
 }
 
 function streamBackupCompose(plan) {
@@ -297,9 +457,11 @@ function streamBackupCompose(plan) {
       ],
       { cwd: ROOT, stdio: ['ignore', fd, 'pipe'] },
     );
-    if (res.error) throw new Error(`docker exec pg_dump failed: ${res.error.message}`);
+    if (res.error) throw new Error(`docker exec pg_dump failed: ${redactSensitiveText(res.error.message)}`);
     if (res.status !== 0) {
-      throw new Error(`pg_dump failed (exit ${res.status}): ${String(res.stderr ?? '').trim()}`);
+      throw new Error(
+        `pg_dump failed (exit ${res.status}): ${redactSensitiveText(String(res.stderr ?? '').trim())}`,
+      );
     }
   } catch (err) {
     failed = true;
@@ -332,14 +494,16 @@ function streamBackupDirect(plan, dbUrl) {
     ],
     { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' },
   );
-  if (res.error) throw new Error(`pg_dump failed: ${res.error.message}`);
+  if (res.error) throw new Error(`pg_dump failed: ${redactSensitiveText(res.error.message)}`);
   if (res.status !== 0) {
     try {
       fs.unlinkSync(plan.dumpPath);
     } catch {
       // ignore
     }
-    throw new Error(`pg_dump failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+    throw new Error(
+      `pg_dump failed (exit ${res.status}): ${redactSensitiveText((res.stderr || '').trim())}`,
+    );
   }
 }
 
@@ -357,9 +521,11 @@ function inspectDumpToc(opts, plan, dumpPath) {
           stdio: [fd, 'pipe', 'pipe'],
           encoding: 'utf8',
         });
-    if (res.error) throw new Error(`pg_restore --list failed: ${res.error.message}`);
+    if (res.error) throw new Error(`pg_restore --list failed: ${redactSensitiveText(res.error.message)}`);
     if (res.status !== 0) {
-      throw new Error(`pg_restore --list failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+      throw new Error(
+        `pg_restore --list failed (exit ${res.status}): ${redactSensitiveText((res.stderr || '').trim())}`,
+      );
     }
     return res.stdout || '';
   } finally {
@@ -382,7 +548,92 @@ async function waitForHealth(url, timeoutSec) {
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
-  throw new Error(`Health check timed out after ${timeoutSec}s (${url}): ${lastErr}`);
+  throw new Error(`Health check timed out after ${timeoutSec}s (${url}): ${redactSensitiveText(lastErr)}`);
+}
+
+function executeVerifiedBackup(opts, plan, dbUrl) {
+  const images = opts.direct ? {} : captureComposeImageDigests(plan);
+  if (opts.direct) {
+    streamBackupDirect(plan, dbUrl);
+  } else {
+    streamBackupCompose(plan);
+  }
+
+  let tocText;
+  try {
+    tocText = inspectDumpToc(opts, plan, plan.dumpPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(plan.dumpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
+  const tocCheck = validateDumpToc(tocText);
+  if (!tocCheck.ok) {
+    try {
+      fs.unlinkSync(plan.dumpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw new Error(
+      `Backup failed 12-table TOC verification (missing core tables: ${tocCheck.missing.join(', ')}). Aborting before touching DB.`,
+    );
+  }
+
+  const { sidecarPath, digest } = writeSha256Sidecar(plan.dumpPath);
+  const verified = verifySha256Sidecar(plan.dumpPath);
+
+  let evidenceArchive = null;
+  if (opts.includeEvidence && !opts.direct) {
+    evidenceArchive = streamEvidenceBackupCompose(plan);
+  }
+
+  const { manifestPath } = writeUpgradeManifest(plan.dumpPath, {
+    mode: plan.mode,
+    composeFile: opts.direct ? null : opts.composeFile,
+    dumpSha256: digest,
+    images,
+    evidenceArchive,
+  });
+
+  console.log(`  [OK] Backup verified (${verified.bytes} bytes, sha256=${digest.slice(0, 16)}...)`);
+  console.log(`  [OK] Checksum written: ${sidecarPath}`);
+  console.log(`  [OK] Manifest written: ${manifestPath}`);
+  if (evidenceArchive) {
+    console.log(`  [OK] Evidence archive: ${evidenceArchive.file} (sha256=${evidenceArchive.sha256.slice(0, 16)}...)`);
+  }
+  return { verified, digest, sidecarPath, manifestPath, images, evidenceArchive };
+}
+
+async function runBackup(opts) {
+  if (!opts.direct && !fs.existsSync(opts.composeFile)) {
+    throw new Error(`Compose file not found: ${opts.composeFile}`);
+  }
+  const envVars = { ...parseSimpleEnvFile(opts.envFile), ...process.env };
+  const dbUrl = opts.explicitUrl || envVars.DATABASE_URL || '';
+  if (opts.direct && !dbUrl) {
+    throw new Error(`DATABASE_URL missing (checked --url, process.env, and ${opts.envFile})`);
+  }
+  if (!opts.direct && !opts.dryRun && !fs.existsSync(opts.envFile)) {
+    throw new Error(`Environment file not found: ${opts.envFile}. Run: node scripts/init-env.mjs`);
+  }
+
+  const plan = buildUpgradePlan(opts, envVars);
+  console.log('=== Cherry WMS Verified Backup ===');
+  console.log(`Mode:       ${plan.mode}`);
+  console.log(`Env file:   ${opts.envFile}`);
+  console.log(`Backup out: ${plan.dumpPath}`);
+  if (opts.dryRun) {
+    console.log('\n[DRY-RUN] Planned backup steps (nothing executed):');
+    plan.steps.forEach((s, i) => console.log(`  ${i + 1}. ${s}`));
+    return;
+  }
+
+  executeVerifiedBackup(opts, plan, dbUrl);
+  console.log('\nBACKUP COMPLETE.');
 }
 
 async function runUpgrade(opts) {
@@ -410,39 +661,9 @@ async function runUpgrade(opts) {
     return;
   }
 
-  // Step 1: Verified pre-upgrade backup
-  console.log('\n[1/4] Creating pre-upgrade PostgreSQL backup...');
-  if (opts.direct) {
-    streamBackupDirect(plan, dbUrl);
-  } else {
-    streamBackupCompose(plan);
-  }
-  let tocText;
-  try {
-    tocText = inspectDumpToc(opts, plan, plan.dumpPath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(plan.dumpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
-  const tocCheck = validateDumpToc(tocText);
-  if (!tocCheck.ok) {
-    try {
-      fs.unlinkSync(plan.dumpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw new Error(
-      `Pre-upgrade backup failed TOC verification (missing core tables: ${tocCheck.missing.join(', ')}). Aborting upgrade before touching DB.`,
-    );
-  }
-  const { sidecarPath, digest } = writeSha256Sidecar(plan.dumpPath);
-  const verified = verifySha256Sidecar(plan.dumpPath);
-  console.log(`  [OK] Backup verified (${verified.bytes} bytes, sha256=${digest.slice(0, 16)}...)`);
-  console.log(`  [OK] Checksum written: ${sidecarPath}`);
+  // Step 1: Verified pre-upgrade backup + image digest manifest
+  console.log('\n[1/4] Creating pre-upgrade PostgreSQL backup & image manifest...');
+  executeVerifiedBackup(opts, plan, dbUrl);
 
   const rollbackCmd =
     `node scripts/safe-upgrade.mjs rollback --backup "${plan.dumpPath}" --yes` +
@@ -501,11 +722,42 @@ async function runUpgrade(opts) {
     console.log('\nUPGRADE COMPLETE.');
     console.log(`Pre-upgrade verified backup retained at: ${plan.dumpPath}`);
   } catch (err) {
-    console.error('\nUPGRADE FAILED:', err instanceof Error ? err.message : err);
-    console.error('\nTo restore the database to its exact pre-upgrade state, run:');
+    console.error('\nUPGRADE FAILED:', redactSensitiveText(err instanceof Error ? err.message : String(err)));
+    console.error('\nTo restore both DB and pre-upgrade container images cleanly, run:');
     console.error(`  ${rollbackCmd}`);
     throw err;
   }
+}
+
+export function buildRollbackPlan(opts, plan, manifest = null) {
+  const imageTargets = [];
+  if (!opts.direct && !opts.dbOnly && manifest?.images && typeof manifest.images === 'object') {
+    for (const [svc, info] of Object.entries(manifest.images)) {
+      if (info && info.imageRef && (info.imageId || info.repoDigest)) {
+        imageTargets.push({
+          service: svc,
+          imageRef: info.imageRef,
+          source: info.imageId || info.repoDigest,
+        });
+      }
+    }
+  }
+  const steps = [
+    `verify SHA-256 sidecar & 12-table TOC for ${opts.backupPath}`,
+    ...(opts.direct
+      ? [
+          `recreate public schema on target PostgreSQL & run pg_restore --exit-on-error ${opts.backupPath}`,
+        ]
+      : [
+          `stop backend (and worker if running) without deleting any Docker volumes`,
+          `recreate public schema in postgres container & stream pg_restore --exit-on-error`,
+          ...imageTargets.map(
+            (t) => `restore pre-upgrade ${t.service} image tag (${t.source} -> ${t.imageRef})`,
+          ),
+          `restart ${imageTargets.length ? imageTargets.map((t) => t.service).join(' ') : 'backend'} (--no-build) & probe ${plan.healthUrl}`,
+        ]),
+  ];
+  return { imageTargets, steps };
 }
 
 async function runRollback(opts) {
@@ -515,7 +767,7 @@ async function runRollback(opts) {
   if (!opts.yes && !opts.dryRun) {
     throw new Error(
       'Refusing destructive rollback without --yes.\n' +
-        `Re-run with --yes after confirming you want to restore ${opts.backupPath}.`,
+        `Re-run with --yes after confirming you want to restore ${opts.backupPath}, or pass --dry-run to drill safely.`,
     );
   }
 
@@ -531,10 +783,13 @@ async function runRollback(opts) {
     throw new Error(`Compose file not found: ${opts.composeFile}`);
   }
   const plan = buildUpgradePlan(opts, envVars);
+  const manifestBundle = readUpgradeManifest(opts.backupPath);
+  const rollbackPlan = buildRollbackPlan(opts, plan, manifestBundle?.manifest ?? null);
 
-  console.log('=== Cherry WMS Verified Database Rollback ===');
-  console.log(`Mode:   ${plan.mode}`);
-  console.log(`Backup: ${opts.backupPath}`);
+  console.log('=== Cherry WMS Verified Database & Image Rollback ===');
+  console.log(`Mode:     ${plan.mode}`);
+  console.log(`Backup:   ${opts.backupPath}`);
+  console.log(`Manifest: ${manifestBundle ? manifestBundle.manifestPath : '(none — DB-only rollback)'}`);
 
   // Step 1: Mandatory SHA-256 verification BEFORE touching the database
   if (opts.skipChecksum) {
@@ -546,11 +801,12 @@ async function runRollback(opts) {
   }
 
   if (opts.dryRun) {
-    console.log('\n[DRY-RUN] Verified backup checksum; would stop backend, recreate public schema, restore dump, and restart backend.');
+    console.log('\n[DRY-RUN] Verified backup checksum; planned rollback steps (nothing mutated, volumes untouched):');
+    rollbackPlan.steps.forEach((s, i) => console.log(`  ${i + 1}. ${s}`));
     return;
   }
 
-  // Step 2: Verify dump TOC before wiping public schema
+  // Step 2: Verify 12-table dump TOC before wiping public schema
   const tocText = inspectDumpToc(opts, plan, opts.backupPath);
   const tocCheck = validateDumpToc(tocText);
   if (!tocCheck.ok) {
@@ -558,16 +814,17 @@ async function runRollback(opts) {
       `Refusing rollback: dump TOC is missing core tables (${tocCheck.missing.join(', ')})`,
     );
   }
-  console.log('  [OK] Dump TOC verified (all core Cherry WMS tables present).');
+  console.log('  [OK] Dump TOC verified (all 12 core Cherry WMS tables present).');
 
-  // Step 3: Stop backend so no writes race with restore
+  // Step 3: Stop backend (and optional worker) so no writes race with restore — NEVER remove volumes
   if (!opts.direct) {
-    console.log('\n[1/3] Stopping backend service...');
+    console.log('\n[1/4] Stopping backend/worker services (persistent volumes untouched)...');
     runChecked('docker', [...plan.composeBase, 'stop', 'backend']);
+    spawnSync('docker', [...plan.composeBase, 'stop', 'worker'], { cwd: ROOT, stdio: 'ignore' });
   }
 
   // Step 4: Recreate public schema cleanly & stream pg_restore
-  console.log('\n[2/3] Restoring verified dump into public schema...');
+  console.log('\n[2/4] Restoring verified dump into public schema...');
   if (opts.direct) {
     const psqlBin = process.env.PSQL || 'psql';
     const pgRestoreBin = process.env.PG_RESTORE || 'pg_restore';
@@ -624,22 +881,48 @@ async function runRollback(opts) {
         ],
         { cwd: ROOT, stdio: [fd, 'inherit', 'pipe'], encoding: 'utf8' },
       );
-      if (res.error) throw new Error(`pg_restore failed: ${res.error.message}`);
+      if (res.error) throw new Error(`pg_restore failed: ${redactSensitiveText(res.error.message)}`);
       if (res.status !== 0) {
-        throw new Error(`pg_restore failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+        throw new Error(
+          `pg_restore failed (exit ${res.status}): ${redactSensitiveText((res.stderr || '').trim())}`,
+        );
       }
     } finally {
       fs.closeSync(fd);
     }
   }
 
-  // Step 5: Restart backend & verify health
+  // Step 5: Restore recorded pre-upgrade container image tags (when manifest is present)
+  if (!opts.direct && rollbackPlan.imageTargets.length > 0) {
+    console.log('\n[3/4] Restoring pre-upgrade container images from manifest...');
+    for (const target of rollbackPlan.imageTargets) {
+      const tagRes = spawnSync('docker', ['image', 'tag', target.source, target.imageRef], {
+        cwd: ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+      });
+      if (tagRes.status === 0) {
+        console.log(`  [OK] Tagged ${target.service}: ${target.imageRef} <- ${target.source}`);
+      } else {
+        console.warn(
+          `  [WARN] Could not re-tag ${target.service} (${target.source}): ${redactSensitiveText((tagRes.stderr || '').trim())}`,
+        );
+      }
+    }
+  } else if (!opts.direct) {
+    console.log('\n[3/4] No pre-upgrade image manifest found; keeping current container images.');
+  }
+
+  // Step 6: Restart services & verify health
   if (!opts.direct) {
-    console.log('\n[3/3] Starting backend service & verifying health...');
-    runChecked('docker', [...plan.composeBase, 'up', '-d', 'backend']);
+    const servicesToStart = rollbackPlan.imageTargets.length
+      ? rollbackPlan.imageTargets.map((t) => t.service)
+      : ['backend'];
+    console.log(`\n[4/4] Starting ${servicesToStart.join(', ')} & verifying health...`);
+    runChecked('docker', [...plan.composeBase, 'up', '-d', '--no-build', ...servicesToStart]);
     await waitForHealth(plan.healthUrl, opts.healthTimeoutSec);
   }
-  console.log('\nROLLBACK COMPLETE: database restored cleanly from verified backup.');
+  console.log('\nROLLBACK COMPLETE: database and recorded images restored cleanly from verified backup.');
 }
 
 function runVerifyBackup(opts) {
@@ -650,13 +933,26 @@ function runVerifyBackup(opts) {
   console.log(`BACKUP OK: ${opts.backupPath}`);
   console.log(`  Size:   ${res.bytes} bytes`);
   console.log(`  SHA256: ${res.digest}`);
+
+  const manifestBundle = readUpgradeManifest(opts.backupPath);
+  if (manifestBundle) {
+    console.log(`  Manifest: ${manifestBundle.manifestPath}`);
+    const ev = manifestBundle.manifest.evidenceArchive;
+    if (ev?.file) {
+      const evPath = path.join(path.dirname(opts.backupPath), ev.file);
+      const evCheck = verifySha256Sidecar(evPath);
+      console.log(`  Evidence OK: ${ev.file} (${evCheck.bytes} bytes, sha256=${evCheck.digest.slice(0, 16)}...)`);
+    }
+  }
 }
 
 function printHelp() {
-  console.log(`Cherry WMS Safe Upgrade & Rollback Tool
+  console.log(`Cherry WMS Safe Backup, Upgrade & Rollback Tool (v2.0)
 
 Usage:
+  node scripts/safe-upgrade.mjs backup [options]
   node scripts/safe-upgrade.mjs upgrade [options]
+  node scripts/safe-upgrade.mjs rollback --backup <dump> --dry-run [options]
   node scripts/safe-upgrade.mjs rollback --backup <dump> --yes [options]
   node scripts/safe-upgrade.mjs verify-backup --backup <dump>
 
@@ -667,11 +963,12 @@ Options:
   --url <pg_url>           Explicit PostgreSQL URL (for --direct mode)
   --backup-dir <dir>       Backup output folder (default: ./backups/upgrades)
   --backup <dump>          Backup .dump file path (for rollback / verify-backup)
-  --db-only                Backup and migrate SQL only (skip container rollout & health probe)
+  --include-evidence       Archive /app/data/evidence alongside DB dump (+ SHA-256 sidecar)
+  --db-only                Backup/migrate/restore DB only (skip container rollout & image rollback)
   --build                  Build images locally from source instead of pulling prebuilt GHCR images
   --no-pull, --no-build    Skip pulling or building images during upgrade (reuse local images)
-  --dry-run                Print planned commands without mutating DB or containers
-  --yes                    Confirm destructive database restore during rollback
+  --dry-run                Print planned commands without mutating DB, containers, or volumes
+  --yes                    Explicitly confirm destructive database restore during rollback
   --skip-checksum          Bypass .sha256 check during rollback (not recommended)
   --health-url <url>       Override health probe URL
   --health-timeout <sec>   Health probe timeout in seconds (default: 90)
@@ -684,7 +981,9 @@ async function main() {
     printHelp();
     return;
   }
-  if (opts.command === 'verify-backup') {
+  if (opts.command === 'backup') {
+    await runBackup(opts);
+  } else if (opts.command === 'verify-backup') {
     runVerifyBackup(opts);
   } else if (opts.command === 'rollback') {
     await runRollback(opts);
@@ -695,7 +994,7 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   main().catch((err) => {
-    console.error('\nSAFE-UPGRADE FAILED:', err instanceof Error ? err.message : err);
+    console.error('\nSAFE-UPGRADE FAILED:', redactSensitiveText(err instanceof Error ? err.message : String(err)));
     process.exit(1);
   });
 }

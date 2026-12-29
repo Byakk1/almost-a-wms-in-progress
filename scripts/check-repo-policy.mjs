@@ -535,6 +535,36 @@ check('prd401-scope-and-sod-guards', () => {
   );
 });
 
+// ── Rule 28 (PRD-408): Protected /metrics auth, zero-external-broker self-host & safe rollback guards ─
+check('prd408-observability-and-ops-guards', () => {
+  const metricsCtrl = stripComments(read('wms-backend/src/common/metrics.controller.ts'));
+  assert(
+    !/@Public\s*\(/.test(metricsCtrl),
+    'metrics.controller.ts must NEVER be @Public() (must require admin RBAC or METRICS_TOKEN)',
+  );
+  assert(
+    /@Roles\([^)]*'SUPER_ADMIN'/.test(metricsCtrl),
+    'metrics.controller.ts must restrict metrics to admin roles',
+  );
+  const jwtGuard = stripComments(read('wms-backend/src/common/guards/jwt-auth.guard.ts'));
+  assert(
+    /timingSafeEqual/.test(jwtGuard) && /configuredMetricsToken\.length\s*>=\s*16/.test(jwtGuard),
+    'jwt-auth.guard.ts must verify METRICS_TOKEN with timingSafeEqual and >=16 char minimum length',
+  );
+  const composeSelfhost = read('docker-compose.selfhost.yml');
+  assert(
+    !/^\s+(?:redis|kafka|jaeger):/m.test(composeSelfhost),
+    'docker-compose.selfhost.yml must not introduce mandatory Redis/Kafka/Jaeger dependencies',
+  );
+  const safeUpgrade = read('scripts/safe-upgrade.mjs');
+  assert(
+    safeUpgrade.includes('Refusing destructive rollback without --yes') &&
+      safeUpgrade.includes('--dry-run') &&
+      !/compose\b[^\n]*\bdown\s+-v\b/.test(safeUpgrade),
+    'scripts/safe-upgrade.mjs must enforce --yes rollback confirmation, --dry-run, and never wipe volumes with down -v',
+  );
+});
+
 if (failures.length > 0) {
   console.error(`POLICY CHECK FAILED (${failures.length} failure(s) across ${checksRun} checks):`);
   for (const f of failures) console.error(`  ✗ ${f}`);
