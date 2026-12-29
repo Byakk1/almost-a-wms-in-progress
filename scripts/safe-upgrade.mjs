@@ -285,6 +285,12 @@ export function buildUpgradePlan(opts, envVars = {}) {
   const healthUrl = opts.healthUrl || `http://${probeHost}:${httpPort}/api/v1/health?mode=live`;
 
   const composeBase = ['compose', '--env-file', opts.envFile, '-f', opts.composeFile];
+  const workerProfileEnabled = String(envVars.WORKER_MODE || '').trim().toLowerCase() === 'api';
+  const composeWithWorkerProfile = [...composeBase, '--profile', 'worker'];
+  const rolloutComposeBase = workerProfileEnabled ? composeWithWorkerProfile : composeBase;
+  const rolloutServices = workerProfileEnabled
+    ? ['backend', 'frontend', 'worker']
+    : ['backend', 'frontend'];
 
   const backupSteps = opts.direct
     ? [
@@ -313,13 +319,13 @@ export function buildUpgradePlan(opts, envVars = {}) {
           : opts.noPull
             ? []
             : [
-                `docker ${composeBase.join(' ')} pull ${opts.dbOnly ? 'init-db' : 'init-db backend frontend'}`,
+                `docker ${rolloutComposeBase.join(' ')} pull ${opts.dbOnly ? 'init-db' : ['init-db', ...rolloutServices].join(' ')}`,
               ]),
         `docker ${composeBase.join(' ')} run --rm init-db node /workspace-scripts/migrate-sql.mjs up --allow-prod`,
         ...(opts.dbOnly
           ? []
           : [
-              `docker ${composeBase.join(' ')} up -d ${opts.buildFromSource ? '--build ' : ''}backend frontend`.trim(),
+              `docker ${rolloutComposeBase.join(' ')} up -d ${opts.buildFromSource ? '--build ' : ''}${rolloutServices.join(' ')}`.trim(),
               `probe ${healthUrl} (timeout ${opts.healthTimeoutSec}s)`,
             ]),
       ];
@@ -333,6 +339,10 @@ export function buildUpgradePlan(opts, envVars = {}) {
     pgDb,
     healthUrl,
     composeBase,
+    composeWithWorkerProfile,
+    workerProfileEnabled,
+    rolloutComposeBase,
+    rolloutServices,
     steps: opts.command === 'backup' ? backupSteps : upgradeSteps,
   };
 }
@@ -362,7 +372,8 @@ function captureComposeImageDigests(plan) {
   const services = ['backend', 'frontend', 'worker'];
   const images = {};
   for (const svc of services) {
-    const ps = spawnSync('docker', [...plan.composeBase, 'ps', '-q', svc], {
+    const queryBase = svc === 'worker' ? [...plan.composeBase, '--profile', 'worker'] : plan.composeBase;
+    const ps = spawnSync('docker', [...queryBase, 'ps', '-q', svc], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
@@ -684,8 +695,8 @@ async function runUpgrade(opts) {
       if (opts.buildFromSource) {
         runChecked('docker', [...plan.composeBase, 'build', 'init-db']);
       } else if (!opts.noPull) {
-        const pullServices = opts.dbOnly ? ['init-db'] : ['init-db', 'backend', 'frontend'];
-        runChecked('docker', [...plan.composeBase, 'pull', ...pullServices]);
+        const pullServices = opts.dbOnly ? ['init-db'] : ['init-db', ...plan.rolloutServices];
+        runChecked('docker', [...plan.rolloutComposeBase, 'pull', ...pullServices]);
       }
       runChecked('docker', [
         ...plan.composeBase,
@@ -701,10 +712,10 @@ async function runUpgrade(opts) {
 
     // Step 3: Roll out containers (compose mode unless --db-only)
     if (!opts.direct && !opts.dbOnly) {
-      console.log('\n[3/4] Rolling out updated backend & frontend containers...');
-      const upArgs = [...plan.composeBase, 'up', '-d'];
+      console.log(`\n[3/4] Rolling out updated ${plan.rolloutServices.join(' & ')} containers...`);
+      const upArgs = [...plan.rolloutComposeBase, 'up', '-d'];
       if (opts.buildFromSource) upArgs.push('--build');
-      upArgs.push('backend', 'frontend');
+      upArgs.push(...plan.rolloutServices);
       runChecked('docker', upArgs);
     } else {
       console.log('\n[3/4] Skipping container rollout (--direct or --db-only).');
@@ -742,6 +753,19 @@ export function buildRollbackPlan(opts, plan, manifest = null) {
       }
     }
   }
+  const servicesToStart = imageTargets.length
+    ? imageTargets.map((t) => t.service)
+    : plan.workerProfileEnabled
+      ? ['backend', 'worker']
+      : ['backend'];
+  if (plan.workerProfileEnabled && !servicesToStart.includes('worker')) {
+    servicesToStart.push('worker');
+  }
+  const needsWorkerProfile = Boolean(plan.workerProfileEnabled || servicesToStart.includes('worker'));
+  const startComposeBase = needsWorkerProfile
+    ? [...plan.composeBase, '--profile', 'worker']
+    : [...plan.composeBase];
+
   const steps = [
     `verify SHA-256 sidecar & 12-table TOC for ${opts.backupPath}`,
     ...(opts.direct
@@ -749,15 +773,15 @@ export function buildRollbackPlan(opts, plan, manifest = null) {
           `recreate public schema on target PostgreSQL & run pg_restore --exit-on-error ${opts.backupPath}`,
         ]
       : [
-          `stop backend (and worker if running) without deleting any Docker volumes`,
+          `stop backend (and --profile worker if running) without deleting any Docker volumes`,
           `recreate public schema in postgres container & stream pg_restore --exit-on-error`,
           ...imageTargets.map(
             (t) => `restore pre-upgrade ${t.service} image tag (${t.source} -> ${t.imageRef})`,
           ),
-          `restart ${imageTargets.length ? imageTargets.map((t) => t.service).join(' ') : 'backend'} (--no-build) & probe ${plan.healthUrl}`,
+          `restart ${servicesToStart.join(' ')} (${needsWorkerProfile ? '--profile worker ' : ''}--no-build) & probe ${plan.healthUrl}`,
         ]),
   ];
-  return { imageTargets, steps };
+  return { imageTargets, servicesToStart, needsWorkerProfile, startComposeBase, steps };
 }
 
 async function runRollback(opts) {
@@ -816,11 +840,14 @@ async function runRollback(opts) {
   }
   console.log('  [OK] Dump TOC verified (all 12 core Cherry WMS tables present).');
 
-  // Step 3: Stop backend (and optional worker) so no writes race with restore — NEVER remove volumes
+  // Step 3: Stop backend (and optional --profile worker) so no writes race with restore — NEVER remove volumes
   if (!opts.direct) {
     console.log('\n[1/4] Stopping backend/worker services (persistent volumes untouched)...');
     runChecked('docker', [...plan.composeBase, 'stop', 'backend']);
-    spawnSync('docker', [...plan.composeBase, 'stop', 'worker'], { cwd: ROOT, stdio: 'ignore' });
+    spawnSync('docker', [...plan.composeBase, '--profile', 'worker', 'stop', 'worker'], {
+      cwd: ROOT,
+      stdio: 'ignore',
+    });
   }
 
   // Step 4: Recreate public schema cleanly & stream pg_restore
@@ -915,11 +942,11 @@ async function runRollback(opts) {
 
   // Step 6: Restart services & verify health
   if (!opts.direct) {
-    const servicesToStart = rollbackPlan.imageTargets.length
-      ? rollbackPlan.imageTargets.map((t) => t.service)
-      : ['backend'];
-    console.log(`\n[4/4] Starting ${servicesToStart.join(', ')} & verifying health...`);
-    runChecked('docker', [...plan.composeBase, 'up', '-d', '--no-build', ...servicesToStart]);
+    const servicesToStart = rollbackPlan.servicesToStart;
+    console.log(
+      `\n[4/4] Starting ${servicesToStart.join(', ')}${rollbackPlan.needsWorkerProfile ? ' (--profile worker)' : ''} & verifying health...`,
+    );
+    runChecked('docker', [...rollbackPlan.startComposeBase, 'up', '-d', '--no-build', ...servicesToStart]);
     await waitForHealth(plan.healthUrl, opts.healthTimeoutSec);
   }
   console.log('\nROLLBACK COMPLETE: database and recorded images restored cleanly from verified backup.');
