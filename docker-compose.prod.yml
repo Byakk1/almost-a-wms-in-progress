@@ -16,9 +16,12 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3001
+      # PRD-408: `all` (default) | `api` (when running dedicated `--profile worker` container)
+      WORKER_MODE: ${WORKER_MODE:-all}
       # PRD-305: Default ON in production (Postgres JobLock prevents multi-replica duplication); set "off" only if using external OS cron.
       SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
       OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
+      SLOW_REQUEST_MS: ${SLOW_REQUEST_MS:-500}
       EXPORT_STORAGE_DIR: /app/data/exports
     volumes:
       - export_data:/app/data/exports
@@ -30,7 +33,38 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          "fetch('http://127.0.0.1:3001/api/v1/health/live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # PRD-408: Optional dedicated worker container (`--profile worker` + WORKER_MODE=api on backend).
+  worker:
+    build:
+      context: ./wms-backend
+      dockerfile: Dockerfile
+    profiles: ["worker"]
+    restart: unless-stopped
+    env_file:
+      - ./wms-backend/.env
+    environment:
+      NODE_ENV: production
+      WORKER_MODE: worker
+      WORKER_HEALTH_PORT: "3002"
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
+      OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
+      EXPORT_STORAGE_DIR: /app/data/exports
+    volumes:
+      - export_data:/app/data/exports
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3002/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
         ]
       interval: 30s
       timeout: 5s

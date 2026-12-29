@@ -21,7 +21,7 @@ jobs:
           node-version: 22
       - name: Run Repo Policy Check
         run: node scripts/check-repo-policy.mjs
-      - name: Verify Generated 31 State-Machine Architecture Docs
+      - name: Verify Generated State-Machine Architecture Docs
         run: node scripts/gen-state-machines-doc.mjs --check
 
   formal-verification:

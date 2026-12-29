@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { shouldRunBackgroundWorkers } from '../common/worker-mode';
 import { LocalDiskExportStorage } from './export-storage.service';
 import {
   extensionForFormat,
@@ -49,7 +50,11 @@ export class ExportWorkerService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
-    if (process.env.NODE_ENV === 'test' || process.env.EXPORT_WORKER === 'off') {
+    if (
+      process.env.NODE_ENV === 'test' ||
+      process.env.EXPORT_WORKER === 'off' ||
+      !shouldRunBackgroundWorkers()
+    ) {
       return;
     }
     this.pollTimer = setInterval(() => {

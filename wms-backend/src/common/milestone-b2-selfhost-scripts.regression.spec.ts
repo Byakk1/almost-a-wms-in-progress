@@ -198,19 +198,18 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
 
     it('validates pg_restore TOC for core Cherry WMS tables and prints dry-run upgrade plan', () => {
       const tocRes = runNodeEsm<{ good: { ok: boolean }; bad: { ok: boolean; missing: string[] } }>(`
-        import { validateDumpToc } from ${JSON.stringify(safeUpgradeUrl)};
-        const good = validateDumpToc([
-          '3001; 0 1234 TABLE DATA public "User" cherry',
-          '3002; 0 1235 TABLE DATA public "Warehouse" cherry',
-          '3003; 0 1236 TABLE DATA public OutboundOrder cherry',
-          '3004; 0 1237 TABLE DATA public Inventory cherry',
-        ].join('\\n'));
+        import { CORE_TOC_TABLES, validateDumpToc } from ${JSON.stringify(safeUpgradeUrl)};
+        const fullToc = CORE_TOC_TABLES.map((t, i) => (3001 + i) + '; 0 1234 TABLE DATA public "' + t + '" cherry').join('\\n');
+        const good = validateDumpToc(fullToc);
         const bad = validateDumpToc('3001; 0 1234 TABLE DATA public "User" cherry');
         console.log(JSON.stringify({ good, bad }));
       `);
       expect(tocRes.good.ok).toBe(true);
       expect(tocRes.bad.ok).toBe(false);
-      expect(tocRes.bad.missing).toEqual(['Warehouse', 'OutboundOrder', 'Inventory']);
+      expect(tocRes.bad.missing).toContain('Warehouse');
+      expect(tocRes.bad.missing).toContain('OutboundOrder');
+      expect(tocRes.bad.missing).toContain('Inventory');
+      expect(tocRes.bad.missing.length).toBe(11);
 
       // Dry-run prints all planned upgrade steps without mutating anything
       const envFile = path.join(tmpDir, '.env');
@@ -303,6 +302,94 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       // [P2-2] Double-quoted escaped quotes & backslashes round-trip losslessly
       expect(res.roundTrippedName).toBe('Ops "Lead" \\ Toronto');
       expect(res.roundTrippedPass).toBe('P@ss\\"word#1');
+    });
+
+    it('[PRD-408 P1] passes --profile worker during upgrade, manifest capture, stop & rollback when WORKER_MODE=api or worker is in manifest', () => {
+      const res = runNodeEsm<{
+        apiPlan: {
+          workerProfileEnabled: boolean;
+          rolloutComposeBase: string[];
+          rolloutServices: string[];
+          steps: string[];
+        };
+        rollbackApiNoManifest: {
+          servicesToStart: string[];
+          needsWorkerProfile: boolean;
+          startComposeBase: string[];
+          steps: string[];
+        };
+        rollbackManifestWorker: {
+          servicesToStart: string[];
+          needsWorkerProfile: boolean;
+          startComposeBase: string[];
+        };
+        defaultPlan: {
+          workerProfileEnabled: boolean;
+          rolloutServices: string[];
+        };
+      }>(`
+        import {
+          buildUpgradePlan,
+          buildRollbackPlan,
+          parseUpgradeArgs,
+        } from ${JSON.stringify(safeUpgradeUrl)};
+
+        const upgradeOpts = parseUpgradeArgs(['node', 'safe-upgrade.mjs', 'upgrade']);
+        const apiPlan = buildUpgradePlan(upgradeOpts, { WORKER_MODE: 'api', WMS_HTTP_PORT: '8080' });
+        const defaultPlan = buildUpgradePlan(upgradeOpts, { WORKER_MODE: 'all', WMS_HTTP_PORT: '8080' });
+
+        const rbOpts = parseUpgradeArgs(['node', 'safe-upgrade.mjs', 'rollback', '--backup', '/tmp/test.dump', '--dry-run']);
+        const rollbackApiNoManifest = buildRollbackPlan(rbOpts, apiPlan, null);
+        const rollbackManifestWorker = buildRollbackPlan(rbOpts, defaultPlan, {
+          images: {
+            backend: { imageRef: 'ghcr.io/byakk1/cherry-wms-backend:2.0.0', imageId: 'sha256:111' },
+            worker: { imageRef: 'ghcr.io/byakk1/cherry-wms-backend:2.0.0', imageId: 'sha256:111' },
+          },
+        });
+
+        console.log(JSON.stringify({
+          apiPlan: {
+            workerProfileEnabled: apiPlan.workerProfileEnabled,
+            rolloutComposeBase: apiPlan.rolloutComposeBase,
+            rolloutServices: apiPlan.rolloutServices,
+            steps: apiPlan.steps,
+          },
+          rollbackApiNoManifest,
+          rollbackManifestWorker,
+          defaultPlan: {
+            workerProfileEnabled: defaultPlan.workerProfileEnabled,
+            rolloutServices: defaultPlan.rolloutServices,
+          },
+        }));
+      `);
+
+      // Single-container default keeps worker profile off
+      expect(res.defaultPlan.workerProfileEnabled).toBe(false);
+      expect(res.defaultPlan.rolloutServices).toEqual(['backend', 'frontend']);
+
+      // WORKER_MODE=api automatically activates --profile worker and includes worker in pull & up
+      expect(res.apiPlan.workerProfileEnabled).toBe(true);
+      expect(res.apiPlan.rolloutComposeBase).toContain('--profile');
+      expect(res.apiPlan.rolloutComposeBase).toContain('worker');
+      expect(res.apiPlan.rolloutServices).toEqual(['backend', 'frontend', 'worker']);
+      expect(res.apiPlan.steps.some((s) => s.includes('--profile worker pull') && s.includes('worker'))).toBe(true);
+      expect(res.apiPlan.steps.some((s) => s.includes('--profile worker up -d') && s.includes('worker'))).toBe(true);
+
+      // Rollback under WORKER_MODE=api includes worker + --profile worker even without manifest
+      expect(res.rollbackApiNoManifest.needsWorkerProfile).toBe(true);
+      expect(res.rollbackApiNoManifest.servicesToStart).toEqual(['backend', 'worker']);
+      expect(res.rollbackApiNoManifest.startComposeBase).toContain('--profile');
+      expect(res.rollbackApiNoManifest.steps.some((s) => s.includes('--profile worker'))).toBe(true);
+
+      // Rollback with worker in manifest activates --profile worker even if env WORKER_MODE=all
+      expect(res.rollbackManifestWorker.needsWorkerProfile).toBe(true);
+      expect(res.rollbackManifestWorker.servicesToStart).toEqual(['backend', 'worker']);
+      expect(res.rollbackManifestWorker.startComposeBase).toContain('--profile');
+
+      // Source guard: captureComposeImageDigests & runRollback stop both pass --profile worker
+      const safeUpgradeSrc = fs.readFileSync(safeUpgradeScript, 'utf8');
+      expect(safeUpgradeSrc).toContain("svc === 'worker' ? [...plan.composeBase, '--profile', 'worker']");
+      expect(safeUpgradeSrc).toContain("[...plan.composeBase, '--profile', 'worker', 'stop', 'worker']");
     });
   });
 

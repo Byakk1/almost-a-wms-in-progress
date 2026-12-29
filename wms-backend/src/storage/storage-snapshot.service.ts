@@ -42,18 +42,44 @@ export class StorageSnapshotService {
     if (done) return { snapshotDate: isoDay(snapshotDate), taken: false, rowCount: done.rowCount };
 
     try {
-      return await this.prisma.$transaction(async (tx) => {
-        // Created first: the primary key refuses a concurrent run for the same day.
-        await tx.inventorySnapshotRun.create({ data: { snapshotDate } });
+      // PRD-408: Partition by warehouse & write in bounded chunks (1,000 rows) using each
+      // warehouse's configured IANA timezone so large multi-warehouse sites never blow a
+      // single monolithic 60s transaction or drift across timezones.
+      // Query all warehouses (including inactive ones that may still hold residual stock).
+      const warehouses: Array<{ id: string; timezone?: string | null }> =
+        typeof (this.prisma as any).warehouse?.findMany === 'function'
+          ? await (this.prisma as any).warehouse.findMany({
+              select: { id: true, timezone: true },
+            })
+          : [];
 
-        const stock = await tx.inventory.findMany({
-          where: { totalQty: { gt: 0 } },
-          include: { product: { select: { length: true, width: true, height: true, dimensionUnit: true } } },
-        });
-        const rows = stock.map((s) => {
+      const safeTimezone = (candidate?: string | null): string => {
+        const trimmed = (candidate ?? '').trim();
+        if (!trimmed) return tz;
+        try {
+          new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+          return trimmed;
+        } catch {
+          return tz;
+        }
+      };
+
+      const INSERT_CHUNK = 1000;
+      const writeChunked = async (
+        createMany: (args: { data: any[] }) => Promise<unknown>,
+        items: any[],
+      ) => {
+        for (let i = 0; i < items.length; i += INSERT_CHUNK) {
+          await createMany({ data: items.slice(i, i + INSERT_CHUNK) });
+        }
+      };
+
+      const buildInventoryRows = (stock: any[], rowTz: string, rowSnapshotDate: Date) => {
+        const refDay = localDayUtc(now, rowTz);
+        return stock.map((s) => {
           const unit = unitVolumeCbm(s.product);
           return {
-            snapshotDate,
+            snapshotDate: rowSnapshotDate,
             inventoryId: s.id,
             warehouseId: s.warehouseId,
             customerId: s.customerId,
@@ -62,10 +88,113 @@ export class StorageSnapshotService {
             totalQty: s.totalQty,
             unitVolumeCbm: unit,
             volumeCbm: unit === null ? null : unit * s.totalQty,
-            ageDays: Math.max(1, dayDiff(snapshotDate, localDayUtc(s.inboundDate ?? s.createdAt, tz)) + 1),
+            ageDays: Math.max(1, dayDiff(refDay, localDayUtc(s.inboundDate ?? s.createdAt, rowTz)) + 1),
           };
         });
-        if (rows.length) await tx.inventoryDailySnapshot.createMany({ data: rows });
+      };
+
+      const buildLpnRows = (containers: any[], rowTz: string, rowSnapshotDate: Date) => {
+        const refDay = localDayUtc(now, rowTz);
+        return containers.map((c: any) => ({
+          snapshotDate: rowSnapshotDate,
+          lpnContainerId: c.id,
+          lpnCode: c.lpnCode,
+          containerType: c.containerType,
+          warehouseId: c.warehouseId,
+          customerId: c.customerId,
+          storageType: c.storageType || 'FBA',
+          volumeCbm: Number(c.volumeCbm ?? 0),
+          boxCount: Number(c.boxCount ?? 1),
+          ageDays: Math.max(1, dayDiff(refDay, localDayUtc(c.inboundDate ?? c.createdAt, rowTz)) + 1),
+        }));
+      };
+
+      // Per-warehouse batched mode when active warehouses are available and prisma supports direct writes
+      const canBatchByWarehouse =
+        warehouses.length > 0 &&
+        typeof this.prisma.inventorySnapshotRun?.create === 'function' &&
+        typeof this.prisma.inventory?.findMany === 'function' &&
+        typeof this.prisma.inventoryDailySnapshot?.createMany === 'function';
+
+      if (canBatchByWarehouse) {
+        // Claim day run atomically first: primary key refuses concurrent duplicate runs.
+        await this.prisma.inventorySnapshotRun.create({ data: { snapshotDate } });
+
+        let inventoryRowCount = 0;
+        let lpnRowCount = 0;
+        try {
+          for (const wh of warehouses) {
+            const whTz = safeTimezone(wh.timezone);
+            const whSnapshotDate = snapshotDate;
+            await this.prisma.$transaction(async (tx) => {
+              const stock = await tx.inventory.findMany({
+                where: { warehouseId: wh.id, totalQty: { gt: 0 } },
+                include: { product: { select: { length: true, width: true, height: true, dimensionUnit: true } } },
+              });
+              const rows = buildInventoryRows(stock, whTz, whSnapshotDate);
+              if (rows.length) {
+                await writeChunked((args) => tx.inventoryDailySnapshot.createMany(args), rows);
+                inventoryRowCount += rows.length;
+              }
+              if ((tx as any).lpnContainer?.findMany && (tx as any).lpnDailySnapshot?.createMany) {
+                const containers = await (tx as any).lpnContainer.findMany({
+                  where: { warehouseId: wh.id, status: { in: ['IN_STORAGE', 'STAGED'] } },
+                });
+                const lpnRows = buildLpnRows(containers, whTz, whSnapshotDate);
+                if (lpnRows.length) {
+                  await writeChunked((args) => (tx as any).lpnDailySnapshot.createMany(args), lpnRows);
+                  lpnRowCount += lpnRows.length;
+                }
+              }
+            }, { timeout: 60000 });
+          }
+
+          const totalRows = inventoryRowCount + lpnRowCount;
+          await this.prisma.inventorySnapshotRun.update({ where: { snapshotDate }, data: { rowCount: totalRows } });
+          const dateStr = isoDay(snapshotDate);
+          await this.opLog?.log({
+            entityType: 'STORAGE_SNAPSHOT',
+            entityId: dateStr,
+            action: 'TAKE',
+            afterData: {
+              snapshotDate: dateStr,
+              rowCount: totalRows,
+              inventoryRowCount,
+              lpnRowCount,
+              warehousesProcessed: warehouses.length,
+            },
+            description: `仓储库存日快照 ${dateStr}（${warehouses.length} 个仓库，散件 ${inventoryRowCount} 行，LPN 容器 ${lpnRowCount} 行）`,
+          });
+          return {
+            snapshotDate: dateStr,
+            taken: true,
+            rowCount: totalRows,
+            warehousesProcessed: warehouses.length,
+            ...(lpnRowCount > 0 ? { lpnRowCount } : {}),
+          };
+        } catch (batchErr) {
+          // Clean up partial snapshot rows and run marker so a retry can cleanly re-run the day.
+          await this.prisma.$transaction(async (tx) => {
+            await tx.inventoryDailySnapshot.deleteMany({ where: { snapshotDate } });
+            if ((tx as any).lpnDailySnapshot?.deleteMany) {
+              await (tx as any).lpnDailySnapshot.deleteMany({ where: { snapshotDate } });
+            }
+            await tx.inventorySnapshotRun.deleteMany({ where: { snapshotDate } });
+          }).catch(() => undefined);
+          throw batchErr;
+        }
+      }
+
+      return await this.prisma.$transaction(async (tx) => {
+        // Created first: the primary key refuses a concurrent run for the same day.
+        await tx.inventorySnapshotRun.create({ data: { snapshotDate } });
+
+        const stock = await tx.inventory.findMany({
+          where: { totalQty: { gt: 0 } },
+          include: { product: { select: { length: true, width: true, height: true, dimensionUnit: true } } },
+        });
+        const rows = buildInventoryRows(stock, tz, snapshotDate);
+        if (rows.length) await writeChunked((args) => tx.inventoryDailySnapshot.createMany(args), rows);
 
         // P1-2: Also snapshot active FBA / transit LPN containers (pallets & transit cartons)
         // so whole-pallet staging never sits rent-free in the warehouse.
@@ -74,20 +203,9 @@ export class StorageSnapshotService {
           const containers = await (tx as any).lpnContainer.findMany({
             where: { status: { in: ['IN_STORAGE', 'STAGED'] } },
           });
-          const lpnRows = containers.map((c: any) => ({
-            snapshotDate,
-            lpnContainerId: c.id,
-            lpnCode: c.lpnCode,
-            containerType: c.containerType,
-            warehouseId: c.warehouseId,
-            customerId: c.customerId,
-            storageType: c.storageType || 'FBA',
-            volumeCbm: Number(c.volumeCbm ?? 0),
-            boxCount: Number(c.boxCount ?? 1),
-            ageDays: Math.max(1, dayDiff(snapshotDate, localDayUtc(c.inboundDate ?? c.createdAt, tz)) + 1),
-          }));
+          const lpnRows = buildLpnRows(containers, tz, snapshotDate);
           if (lpnRows.length) {
-            await (tx as any).lpnDailySnapshot.createMany({ data: lpnRows });
+            await writeChunked((args) => (tx as any).lpnDailySnapshot.createMany(args), lpnRows);
             lpnRowCount = lpnRows.length;
           }
         }
