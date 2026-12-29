@@ -16,12 +16,12 @@
  *                                                           # also controlled by env SKIP_SEED=true|1 (takes precedence over --with-demo)
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { computeSqlChecksum } from './migrate-sql.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -189,7 +189,7 @@ async function main() {
     for (const f of sqlFiles) {
       const full = path.join(sqlDir, f);
       await runSqlFile(client, full, `prisma/sql/${f}`);
-      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(full, 'utf8'), 'utf8').digest('hex');
+      const sha256 = computeSqlChecksum(fs.readFileSync(full, 'utf8'));
       await client.query(
         `INSERT INTO "_cherry_sql_migrations" ("filename", "sha256", "appliedAt")
          VALUES ($1, $2, NOW())

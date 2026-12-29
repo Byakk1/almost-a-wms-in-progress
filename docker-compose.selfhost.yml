@@ -84,6 +84,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_REFRESH_SECRET}
       CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?Run "node scripts/init-env.mjs" first to generate CREDENTIALS_ENCRYPTION_KEY}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Set BOOTSTRAP_ADMIN_EMAIL in .env}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD in .env}
       BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Warehouse Admin}
@@ -135,6 +136,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_SECRET}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Run "node scripts/init-env.mjs" first to generate JWT_REFRESH_SECRET}
       CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?Run "node scripts/init-env.mjs" first to generate CREDENTIALS_ENCRYPTION_KEY}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
       EXPORT_STORAGE_DIR: /app/data/exports
       EVIDENCE_STORAGE_DIR: /app/data/evidence
     volumes:
@@ -216,7 +218,7 @@ services:
 
   # Optional local S3-compatible object storage (evidence photos & platform shipping labels).
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
     profiles: ["storage"]
     restart: unless-stopped
     command: server /data --console-address ":9001"

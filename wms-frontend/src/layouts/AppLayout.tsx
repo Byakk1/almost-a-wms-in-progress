@@ -1,6 +1,6 @@
 import React, { lazy, Suspense } from 'react';
 import { Spin } from 'antd';
-import { SystemModulesProvider } from '../contexts/SystemModulesContext';
+import { SystemModulesProvider } from '../contexts/SystemModulesProvider';
 
 const V4AppLayout = lazy(() => import('./v4/V4AppLayout'));
 

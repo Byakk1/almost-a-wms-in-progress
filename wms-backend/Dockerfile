@@ -25,7 +25,12 @@ COPY src ./src
 ARG DATABASE_URL="postgresql://placeholder:placeholder@127.0.0.1:5432/placeholder"
 ENV DATABASE_URL=${DATABASE_URL}
 
-RUN npx prisma generate && npm run build && npm prune --omit=dev && npx prisma generate
+RUN npx prisma generate \
+  && npm run build \
+  && cp -a node_modules/.prisma /tmp/.prisma \
+  && npm prune --omit=dev \
+  && rm -rf node_modules/.prisma \
+  && mv /tmp/.prisma node_modules/.prisma
 
 FROM node:22-alpine AS runner
 WORKDIR /app

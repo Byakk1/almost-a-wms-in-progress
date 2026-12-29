@@ -4,7 +4,10 @@ import { createHmac } from 'node:crypto';
 import {
   assertSafeExternalUrl,
   createDefaultConnectorRegistry,
+  fetchBinaryWithTimeout,
   fetchJsonWithTimeout,
+  MAX_BINARY_BYTES,
+  MAX_JSON_BYTES,
 } from '../dist/index.js';
 
 const registry = createDefaultConnectorRegistry();
@@ -128,5 +131,106 @@ test('all 4 regional carrier connectors quote, buy valid %PDF-1.4 label, and voi
     const voided = await carrier.voidLabel(cfg, { externalShipmentId: label.externalShipmentId });
     assert.equal(voided.status, 'VOIDED');
     assert.equal(voided.refunded, true);
+  }
+});
+
+test('fetchJsonWithTimeout and fetchBinaryWithTimeout enforce streaming byte caps before buffering full body', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevSkipDns = process.env.CONNECTOR_SDK_SKIP_DNS;
+  process.env.CONNECTOR_SDK_SKIP_DNS = 'true';
+
+  const makeChunkedResponse = (chunkSize, totalChunks, headers = {}) => {
+    let emitted = 0;
+    let cancelled = false;
+    const stream = new ReadableStream(
+      {
+        pull(controller) {
+          if (emitted >= totalChunks) {
+            controller.close();
+            return;
+          }
+          emitted += 1;
+          controller.enqueue(new Uint8Array(chunkSize).fill(0x61)); // 'a'
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return {
+      response: new Response(stream, { status: 200, headers }),
+      getStats: () => ({ emitted, cancelled }),
+    };
+  };
+
+  try {
+    // 1. Oversized JSON stream (> MAX_JSON_BYTES = 5 MB) aborts mid-stream without draining remaining chunks
+    const jsonOver = makeChunkedResponse(1024 * 1024, 12); // 12 MB stream in 1 MB chunks
+    globalThis.fetch = async () => jsonOver.response;
+    await assert.rejects(
+      () => fetchJsonWithTimeout('https://api.uniuni.com/v1/orders', { method: 'GET' }, 5000, ['uniuni.com']),
+      new RegExp(`JSON payload exceeds ${MAX_JSON_BYTES} bytes limit`, 'i'),
+    );
+    const jsonStats = jsonOver.getStats();
+    assert.equal(jsonStats.cancelled, true, 'oversized JSON stream must be cancelled early');
+    assert.equal(jsonStats.emitted, 6, 'should abort right on the 6th 1 MB chunk (> 5 MB)');
+
+    // 2. Oversized JSON rejected immediately by Content-Length header
+    const clOver = makeChunkedResponse(1024, 100, { 'content-length': String(MAX_JSON_BYTES + 1) });
+    globalThis.fetch = async () => clOver.response;
+    await assert.rejects(
+      () => fetchJsonWithTimeout('https://api.uniuni.com/v1/orders', { method: 'GET' }, 5000, ['uniuni.com']),
+      /Content-Length/i,
+    );
+    assert.equal(clOver.getStats().emitted, 0, 'must not read body when Content-Length exceeds cap');
+    assert.equal(clOver.getStats().cancelled, true, 'must cancel stream when Content-Length exceeds cap');
+
+    // 3. Oversized binary stream (> MAX_BINARY_BYTES = 8 MB) aborts mid-stream without draining remaining chunks
+    const binOver = makeChunkedResponse(1024 * 1024, 15); // 15 MB stream in 1 MB chunks
+    globalThis.fetch = async () => binOver.response;
+    await assert.rejects(
+      () => fetchBinaryWithTimeout('https://api.uniuni.com/v1/label.pdf', { method: 'GET' }, 5000, ['uniuni.com']),
+      new RegExp(`binary payload exceeds ${MAX_BINARY_BYTES} bytes limit`, 'i'),
+    );
+    const binStats = binOver.getStats();
+    assert.equal(binStats.cancelled, true, 'oversized binary stream must be cancelled early');
+    assert.equal(binStats.emitted, 9, 'should abort right on the 9th 1 MB chunk (> 8 MB)');
+
+    // 4. Valid streamed JSON and binary responses within limits succeed
+    const validPayload = JSON.stringify({ ok: true, items: [1, 2, 3] });
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const bytes = Buffer.from(validPayload, 'utf8');
+            controller.enqueue(bytes.subarray(0, 8));
+            controller.enqueue(bytes.subarray(8));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    const okJson = await fetchJsonWithTimeout('https://api.uniuni.com/v1/orders', { method: 'GET' }, 5000, ['uniuni.com']);
+    assert.deepEqual(okJson.data, { ok: true, items: [1, 2, 3] });
+
+    const samplePdf = Buffer.from('%PDF-1.4\nhello-stream\n%%EOF\n', 'utf8');
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(samplePdf.subarray(0, 10));
+            controller.enqueue(samplePdf.subarray(10));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/pdf' } },
+      );
+    const okBin = await fetchBinaryWithTimeout('https://api.uniuni.com/v1/label.pdf', { method: 'GET' }, 5000, ['uniuni.com']);
+    assert.deepEqual(okBin, samplePdf);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevSkipDns === undefined) delete process.env.CONNECTOR_SDK_SKIP_DNS;
+    else process.env.CONNECTOR_SDK_SKIP_DNS = prevSkipDns;
   }
 });

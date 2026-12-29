@@ -28,11 +28,13 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-1}
       BILLING_TIMEZONE: ${BILLING_TIMEZONE:-America/Toronto}
       SNAPSHOT_TIMEZONE: ${SNAPSHOT_TIMEZONE:-America/Toronto}
-      # Kept off by default per current rollout stage; switch to external OS cron or "on" later.
-      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-off}
+      # PRD-305: Default ON in production (Postgres JobLock prevents multi-replica duplication); set "off" only if using external OS cron.
+      SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
       EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
     volumes:
       - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
     expose:
       - "3001"
     healthcheck:
@@ -82,3 +84,4 @@ volumes:
   caddy_data:
   caddy_config:
   export_data:
+  evidence_data:

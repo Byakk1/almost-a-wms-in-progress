@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { currentActor } from '../common/actor-context';
 import {
   assertTransition,
   BILL_DISPUTE_TRANSITIONS,
@@ -395,7 +396,12 @@ export class CreditNotesService {
     return this.prisma.billDispute.findUnique({ where: { id } });
   }
 
-  async resolveBillDispute(id: string, dto: ResolveBillDisputeDto, operatorId?: string) {
+  async resolveBillDispute(
+    id: string,
+    dto: ResolveBillDisputeDto,
+    operatorId?: string,
+    operatorRole?: string,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       const dispute = await tx.billDispute.findUnique({
         where: { id },
@@ -404,9 +410,16 @@ export class CreditNotesService {
       if (!dispute) throw new NotFoundException('账单争议记录不存在');
       assertTransition(dispute.status, dto.outcome, BILL_DISPUTE_TRANSITIONS, '账单争议');
 
+      const effectiveRole = operatorRole ?? currentActor()?.role;
       let creditNoteId: string | null = null;
       let creditNoteNo: string | null = null;
       if (dto.outcome === 'RESOLVED_CREDITED') {
+        if (dto.autoApproveCreditNote && effectiveRole !== 'SUPER_ADMIN') {
+          throw new ForbiddenException(
+            '职责分离（SoD）拦截：仅超级管理员允许在争议裁定时自动审批贷项通知单，请先生成草稿后由另一名财务复核',
+          );
+        }
+
         const cnAmount = round2(Number(dto.approvedCreditAmount ?? dispute.disputedAmount));
         const billAmount = round2(Number(dispute.bill.amount));
         const alreadyCredited = round2(Number((dispute.bill as any).creditedAmount ?? 0));
@@ -426,22 +439,73 @@ export class CreditNotesService {
           select: { creditNoteNo: true },
         });
         creditNoteNo = nextDocNo(cnPrefix, lastCn?.creditNoteNo ?? null);
-        const cnStatus = dto.autoApproveCreditNote ? 'APPROVED' : 'DRAFT';
+        // DP-2 & DP-7: Always create dispute CreditNote in DRAFT first; auto-approve only via
+        // assertTransition('DRAFT' -> 'APPROVED') for SUPER_ADMIN with explicit sodOverride audit.
         const cn = await tx.creditNote.create({
           data: {
             creditNoteNo,
             billId: dispute.billId,
             customerId: dispute.customerId,
             billingEntityId: (dispute.bill as any).billingEntityId ?? null,
-            status: cnStatus,
+            status: 'DRAFT',
             reason: `[争议裁定 ${dispute.disputeNo}] ${dto.resolutionNote?.trim() || dispute.reason}`,
             amount: cnAmount,
             currency: dispute.currency,
             createdBy: operatorId || null,
-            approvedBy: dto.autoApproveCreditNote ? operatorId || null : null,
+            approvedBy: null,
           },
         });
         creditNoteId = cn.id;
+
+        await this.opLog.log(
+          {
+            entityType: 'CreditNote',
+            entityId: cn.id,
+            action: 'CREATE',
+            afterData: {
+              creditNoteNo,
+              billId: dispute.billId,
+              disputeId: id,
+              disputeNo: dispute.disputeNo,
+              status: 'DRAFT',
+              amount: cnAmount,
+              currency: dispute.currency,
+            },
+            description: `争议裁定生成贷项通知单草稿 ${creditNoteNo}（争议 ${dispute.disputeNo}，金额 ${cnAmount} ${dispute.currency}）`,
+            operatorId,
+          },
+          tx,
+        );
+
+        if (dto.autoApproveCreditNote) {
+          assertTransition(cn.status, 'APPROVED', CREDIT_NOTE_TRANSITIONS, '贷项通知单');
+          const approvedCn = await tx.creditNote.updateMany({
+            where: { id: cn.id, status: 'DRAFT' },
+            data: { status: 'APPROVED', approvedBy: operatorId || null },
+          });
+          if (approvedCn.count === 0) {
+            throw new StaleStateException('贷项通知单状态已变更，请刷新页面');
+          }
+          await this.opLog.log(
+            {
+              entityType: 'CreditNote',
+              entityId: cn.id,
+              action: 'APPROVE',
+              beforeData: { creditNoteNo, status: 'DRAFT' },
+              afterData: {
+                creditNoteNo,
+                billId: dispute.billId,
+                disputeId: id,
+                disputeNo: dispute.disputeNo,
+                status: 'APPROVED',
+                sodOverride: true,
+              },
+              description: `财务审批通过贷项通知单 ${creditNoteNo}（争议 ${dispute.disputeNo} SUPER_ADMIN SoD 特批自审）`,
+              operatorId,
+            },
+            tx,
+          );
+        }
       }
 
       const claimed = await tx.billDispute.updateMany({

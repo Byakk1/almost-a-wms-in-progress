@@ -54,6 +54,9 @@ jobs:
       - name: Connector SDK Build & Tests
         working-directory: packages/connector-sdk
         run: npm test
+      - name: Verify Connector SDK Backend Mirror Sync
+        working-directory: .
+        run: node packages/connector-sdk/scripts/sync-to-backend.mjs --check
       - name: Local Print Agent Tests
         working-directory: packages/print-agent
         run: npm test

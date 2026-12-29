@@ -25,6 +25,7 @@ import { V4OrbitBackdrop } from '../../components/v4/V4Primitives';
 import GlobalCommandSearch from '../../components/v4/GlobalCommandSearch';
 import AsyncExportDrawer from '../../components/v4/AsyncExportDrawer';
 import FirstLoginModeModal from '../../components/v4/FirstLoginModeModal';
+import ChangePasswordModal from '../../components/v4/ChangePasswordModal';
 import { ActiveTabProvider } from '../../contexts/ActiveTabContext';
 import { useSystemModules } from '../../contexts/SystemModulesContext';
 import { useI18n } from '../../i18n';
@@ -50,13 +51,16 @@ export const V4AppLayout: React.FC = () => {
   const [quickModalOpen, setQuickModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [exportsOpen, setExportsOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
 
   const token = useAuthStore((s) => s.token);
   const refreshToken = useAuthStore((s) => s.refreshToken);
   const user = useAuthStore((s) => s.userInfo);
   const userWarehouseId = useAuthStore((s) => s.warehouseId);
+  const mustChangePassword = useAuthStore((s) => s.mustChangePassword);
   const setUserInfo = useAuthStore((s) => s.setUserInfo);
   const setWarehouseId = useAuthStore((s) => s.setWarehouseId);
+  const setMustChangePassword = useAuthStore((s) => s.setMustChangePassword);
   const logout = useAuthStore((s) => s.logout);
 
   const themeMode = useUiStore((s) => s.themeMode);
@@ -101,12 +105,32 @@ export const V4AppLayout: React.FC = () => {
     request
       .get('/auth/me')
       .then((res: unknown) => {
-        const me = (res as { data?: { id?: string; name?: string; role?: string; warehouseId?: string | null } })?.data;
+        const me = (res as {
+          data?: {
+            id?: string;
+            name?: string;
+            role?: string;
+            email?: string;
+            warehouseId?: string | null;
+            mustChangePassword?: boolean;
+          };
+        })?.data;
         if (!me?.id) return;
-        setUserInfo({ id: me.id, name: me.name ?? '', role: me.role ?? '' });
+        setUserInfo({
+          id: me.id,
+          name: me.name ?? '',
+          role: me.role ?? '',
+          email: me.email ?? useAuthStore.getState().userInfo?.email,
+        });
         setWarehouseId(me.warehouseId ?? null);
+        setMustChangePassword(Boolean(me.mustChangePassword));
       })
       .catch(() => undefined);
+
+    // Pause staff shell endpoints until mandatory password change completes.
+    if (mustChangePassword) {
+      return;
+    }
 
     // CUSTOMER accounts are strictly isolated to /portal — never fire staff shell endpoints.
     if (role === 'CUSTOMER') {
@@ -159,7 +183,7 @@ export const V4AppLayout: React.FC = () => {
       window.removeEventListener('cherry-wms:messages-updated', loadUnreadMessages);
       window.removeEventListener('cherry-wms:warehouses-updated', loadWarehouses);
     };
-  }, [token, role, selectedWarehouseId, setUserInfo, setWarehouseId]);
+  }, [token, role, selectedWarehouseId, mustChangePassword, setUserInfo, setWarehouseId, setMustChangePassword]);
 
   // Global Ctrl+K / Cmd+K shortcut for alias quick-jump search
   useEffect(() => {
@@ -376,6 +400,8 @@ export const V4AppLayout: React.FC = () => {
               userName={user?.name || 'Admin'}
               onToggleSidebar={toggleSidebarCollapsed}
               onSelectDomain={handleSelectDomain}
+              onOpenChangePassword={() => setChangePasswordOpen(true)}
+              onLogout={handleLogout}
             />
 
             {/* 240px Collapsible Grouped Module Sidebar */}
@@ -389,6 +415,7 @@ export const V4AppLayout: React.FC = () => {
               userRole={role || 'STAFF'}
               onCollapse={toggleSidebarCollapsed}
               onSelectItem={(route) => openRoute(route.path, route.name)}
+              onOpenChangePassword={() => setChangePasswordOpen(true)}
               onLogout={handleLogout}
             />
           </>
@@ -409,6 +436,9 @@ export const V4AppLayout: React.FC = () => {
             onOpenSearch={role !== 'CUSTOMER' ? () => setSearchOpen(true) : undefined}
             onOpenExports={() => setExportsOpen(true)}
             onOpenQuickModal={() => setQuickModalOpen(true)}
+            userName={isFloorRoute ? user?.name || 'Admin' : undefined}
+            onOpenChangePassword={isFloorRoute ? () => setChangePasswordOpen(true) : undefined}
+            onLogout={isFloorRoute ? handleLogout : undefined}
           />
 
           {!isFloorRoute && (
@@ -464,7 +494,13 @@ export const V4AppLayout: React.FC = () => {
       />
       <AsyncExportDrawer open={exportsOpen} onClose={() => setExportsOpen(false)} />
       <FirstLoginModeModal
-        open={Boolean(token && role === 'SUPER_ADMIN' && modulesLoaded && !setupCompleted)}
+        open={Boolean(token && !mustChangePassword && role === 'SUPER_ADMIN' && modulesLoaded && !setupCompleted)}
+      />
+      <ChangePasswordModal
+        open={Boolean(token && (mustChangePassword || changePasswordOpen))}
+        forced={mustChangePassword}
+        onClose={() => setChangePasswordOpen(false)}
+        onLogout={handleLogout}
       />
     </>
   );

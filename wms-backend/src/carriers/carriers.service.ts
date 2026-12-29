@@ -260,7 +260,7 @@ export class CarriersService {
       dto.customerId !== undefined ? dto.customerId?.trim() || null : existing.customerId;
     const nextWarehouseId =
       dto.warehouseId !== undefined
-        ? (dto.warehouseId ? resolveScopedWarehouseForWrite(dto.warehouseId) : null)
+        ? (resolveScopedWarehouseForWrite(dto.warehouseId?.trim() || null) ?? null)
         : existing.warehouseId;
 
     if (nextOwner === 'CUSTOMER' && !nextCustomerId) {

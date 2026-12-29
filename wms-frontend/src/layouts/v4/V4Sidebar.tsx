@@ -1,4 +1,6 @@
 import React, { useMemo } from 'react';
+import { Dropdown, type MenuProps } from 'antd';
+import { KeyOutlined, LogoutOutlined } from '@ant-design/icons';
 import type { RouteConfig, SidebarDotTone } from '../../router/routes';
 import BrandLogo from '../../components/workbench/BrandLogo';
 import { IconChevronLeft, IconLogout } from '../../components/v4/V4Icons';
@@ -14,6 +16,7 @@ export interface V4SidebarProps {
   readonly userRole: string;
   readonly onCollapse: () => void;
   readonly onSelectItem: (route: RouteConfig) => void;
+  readonly onOpenChangePassword: () => void;
   readonly onLogout: () => void;
 }
 
@@ -36,6 +39,7 @@ export const V4Sidebar: React.FC<V4SidebarProps> = ({
   userRole,
   onCollapse,
   onSelectItem,
+  onOpenChangePassword,
   onLogout,
 }) => {
   const { routeLabel, sectionLabel, tr } = useI18n();
@@ -66,6 +70,23 @@ export const V4Sidebar: React.FC<V4SidebarProps> = ({
     .join('')
     .slice(0, 2)
     .toUpperCase();
+
+  const profileMenuItems: MenuProps['items'] = [
+    {
+      key: 'change-password',
+      icon: <KeyOutlined />,
+      label: tr('Change Password', '修改密码'),
+      onClick: onOpenChangePassword,
+    },
+    { type: 'divider' },
+    {
+      key: 'logout',
+      icon: <LogoutOutlined />,
+      danger: true,
+      label: tr('Sign Out', '退出登录'),
+      onClick: onLogout,
+    },
+  ];
 
   return (
     <aside
@@ -161,36 +182,46 @@ export const V4Sidebar: React.FC<V4SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Clean Bottom Operator Footer (Bulky 3D Promo Card Removed) */}
+      {/* Clean Bottom Operator Footer with Profile Dropdown */}
       <div className="pt-3 shrink-0 border-t border-v4-border">
         <div className="flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
-              style={{
-                backgroundColor: 'var(--primary-tint)',
-                color: 'var(--primary)',
-              }}
+          <Dropdown
+            menu={{ items: profileMenuItems }}
+            trigger={['click']}
+            placement="topLeft"
+          >
+            <button
+              type="button"
+              aria-label={tr('Account Menu', '账号菜单')}
+              className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border-0 bg-transparent px-1 py-1 text-left hover:bg-v4-primary-tint transition-colors cursor-pointer"
             >
-              {initials}
-              <span
-                aria-hidden="true"
-                className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full"
+              <div
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
                 style={{
-                  backgroundColor: 'var(--status-green)',
-                  border: '2px solid var(--bg-card)',
+                  backgroundColor: 'var(--primary-tint)',
+                  color: 'var(--primary)',
                 }}
-              />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-[13px] font-semibold text-v4-ink">
-                {userName || 'Admin'}
+              >
+                {initials}
+                <span
+                  aria-hidden="true"
+                  className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--status-green)',
+                    border: '2px solid var(--bg-card)',
+                  }}
+                />
               </div>
-              <div className="truncate text-[11px] text-v4-muted">
-                {userRole || 'STAFF'}
+              <div className="min-w-0">
+                <div className="truncate text-[13px] font-semibold text-v4-ink">
+                  {userName || 'Admin'}
+                </div>
+                <div className="truncate text-[11px] text-v4-muted">
+                  {userRole || 'STAFF'}
+                </div>
               </div>
-            </div>
-          </div>
+            </button>
+          </Dropdown>
 
           <button
             type="button"

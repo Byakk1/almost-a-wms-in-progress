@@ -15,6 +15,7 @@ export const ROUTE_LABELS: Record<string, BilingualLabel> = {
   '/domain/base': { en: 'Customers & Orders', zh: '客户与订单' },
   '/domain/inbound': { en: 'Inbound & Stock', zh: '入库与库内' },
   '/domain/outbound': { en: 'Dispatch & Transit', zh: '出库与中转' },
+  '/domain/fba': { en: 'FBA Dedicated', zh: 'FBA 专线' },
   '/domain/warehouse': { en: 'Inventory', zh: '库存管理' },
   '/domain/transit': { en: 'Transit & RMA', zh: '中转与退货' },
   '/domain/logistics': { en: 'Logistics', zh: '物流配置' },

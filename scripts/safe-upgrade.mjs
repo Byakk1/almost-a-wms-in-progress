@@ -20,11 +20,12 @@
  *                   2) Apply pending idempotent SQL migrations (scripts/migrate-sql.mjs up)
  *                   3) Rebuild & roll out backend + frontend (+ worker if running)
  *                   4) Probe health endpoint; print exact rollback command on any failure
- *   rollback        1) Verify backup SHA-256 sidecar & 12-table TOC BEFORE touching DB
+ *   rollback        1) Verify backup SHA-256 sidecar, 12-table TOC & evidence archive (if in manifest) BEFORE touching DB
  *                   2) Stop backend/worker containers (Compose mode; volumes untouched)
  *                   3) Cleanly restore public schema from verified dump (`--exit-on-error`)
- *                   4) Restore recorded pre-upgrade container image tags from manifest (if present)
- *                   5) Restart services & verify health endpoint
+ *                   4) If manifest records `evidenceArchive`: snapshot current `/app/data/evidence` first (zero-data-loss safety tar + SHA-256), then restore verified evidence archive cleanly
+ *                   5) Restore recorded pre-upgrade container image tags from manifest (if present)
+ *                   6) Restart services & verify health endpoint
  *   verify-backup   Verify any .dump file against its .dump.sha256 sidecar (and evidence tar if in manifest)
  *
  * Usage:
@@ -132,7 +133,7 @@ export function redactSensitiveText(input) {
     .replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s]+)(@)/gi, '$1***$3')
     .replace(/\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 ***')
     .replace(
-      /\b(PGPASSWORD|POSTGRES_PASSWORD|JWT_SECRET|JWT_REFRESH_SECRET|CREDENTIALS_ENCRYPTION_KEY|METRICS_TOKEN|password|secret|token)\s*=\s*([^\s,;'"&]+)/gi,
+      /\b(PGPASSWORD|POSTGRES_PASSWORD|JWT_SECRET|JWT_REFRESH_SECRET|CREDENTIALS_ENCRYPTION_KEY|AUDIT_HMAC_KEY|METRICS_TOKEN|password|secret|token)\s*=\s*([^\s,;'"&]+)/gi,
       '$1=***',
     );
 }
@@ -442,6 +443,84 @@ function streamEvidenceBackupCompose(plan) {
   }
   const { digest } = writeSha256Sidecar(plan.evidencePath);
   return { file: path.basename(plan.evidencePath), sha256: digest };
+}
+
+function capturePreRollbackEvidenceCompose(plan, outputPath) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const fd = fs.openSync(outputPath, 'w', 0o600);
+  let failed = false;
+  try {
+    const res = spawnSync(
+      'docker',
+      [
+        ...plan.composeBase,
+        'run',
+        '--rm',
+        '--no-deps',
+        '-T',
+        '--entrypoint',
+        'sh',
+        'backend',
+        '-c',
+        'mkdir -p /app/data/evidence && tar -czf - -C /app/data/evidence .',
+      ],
+      { cwd: ROOT, stdio: ['ignore', fd, 'pipe'] },
+    );
+    if (res.error) {
+      throw new Error(`pre-rollback evidence snapshot failed: ${redactSensitiveText(res.error.message)}`);
+    }
+    if (res.status !== 0) {
+      throw new Error(
+        `pre-rollback evidence snapshot failed (exit ${res.status}): ${redactSensitiveText(String(res.stderr ?? '').trim())}`,
+      );
+    }
+  } catch (err) {
+    failed = true;
+    throw err;
+  } finally {
+    fs.closeSync(fd);
+    if (failed) {
+      try {
+        fs.unlinkSync(outputPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+  const { sidecarPath, digest } = writeSha256Sidecar(outputPath);
+  return { path: outputPath, sidecarPath, sha256: digest };
+}
+
+function restoreEvidenceCompose(plan, archivePath) {
+  const fd = fs.openSync(archivePath, 'r');
+  try {
+    const res = spawnSync(
+      'docker',
+      [
+        ...plan.composeBase,
+        'run',
+        '--rm',
+        '--no-deps',
+        '-T',
+        '--entrypoint',
+        'sh',
+        'backend',
+        '-c',
+        'mkdir -p /app/data/evidence && find /app/data/evidence -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xzf - -C /app/data/evidence',
+      ],
+      { cwd: ROOT, stdio: [fd, 'inherit', 'pipe'], encoding: 'utf8' },
+    );
+    if (res.error) {
+      throw new Error(`evidence restore failed: ${redactSensitiveText(res.error.message)}`);
+    }
+    if (res.status !== 0) {
+      throw new Error(
+        `evidence restore failed (exit ${res.status}): ${redactSensitiveText((res.stderr || '').trim())}`,
+      );
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function streamBackupCompose(plan) {
@@ -766,6 +845,37 @@ export function buildRollbackPlan(opts, plan, manifest = null) {
     ? [...plan.composeBase, '--profile', 'worker']
     : [...plan.composeBase];
 
+  let evidenceRollback = null;
+  const evMeta = manifest?.evidenceArchive;
+  const evFile = typeof evMeta === 'string' ? evMeta : evMeta?.file;
+  if (!opts.direct && !opts.dbOnly && evFile) {
+    const archivePath = path.resolve(path.dirname(opts.backupPath), evFile);
+    const exists = fs.existsSync(archivePath);
+    const preRollbackPath = path.join(
+      path.dirname(opts.backupPath),
+      `pre-rollback-evidence-${makeTimestamp()}.tar.gz`,
+    );
+    evidenceRollback = {
+      file: evFile,
+      sha256: typeof evMeta === 'object' && evMeta?.sha256 ? String(evMeta.sha256) : null,
+      archivePath,
+      exists,
+      preRollbackPath,
+    };
+  }
+
+  const evidenceSteps = evidenceRollback
+    ? evidenceRollback.exists
+      ? [
+          `verify evidence archive SHA-256 sidecar (${evidenceRollback.file})`,
+          `create pre-rollback evidence safety snapshot of /app/data/evidence -> ${evidenceRollback.preRollbackPath} (+ .sha256)`,
+          `restore /app/data/evidence cleanly from verified archive ${evidenceRollback.archivePath}`,
+        ]
+      : [
+          `[WARN] manifest records evidenceArchive (${evidenceRollback.file}), but file is missing at ${evidenceRollback.archivePath} — rollback will refuse before touching live data unless restored or --db-only is passed`,
+        ]
+    : [];
+
   const steps = [
     `verify SHA-256 sidecar & 12-table TOC for ${opts.backupPath}`,
     ...(opts.direct
@@ -775,13 +885,21 @@ export function buildRollbackPlan(opts, plan, manifest = null) {
       : [
           `stop backend (and --profile worker if running) without deleting any Docker volumes`,
           `recreate public schema in postgres container & stream pg_restore --exit-on-error`,
+          ...evidenceSteps,
           ...imageTargets.map(
             (t) => `restore pre-upgrade ${t.service} image tag (${t.source} -> ${t.imageRef})`,
           ),
           `restart ${servicesToStart.join(' ')} (${needsWorkerProfile ? '--profile worker ' : ''}--no-build) & probe ${plan.healthUrl}`,
         ]),
   ];
-  return { imageTargets, servicesToStart, needsWorkerProfile, startComposeBase, steps };
+  return {
+    imageTargets,
+    servicesToStart,
+    needsWorkerProfile,
+    startComposeBase,
+    evidenceRollback,
+    steps,
+  };
 }
 
 async function runRollback(opts) {
@@ -815,13 +933,44 @@ async function runRollback(opts) {
   console.log(`Backup:   ${opts.backupPath}`);
   console.log(`Manifest: ${manifestBundle ? manifestBundle.manifestPath : '(none — DB-only rollback)'}`);
 
-  // Step 1: Mandatory SHA-256 verification BEFORE touching the database
+  // Step 1: Mandatory SHA-256 verification BEFORE touching the database or live evidence
   if (opts.skipChecksum) {
     console.warn('[WARN] --skip-checksum passed: bypassing SHA-256 sidecar verification.');
     if (!fs.existsSync(opts.backupPath)) throw new Error(`Backup not found: ${opts.backupPath}`);
   } else {
     const check = verifySha256Sidecar(opts.backupPath);
     console.log(`  [OK] SHA-256 verified (${check.bytes} bytes, sha256=${check.digest.slice(0, 16)}...)`);
+  }
+
+  // Verify evidence archive recorded in manifest BEFORE touching live data
+  if (rollbackPlan.evidenceRollback) {
+    const ev = rollbackPlan.evidenceRollback;
+    if (!ev.exists) {
+      if (opts.dryRun) {
+        console.warn(
+          `  [WARN] Manifest records evidenceArchive (${ev.file}), but archive file is missing on disk: ${ev.archivePath}`,
+        );
+      } else {
+        throw new Error(
+          `Refusing rollback before touching live data: manifest records evidenceArchive (${ev.file}), ` +
+            `but archive file is missing at ${ev.archivePath}. Restore the archive (and its .sha256 sidecar) or pass --db-only.`,
+        );
+      }
+    } else if (!opts.skipChecksum) {
+      const evCheck = verifySha256Sidecar(ev.archivePath);
+      if (ev.sha256) {
+        const expectedBuf = Buffer.from(ev.sha256.toLowerCase(), 'hex');
+        const actualBuf = Buffer.from(evCheck.digest.toLowerCase(), 'hex');
+        if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+          throw new Error(
+            `Manifest SHA-256 mismatch for evidence archive ${ev.file}! expected=${ev.sha256} actual=${evCheck.digest}`,
+          );
+        }
+      }
+      console.log(
+        `  [OK] Evidence archive SHA-256 verified (${evCheck.bytes} bytes, sha256=${evCheck.digest.slice(0, 16)}...)`,
+      );
+    }
   }
 
   if (opts.dryRun) {
@@ -840,9 +989,14 @@ async function runRollback(opts) {
   }
   console.log('  [OK] Dump TOC verified (all 12 core Cherry WMS tables present).');
 
+  const hasEvidenceRestore = Boolean(!opts.direct && rollbackPlan.evidenceRollback?.exists);
+  const totalSteps = hasEvidenceRestore ? 5 : 4;
+  let stepNum = 0;
+
   // Step 3: Stop backend (and optional --profile worker) so no writes race with restore — NEVER remove volumes
   if (!opts.direct) {
-    console.log('\n[1/4] Stopping backend/worker services (persistent volumes untouched)...');
+    stepNum += 1;
+    console.log(`\n[${stepNum}/${totalSteps}] Stopping backend/worker services (persistent volumes untouched)...`);
     runChecked('docker', [...plan.composeBase, 'stop', 'backend']);
     spawnSync('docker', [...plan.composeBase, '--profile', 'worker', 'stop', 'worker'], {
       cwd: ROOT,
@@ -851,7 +1005,8 @@ async function runRollback(opts) {
   }
 
   // Step 4: Recreate public schema cleanly & stream pg_restore
-  console.log('\n[2/4] Restoring verified dump into public schema...');
+  stepNum += 1;
+  console.log(`\n[${stepNum}/${totalSteps}] Restoring verified dump into public schema...`);
   if (opts.direct) {
     const psqlBin = process.env.PSQL || 'psql';
     const pgRestoreBin = process.env.PG_RESTORE || 'pg_restore';
@@ -919,9 +1074,23 @@ async function runRollback(opts) {
     }
   }
 
+  // Step 4b (when evidenceArchive is recorded): pre-rollback safety tar + clean restore
+  if (hasEvidenceRestore) {
+    stepNum += 1;
+    const ev = rollbackPlan.evidenceRollback;
+    console.log(`\n[${stepNum}/${totalSteps}] Snapshotting current /app/data/evidence & restoring verified evidence archive...`);
+    const safetySnap = capturePreRollbackEvidenceCompose(plan, ev.preRollbackPath);
+    console.log(
+      `  [OK] Pre-rollback evidence safety snapshot saved: ${safetySnap.path} (sha256=${safetySnap.sha256.slice(0, 16)}...)`,
+    );
+    restoreEvidenceCompose(plan, ev.archivePath);
+    console.log(`  [OK] Evidence directory restored cleanly from ${ev.archivePath}`);
+  }
+
   // Step 5: Restore recorded pre-upgrade container image tags (when manifest is present)
   if (!opts.direct && rollbackPlan.imageTargets.length > 0) {
-    console.log('\n[3/4] Restoring pre-upgrade container images from manifest...');
+    stepNum += 1;
+    console.log(`\n[${stepNum}/${totalSteps}] Restoring pre-upgrade container images from manifest...`);
     for (const target of rollbackPlan.imageTargets) {
       const tagRes = spawnSync('docker', ['image', 'tag', target.source, target.imageRef], {
         cwd: ROOT,
@@ -937,19 +1106,21 @@ async function runRollback(opts) {
       }
     }
   } else if (!opts.direct) {
-    console.log('\n[3/4] No pre-upgrade image manifest found; keeping current container images.');
+    stepNum += 1;
+    console.log(`\n[${stepNum}/${totalSteps}] No pre-upgrade image manifest found; keeping current container images.`);
   }
 
   // Step 6: Restart services & verify health
   if (!opts.direct) {
+    stepNum += 1;
     const servicesToStart = rollbackPlan.servicesToStart;
     console.log(
-      `\n[4/4] Starting ${servicesToStart.join(', ')}${rollbackPlan.needsWorkerProfile ? ' (--profile worker)' : ''} & verifying health...`,
+      `\n[${stepNum}/${totalSteps}] Starting ${servicesToStart.join(', ')}${rollbackPlan.needsWorkerProfile ? ' (--profile worker)' : ''} & verifying health...`,
     );
     runChecked('docker', [...rollbackPlan.startComposeBase, 'up', '-d', '--no-build', ...servicesToStart]);
     await waitForHealth(plan.healthUrl, opts.healthTimeoutSec);
   }
-  console.log('\nROLLBACK COMPLETE: database and recorded images restored cleanly from verified backup.');
+  console.log('\nROLLBACK COMPLETE: database and recorded artifacts/images restored cleanly from verified backup.');
 }
 
 function runVerifyBackup(opts) {

@@ -91,6 +91,30 @@ function sameDb(a, b) {
   }
 }
 
+export function normalizeSqlEol(content) {
+  return String(content ?? '').replace(/\r\n/g, '\n');
+}
+
+export function computeSqlChecksum(content) {
+  return crypto.createHash('sha256').update(normalizeSqlEol(content), 'utf8').digest('hex');
+}
+
+export function computeSqlChecksumVariants(content) {
+  const lf = normalizeSqlEol(content);
+  const crlf = lf.replace(/\n/g, '\r\n');
+  return {
+    lf: crypto.createHash('sha256').update(lf, 'utf8').digest('hex'),
+    crlf: crypto.createHash('sha256').update(crlf, 'utf8').digest('hex'),
+  };
+}
+
+export function isMatchingSqlChecksum(recordedSha256, content) {
+  if (!recordedSha256 || typeof recordedSha256 !== 'string') return false;
+  const normalized = recordedSha256.trim().toLowerCase();
+  const variants = computeSqlChecksumVariants(content);
+  return normalized === variants.lf || normalized === variants.crlf;
+}
+
 export function listSqlMigrations(sqlDir = SQL_DIR) {
   return fs
     .readdirSync(sqlDir)
@@ -99,7 +123,7 @@ export function listSqlMigrations(sqlDir = SQL_DIR) {
     .map((filename) => {
       const fullPath = path.join(sqlDir, filename);
       const content = fs.readFileSync(fullPath, 'utf8');
-      const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+      const sha256 = computeSqlChecksum(content);
       return { filename, fullPath, content, sha256 };
     });
 }
@@ -142,7 +166,7 @@ async function main() {
       const prev = appliedMap.get(m.filename);
       if (!prev) {
         pending.push(m);
-      } else if (prev.sha256 !== m.sha256) {
+      } else if (!isMatchingSqlChecksum(prev.sha256, m.content)) {
         drifted.push({ ...m, recordedSha256: prev.sha256 });
       }
     }

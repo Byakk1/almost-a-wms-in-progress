@@ -181,6 +181,20 @@ export async function probeQzTray(
   return { reachable: false, error: 'QZ Tray not running on localhost:8181/8182' };
 }
 
+export const WINDOWS_PDF_NOT_SUPPORTED_CODE = 'WINDOWS_PDF_NOT_SUPPORTED';
+
+class PrintAgentError extends Error {
+  readonly code?: string;
+  readonly status?: number;
+
+  constructor(message: string, options?: { code?: string; status?: number }) {
+    super(message);
+    this.name = 'PrintAgentError';
+    this.code = options?.code;
+    this.status = options?.status;
+  }
+}
+
 async function printViaLocalAgent(
   job: PrintJobRequest,
   cfg: WorkstationPrintConfig,
@@ -215,7 +229,10 @@ async function printViaLocalAgent(
     });
     const json = await resp.json().catch(() => ({}));
     if (!resp.ok || !json?.ok) {
-      throw new Error(json?.error || `Local Print Agent HTTP ${resp.status}`);
+      throw new PrintAgentError(json?.error || `Local Print Agent HTTP ${resp.status}`, {
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        status: resp.status,
+      });
     }
     return {
       ok: true,
@@ -301,7 +318,22 @@ export function printViaSandboxedBrowser(job: PrintJobRequest): PrintDispatchRes
   const fmt = String(job.format || 'HTML').toUpperCase();
 
   if (fmt === 'PDF' && job.payload) {
-    const bytes = Uint8Array.from(atob(job.payload), (c) => c.charCodeAt(0));
+    const cleanedBase64 = job.payload
+      .trim()
+      .replace(/^data:[^;,]+(?:;[^,]*)?;base64,/i, '')
+      .replace(/\s+/g, '');
+    let binary: string;
+    try {
+      binary = atob(cleanedBase64);
+    } catch {
+      return {
+        ok: false,
+        transport: 'BROWSER',
+        silent: false,
+        detail: 'Invalid base64 PDF payload',
+      };
+    }
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
     const win = window.open(url, '_blank', 'noopener,noreferrer');
     if (!win) {
@@ -375,8 +407,19 @@ export async function dispatchPrintJob(
   if (cfg.mode === 'LOCAL_AGENT') {
     try {
       return await printViaLocalAgent(job, cfg);
-    } catch {
-      return printViaSandboxedBrowser(job);
+    } catch (err) {
+      const fallback = printViaSandboxedBrowser(job);
+      if (
+        err instanceof PrintAgentError &&
+        err.code === WINDOWS_PDF_NOT_SUPPORTED_CODE &&
+        fallback.ok
+      ) {
+        return {
+          ...fallback,
+          detail: 'Windows raw spooler does not support PDF; opened in browser print fallback',
+        };
+      }
+      return fallback;
     }
   }
 
@@ -392,7 +435,16 @@ export async function dispatchPrintJob(
     if (fmt === 'ZPL' || fmt === 'PDF') {
       try {
         return await printViaLocalAgent(job, cfg);
-      } catch {
+      } catch (err) {
+        if (err instanceof PrintAgentError && err.code === WINDOWS_PDF_NOT_SUPPORTED_CODE) {
+          const fallback = printViaSandboxedBrowser(job);
+          return {
+            ...fallback,
+            detail: fallback.ok
+              ? 'Windows raw spooler does not support PDF; opened in browser print fallback'
+              : fallback.detail,
+          };
+        }
         // fall through to QZ Tray
       }
     }

@@ -371,7 +371,7 @@ export class FinanceOpsController {
     @Body() dto: ResolveBillDisputeDto,
     @Req() req: StaffReq,
   ) {
-    return ok(await this.creditNotes.resolveBillDispute(id, dto, req.user?.sub));
+    return ok(await this.creditNotes.resolveBillDispute(id, dto, req.user?.sub, req.user?.role));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

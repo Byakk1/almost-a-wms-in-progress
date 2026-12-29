@@ -393,6 +393,76 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
     });
   });
 
+  describe('scripts/migrate-sql.mjs bidirectional EOL-safe SQL checksums', () => {
+    const migrateSqlUrl = pathToFileURL(path.join(SCRIPTS_DIR, 'migrate-sql.mjs')).href;
+
+    it('normalizes CRLF -> LF on write and accepts both canonical LF and legacy CRLF hashes while rejecting tampering', () => {
+      const res = runNodeEsm<{
+        lfHash: string;
+        crlfHash: string;
+        variants: { lf: string; crlf: string };
+        lfMatchesLf: boolean;
+        crlfMatchesLf: boolean;
+        lfMatchesLegacyCrlf: boolean;
+        crlfMatchesLegacyCrlf: boolean;
+        tamperedMatchesLf: boolean;
+        tamperedMatchesCrlf: boolean;
+        dirLfEqualsDirCrlf: boolean;
+      }>(`
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import {
+          computeSqlChecksum,
+          computeSqlChecksumVariants,
+          isMatchingSqlChecksum,
+          listSqlMigrations,
+        } from ${JSON.stringify(migrateSqlUrl)};
+
+        const lfSql = 'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "testCol" TEXT;\\nCREATE INDEX IF NOT EXISTS "idx_test" ON "User" ("id");\\n';
+        const crlfSql = lfSql.replace(/\\n/g, '\\r\\n');
+        const tamperedSql = lfSql.replace('idx_test', 'idx_tampered');
+
+        const lfHash = computeSqlChecksum(lfSql);
+        const crlfHash = computeSqlChecksum(crlfSql);
+        const variants = computeSqlChecksumVariants(lfSql);
+
+        const dirA = path.join(${JSON.stringify(tmpDir)}, 'sql-lf');
+        const dirB = path.join(${JSON.stringify(tmpDir)}, 'sql-crlf');
+        fs.mkdirSync(dirA, { recursive: true });
+        fs.mkdirSync(dirB, { recursive: true });
+        fs.writeFileSync(path.join(dirA, '001_test.sql'), lfSql, 'utf8');
+        fs.writeFileSync(path.join(dirB, '001_test.sql'), crlfSql, 'utf8');
+        const listA = listSqlMigrations(dirA);
+        const listB = listSqlMigrations(dirB);
+
+        console.log(JSON.stringify({
+          lfHash,
+          crlfHash,
+          variants,
+          lfMatchesLf: isMatchingSqlChecksum(variants.lf, lfSql),
+          crlfMatchesLf: isMatchingSqlChecksum(variants.lf, crlfSql),
+          lfMatchesLegacyCrlf: isMatchingSqlChecksum(variants.crlf, lfSql),
+          crlfMatchesLegacyCrlf: isMatchingSqlChecksum(variants.crlf, crlfSql),
+          tamperedMatchesLf: isMatchingSqlChecksum(variants.lf, tamperedSql),
+          tamperedMatchesCrlf: isMatchingSqlChecksum(variants.crlf, tamperedSql),
+          dirLfEqualsDirCrlf: listA[0]?.sha256 === listB[0]?.sha256 && listA[0]?.sha256 === variants.lf,
+        }));
+      `);
+
+      expect(res.lfHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(res.lfHash).toBe(res.crlfHash);
+      expect(res.lfHash).toBe(res.variants.lf);
+      expect(res.variants.lf).not.toBe(res.variants.crlf);
+      expect(res.lfMatchesLf).toBe(true);
+      expect(res.crlfMatchesLf).toBe(true);
+      expect(res.lfMatchesLegacyCrlf).toBe(true);
+      expect(res.crlfMatchesLegacyCrlf).toBe(true);
+      expect(res.tamperedMatchesLf).toBe(false);
+      expect(res.tamperedMatchesCrlf).toBe(false);
+      expect(res.dirLfEqualsDirCrlf).toBe(true);
+    });
+  });
+
   describe('docker-compose.selfhost.yml production hardening', () => {
     it('enforces SKIP_SEED=true default, fail-fast required secrets, and mounts evidence + export volumes', () => {
       const compose = fs.readFileSync(path.join(REPO_ROOT, 'docker-compose.selfhost.yml'), 'utf8');

@@ -17,7 +17,7 @@ export class JobsController {
     return ok(await this.lock.getJobHealth());
   }
 
-  @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN')
+  @Roles('SUPER_ADMIN')
   @Post(':job/run')
   async runNow(@Param('job') job: string, @Body() body?: { fullSync?: boolean }) {
     return ok(await this.scheduler.runJobNow(job, { fullSync: Boolean(body?.fullSync) }));

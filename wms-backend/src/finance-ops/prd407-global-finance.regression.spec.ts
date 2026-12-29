@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, NotFoundException } from '@nes
 import { Prisma } from '@prisma/client';
 import { normalizeDestination, EU_VAT_COUNTRIES } from '../common/destination';
 import { StaleStateException } from '../common/stale-state.exception';
+import * as stateMachine from '../common/state-machine';
 import { BillsChargeEngineService } from '../bills/bills-charge-engine.service';
 import { BillsService } from '../bills/bills.service';
 import { CreditNotesService } from './credit-notes.service';
@@ -288,7 +289,7 @@ describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
       ),
     ).rejects.toThrow(NotFoundException);
 
-    // Owner submits -> finance reviews -> resolves with auto-approved credit note
+    // Owner submits -> finance reviews -> resolves to DRAFT credit note (SoD-safe default)
     const dsp = await svc.createBillDispute(
       { billId: 'bill-2', disputedAmount: 25, reason: 'Wrong box weight' },
       { portalCustomerId: 'cust-A', operatorId: 'portal-user-1' },
@@ -296,12 +297,13 @@ describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
     await svc.reviewBillDispute(dsp.id, 'fin-1');
     const resolved = await svc.resolveBillDispute(
       dsp.id,
-      { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 20, autoApproveCreditNote: true, resolutionNote: 'Confirmed scale photo' },
+      { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 20, resolutionNote: 'Confirmed scale photo' },
       'fin-1',
+      'FINANCE',
     );
     expect(resolved.status).toBe('RESOLVED_CREDITED');
     expect(resolved.creditNoteId).toBe('cn-from-dsp');
-    expect(createdCns[0]).toEqual(expect.objectContaining({ status: 'APPROVED', amount: 20 }));
+    expect(createdCns[0]).toEqual(expect.objectContaining({ status: 'DRAFT', amount: 20, approvedBy: null }));
   });
 
   // ─── 5. AR Aging Buckets, Dunning Hold Escalation, QBO/Xero Idempotency & GL Balance ─
@@ -566,5 +568,137 @@ describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
         afterData: expect.objectContaining({ sodOverride: true }),
       }),
     );
+  });
+
+  // ─── 7. F-02 (v2.1.1): Dispute autoApproveCreditNote SoD & State-Machine Guard ──
+
+  describe('F-02: CreditNotesService.resolveBillDispute() SoD & assertTransition() enforcement', () => {
+    function buildDisputeHarness() {
+      const bill = {
+        id: 'bill-f02',
+        billNo: 'BILL-202612-902',
+        customerId: 'cust-A',
+        amount: 300,
+        creditedAmount: 0,
+        currency: 'USD',
+      };
+      const dispute: any = {
+        id: 'dsp-f02',
+        disputeNo: 'DSP-261229-0001',
+        billId: bill.id,
+        customerId: bill.customerId,
+        status: 'UNDER_REVIEW',
+        disputedAmount: 50,
+        currency: 'USD',
+        reason: 'Overcharged dim weight',
+      };
+      const cnRows = new Map<string, any>();
+      const createSnapshots: any[] = [];
+      const opLog = { log: jest.fn() };
+
+      const tx: any = {
+        $executeRaw: jest.fn().mockResolvedValue(1),
+        billDispute: {
+          findUnique: jest.fn(async () => ({ ...dispute, bill })),
+          updateMany: jest.fn(async ({ where, data }: any) => {
+            if (dispute.status !== where.status) return { count: 0 };
+            Object.assign(dispute, data);
+            return { count: 1 };
+          }),
+        },
+        creditNote: {
+          findFirst: jest.fn().mockResolvedValue(null),
+          create: jest.fn(async ({ data }: any) => {
+            const row = { id: `cn-f02-${cnRows.size + 1}`, ...data };
+            createSnapshots.push({ ...row });
+            cnRows.set(row.id, row);
+            return { ...row };
+          }),
+          updateMany: jest.fn(async ({ where, data }: any) => {
+            const r = cnRows.get(where.id);
+            if (!r || r.status !== where.status) return { count: 0 };
+            Object.assign(r, data);
+            return { count: 1 };
+          }),
+        },
+      };
+      tx.$transaction = jest.fn(async (fn: any) => fn(tx));
+      const svc = new CreditNotesService(tx, opLog as any);
+      return { svc, tx, dispute, cnRows, createSnapshots, opLog };
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('rejects non-SUPER_ADMIN (FINANCE) with autoApproveCreditNote: true using ForbiddenException', async () => {
+      const { svc, cnRows, dispute } = buildDisputeHarness();
+      await expect(
+        svc.resolveBillDispute(
+          'dsp-f02',
+          { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 40, autoApproveCreditNote: true },
+          'fin-1',
+          'FINANCE',
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(cnRows.size).toBe(0);
+      expect(dispute.status).toBe('UNDER_REVIEW');
+    });
+
+    it('creates DRAFT CreditNote with approvedBy=null for FINANCE when autoApproveCreditNote is not set', async () => {
+      const { svc, tx, cnRows, createSnapshots, opLog } = buildDisputeHarness();
+      const res = await svc.resolveBillDispute(
+        'dsp-f02',
+        { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 40, resolutionNote: 'Verified weight photo' },
+        'fin-1',
+        'FINANCE',
+      );
+      expect(res.status).toBe('RESOLVED_CREDITED');
+      expect(createSnapshots).toHaveLength(1);
+      expect(createSnapshots[0]).toEqual(expect.objectContaining({ status: 'DRAFT', approvedBy: null, amount: 40 }));
+      expect(cnRows.get(res.creditNoteId!)?.status).toBe('DRAFT');
+      expect(tx.creditNote.updateMany).not.toHaveBeenCalled();
+      expect(opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({ entityType: 'CreditNote', action: 'CREATE' }),
+        tx,
+      );
+    });
+
+    it('creates DRAFT first, invokes assertTransition(DRAFT->APPROVED), updates to APPROVED, and logs sodOverride: true in the same $transaction for SUPER_ADMIN', async () => {
+      const { svc, tx, cnRows, createSnapshots, opLog } = buildDisputeHarness();
+      const transitionSpy = jest.spyOn(stateMachine, 'assertTransition');
+
+      const res = await svc.resolveBillDispute(
+        'dsp-f02',
+        { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 40, autoApproveCreditNote: true, resolutionNote: 'Executive fast-track' },
+        'sa-1',
+        'SUPER_ADMIN',
+      );
+
+      expect(res.status).toBe('RESOLVED_CREDITED');
+      // Initially created in DRAFT with approvedBy: null
+      expect(createSnapshots[0]).toEqual(expect.objectContaining({ status: 'DRAFT', approvedBy: null }));
+      // Transitioned via assertTransition('DRAFT', 'APPROVED', CREDIT_NOTE_TRANSITIONS, '贷项通知单')
+      expect(transitionSpy).toHaveBeenCalledWith(
+        'DRAFT',
+        'APPROVED',
+        stateMachine.CREDIT_NOTE_TRANSITIONS,
+        '贷项通知单',
+      );
+      // Persisted state is now APPROVED with approvedBy = operatorId
+      expect(cnRows.get(res.creditNoteId!)).toEqual(
+        expect.objectContaining({ status: 'APPROVED', approvedBy: 'sa-1' }),
+      );
+      // Audited with sodOverride: true inside the same tx
+      expect(opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entityType: 'CreditNote',
+          entityId: res.creditNoteId,
+          action: 'APPROVE',
+          afterData: expect.objectContaining({ status: 'APPROVED', sodOverride: true }),
+        }),
+        tx,
+      );
+    });
   });
 });
