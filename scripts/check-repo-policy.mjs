@@ -496,21 +496,20 @@ check('frontend-pages-bilingual-i18n', () => {
   }
 });
 
-// ── Rule 26 (PRD-401): No raw global fetch() in egress integration/carrier/ERP services ─
+// ── Rule 26 (PRD-401 / F-06): No raw global fetch() anywhere in backend production src ─
 check('no-raw-fetch-without-ssrf-guard', () => {
-  const dirs = [
-    'wms-backend/src/integrations',
-    'wms-backend/src/carriers',
-    'wms-backend/src/erp-connectors',
-  ];
+  const exempted = new Set([
+    'wms-backend/src/common/safe-http.util.ts',
+    'wms-backend/src/connector-sdk/http.ts',
+  ]);
   const rawFetchRe = /\bfetch\s*\(/;
-  for (const dir of dirs) {
-    const files = walkFiles(dir, ['.ts']).filter((f) => !f.endsWith('.spec.ts'));
-    for (const rel of files) {
-      const code = stripComments(read(rel));
-      if (rawFetchRe.test(code)) {
-        throw new Error(`${rel}: raw fetch() bypasses DNS-safe SSRF guard; use safeExternalFetch() / safeDownloadBuffer()`);
-      }
+  const files = walkFiles('wms-backend/src', ['.ts']).filter(
+    (f) => !f.endsWith('.spec.ts') && !exempted.has(f),
+  );
+  for (const rel of files) {
+    const code = stripComments(read(rel));
+    if (rawFetchRe.test(code)) {
+      throw new Error(`${rel}: raw fetch() bypasses DNS-safe SSRF guard; use safeExternalFetch() / safeDownloadBuffer()`);
     }
   }
 });

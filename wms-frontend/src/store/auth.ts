@@ -5,6 +5,7 @@ interface UserInfo {
   id: string;
   name: string;
   role: string;
+  email?: string;
   avatar?: string;
 }
 
@@ -16,10 +17,12 @@ interface AuthState {
   sessionEpoch: number;
   userInfo: UserInfo | null;
   warehouseId: string | null;
+  mustChangePassword: boolean;
   setToken: (token: string | null) => void;
   setRefreshToken: (refreshToken: string | null) => void;
   setUserInfo: (info: UserInfo | null) => void;
   setWarehouseId: (id: string | null) => void;
+  setMustChangePassword: (val: boolean) => void;
   logout: () => void;
 }
 
@@ -81,6 +84,7 @@ export const useAuthStore = create<AuthState>()(
       sessionEpoch: 0,
       userInfo: null,
       warehouseId: null,
+      mustChangePassword: false,
 
       setToken: (token) => {
         set({ token });
@@ -104,6 +108,10 @@ export const useAuthStore = create<AuthState>()(
         set({ warehouseId });
       },
 
+      setMustChangePassword: (mustChangePassword) => {
+        set({ mustChangePassword: Boolean(mustChangePassword) });
+      },
+
       logout: () => {
         try {
           localStorage.removeItem('warehouseId');
@@ -117,6 +125,7 @@ export const useAuthStore = create<AuthState>()(
           refreshToken: null,
           userInfo: null,
           warehouseId: null,
+          mustChangePassword: false,
           sessionEpoch: state.sessionEpoch + 1,
         }));
       },
@@ -129,6 +138,7 @@ export const useAuthStore = create<AuthState>()(
         token: state.token,
         userInfo: state.userInfo,
         warehouseId: state.warehouseId,
+        mustChangePassword: state.mustChangePassword,
       }),
     },
   ),

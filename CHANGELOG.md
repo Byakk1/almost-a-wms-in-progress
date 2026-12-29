@@ -6,12 +6,12 @@ All notable changes to **Cherry WMS** are documented in this file. This project 
 
 ## [1.0.0] - 2026-12-23
 
-First production-ready open-source release of **Cherry WMS** covering both **Cross-Border 3PL** and **Self-Operated 1PL** warehouse operations, verified by 10 Z3 SMT formal invariants, 25 repository policy rules, 50 Jest unit/PBT suites, and real PostgreSQL concurrency integration CI.
+First production-ready open-source release of **Cherry WMS** covering both **Cross-Border 3PL** and **Self-Operated 1PL** warehouse operations, verified by 12 Z3 SMT formal invariants, 28 repository policy rules, 59 Jest unit/PBT suites (368 tests), and real PostgreSQL concurrency integration CI.
 
 ### Added
 - **Progressive 3PL / 1PL Feature Switches (Milestone A.1):**
   - Added database-persisted `SystemModuleConfig` with 3 module toggles (`billing`, `fbaTransit`, `returnsVas`), zero-row Approach A full-feature default, and `@RequireModule(...)` write guards across 19 controllers.
-  - Added first-login 2-choice setup card (**Cross-Border 3PL Full** vs. **Self-Operated 1PL Minimal**) and `/settings/modules` switchboard with 15 in-flight document blockers, automatic `SELF` internal owner binding, and `409 Conflict` delete/deactivate protection.
+  - Added first-login 2-choice setup card (**Cross-Border 3PL Full** vs. **Self-Operated 1PL Minimal**) and `/settings/modules` switchboard with 16 in-flight document blockers, automatic `SELF` internal owner binding, and `409 Conflict` delete/deactivate protection.
 - **Day-1 Onboarding Toolkit (Milestone A.2):**
   - Added Locations CSV bulk import (dry-run preview, formula neutralization, partial-column conditional UPSERT, downloadable error CSV) and Opening Stock CSV bulk import (`Idempotency-Key` + `409` duplicate batch guard posting directly to the immutable `INBOUND` ledger).
   - Added ISO-15417 Code128B vector barcode label generator (ZPL / 4×6 PDF / A4 PDF) and live 2-page Demo Test Barcode Sheet PDF.
@@ -26,8 +26,8 @@ First production-ready open-source release of **Cherry WMS** covering both **Cro
   - Added `scripts/safe-upgrade.mjs` providing streaming pre-upgrade `pg_dump`, TOC + SHA-256 verification, additive SQL migration execution, live health probe, password-redacted errors, and verified one-command `--exit-on-error` rollback (`rollback --backup ... --yes`).
   - Added production-hardened `docker-compose.selfhost.yml` (bundled Postgres 16, fail-fast required secrets, persistent export & evidence volumes, `--profile backup` daily verified dumps) and `docs/runbooks/self-hosting-nas-vps.md`.
 - **Open-Source Public Launch Documentation & CI Drift Guards (Milestone C):**
-  - Added code-generated `docs/architecture/state-machines.md` (`scripts/gen-state-machines-doc.mjs`) covering the Order-Inventory-Billing architecture and all 31 Z3-verified state machines with CI `--check` drift guard.
-  - Added offline static OpenAPI 3.0 exporter (`wms-backend/scripts/export-openapi.ts`) producing deterministic `docs/api/openapi.json` and `docs/api/openapi.yaml` (457 endpoints) with CI `--check` drift guard.
+  - Added code-generated `docs/architecture/state-machines.md` (`scripts/gen-state-machines-doc.mjs`) covering the Order-Inventory-Billing architecture and all 33 Z3-verified state machines with CI `--check` drift guard.
+  - Added offline static OpenAPI 3.0 exporter (`wms-backend/scripts/export-openapi.ts`) producing deterministic `docs/api/openapi.json` and `docs/api/openapi.yaml` (488 API paths) with CI `--check` drift guard.
   - Overhauled `README.md` with real Light/Dark V4.6 Dashboard, S7 Hardware Packing Workbench, and 3PL Customer P&L screenshots, plus `docs/releases/v1.0.0.md` release notes.
 - **PRD-301 (Prepaid Pricing Hold & Strict FX Guard):**
   - Added `ON_HOLD_PRICING` to `OutboundOrderStatus` and `OUTBOUND_TRANSITIONS` (formally verified via Z3 SMT).
@@ -68,7 +68,7 @@ First production-ready open-source release of **Cherry WMS** covering both **Cro
   - Added `Warehouse.hourlyLaborRate` (default `22.00`), `GET /finance-ops/customer-pnl` (`Revenue - Carrier Cost - Packaging Cost - Labor Cost - Claims`, highlighting loss-making customers), and `GET /finance-ops/lms-leaderboard` (operator UPH / LPH productivity leaderboard) with Finance UI tabs.
 - **PRD-313 (Real PostgreSQL CI Integration, Connector SDK & Facade Decomposition):**
   - Added real PostgreSQL `pg-integration` CI job testing schema parity, concurrent `allocate()` anti-oversell locks, and prepaid wallet balance conservation.
-  - Extracted `@cherry-wms/connector-sdk` (`packages/connector-sdk`) with SSRF-hardened HTTP client (`redirect: 'manual'`, private IPv4/IPv6 blocking) and built-in Shopify, WooCommerce, Amazon SP-API, TikTok Shop, Temu, Shippo, and EasyPost adapters.
+  - Extracted `@cherry-wms/connector-sdk` (`packages/connector-sdk`) with SSRF-hardened streaming HTTP client (`redirect: 'manual'`, private IPv4/IPv6 blocking, response byte caps) and 8 built-in adapters — **Channels:** Amazon SP-API, TikTok Shop, Temu, WooCommerce; **Carriers:** UniUni, GoFo, Australia Post, Royal Mail — all explicitly badged **Sandbox-Verified / Experimental** (`liveCredentialVerified: false`). *(Shopify, Shippo, and EasyPost are native backend adapters in `wms-backend/src/`.)*
 - **Open-Source Governance Kit:** Added `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CLA.md`, `CHANGELOG.md`, and GitHub Issue/PR templates.
 
 ## [0.2.0] - 2026-12-20

@@ -145,6 +145,7 @@ export function generateSelfHostEnv(opts) {
     jwtRefreshSecret = generateHexSecret(32);
   }
   const credentialsEncryptionKey = generateHexSecret(32);
+  const auditHmacKey = generateHexSecret(32);
   const postgresPassword = generateHexSecret(16); // 32 URL-safe hex chars (128-bit)
   const adminPassword = opts.adminPassword || generateAdminPassword(20);
   const databaseUrl = `postgresql://${encodeURIComponent(opts.dbUser)}:${postgresPassword}@${opts.dbHost}:${opts.dbPort}/${encodeURIComponent(opts.dbName)}`;
@@ -157,6 +158,7 @@ export function generateSelfHostEnv(opts) {
     JWT_SECRET: jwtSecret,
     JWT_REFRESH_SECRET: jwtRefreshSecret,
     CREDENTIALS_ENCRYPTION_KEY: credentialsEncryptionKey,
+    AUDIT_HMAC_KEY: auditHmacKey,
     BOOTSTRAP_ADMIN_EMAIL: opts.adminEmail,
     BOOTSTRAP_ADMIN_PASSWORD: adminPassword,
     BOOTSTRAP_ADMIN_NAME: opts.adminName,
@@ -204,6 +206,7 @@ export function renderEnvFile(values) {
     `JWT_SECRET=${formatEnvValue(values.JWT_SECRET)}`,
     `JWT_REFRESH_SECRET=${formatEnvValue(values.JWT_REFRESH_SECRET)}`,
     `CREDENTIALS_ENCRYPTION_KEY=${formatEnvValue(values.CREDENTIALS_ENCRYPTION_KEY)}`,
+    `AUDIT_HMAC_KEY=${formatEnvValue(values.AUDIT_HMAC_KEY || '')}`,
     '',
     '# First-boot SUPER_ADMIN account (applied only when zero SUPER_ADMIN rows exist)',
     `BOOTSTRAP_ADMIN_EMAIL=${formatEnvValue(values.BOOTSTRAP_ADMIN_EMAIL)}`,
@@ -293,7 +296,7 @@ function main() {
   console.log(`Seed mode:    SKIP_SEED=${values.SKIP_SEED} (${values.SKIP_SEED === 'true' ? 'clean production DB' : 'sample/demo data enabled'})`);
   console.log(`Admin Email:  ${values.BOOTSTRAP_ADMIN_EMAIL}`);
   console.log(`Admin Pass:   (saved in ${path.basename(outPath)} under BOOTSTRAP_ADMIN_PASSWORD; forced change on first login)`);
-  console.log(`Secrets:      JWT_SECRET (64 hex), JWT_REFRESH_SECRET (64 hex), CREDENTIALS_ENCRYPTION_KEY (64 hex), POSTGRES_PASSWORD (32 hex)`);
+  console.log(`Secrets:      JWT_SECRET (64 hex), JWT_REFRESH_SECRET (64 hex), CREDENTIALS_ENCRYPTION_KEY (64 hex), AUDIT_HMAC_KEY (64 hex), POSTGRES_PASSWORD (32 hex)`);
   console.log('');
   console.log('Next steps:');
   console.log('  1. Back up CREDENTIALS_ENCRYPTION_KEY from the generated env file to your password manager.');

@@ -8,6 +8,7 @@ import { ReplenishmentService } from '../replenishment/replenishment.service';
 import { WavesService } from '../waves/waves.service';
 import { SystemModulesService } from '../common/system-modules.service';
 import { shouldRunBackgroundWorkers } from '../common/worker-mode';
+import { safeExternalFetch } from '../common/safe-http.util';
 import { GlobalFinanceService } from '../finance-ops/global-finance.service';
 import { JobLockService } from './job-lock.service';
 
@@ -321,32 +322,37 @@ export class ScheduledJobsService implements OnModuleInit {
 
     let webhookDispatched = false;
     const webhookUrl = process.env.OPS_ALERT_WEBHOOK_URL?.trim();
-    if (webhookUrl && typeof fetch === 'function') {
+    if (webhookUrl) {
       try {
-        const res = await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: `${title}\n${content}`,
-            msg_type: 'text',
-            content: { text: `${title}\n${content}` },
-            severity: 'CRITICAL',
-            event: 'STORAGE_SNAPSHOT_GAP',
-            title,
-            missingDays: gap.missingDays,
-            lookbackDays,
-            checkedAt: new Date().toISOString(),
-          }),
-          signal: AbortSignal.timeout(5000),
-        });
+        const res = await safeExternalFetch(
+          webhookUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: `${title}\n${content}`,
+              msg_type: 'text',
+              content: { text: `${title}\n${content}` },
+              severity: 'CRITICAL',
+              event: 'STORAGE_SNAPSHOT_GAP',
+              title,
+              missingDays: gap.missingDays,
+              lookbackDays,
+              checkedAt: new Date().toISOString(),
+            }),
+          },
+          { allowHttp: false, timeoutMs: 5000 },
+        );
         webhookDispatched = res.ok;
         if (!res.ok) {
           this.logger.warn(`OPS_ALERT_WEBHOOK_URL returned HTTP ${res.status}`);
         }
       } catch (err) {
-        this.logger.warn(
-          `OPS_ALERT_WEBHOOK_URL dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`OPS_ALERT_WEBHOOK_URL dispatch failed: ${msg}`);
+        if (err instanceof BadRequestException && /SSRF_(?:BLOCKED|REDIRECT_BLOCKED)/.test(msg)) {
+          throw err;
+        }
       }
     }
 

@@ -4,7 +4,7 @@
  * for Cherry WMS.
  *
  * Parses `wms-backend/src/common/state-machine.ts` directly as the single
- * source of truth so all 31 Z3-verified state machines can never drift from
+ * source of truth so all Z3-verified state machines can never drift from
  * runtime code.
  *
  * Usage:
@@ -225,7 +225,7 @@ export function generateStateMachinesMarkdown(sourceText) {
   out.push('<!-- Source of truth: wms-backend/src/common/state-machine.ts -->');
   out.push('<!-- Regenerate via: node scripts/gen-state-machines-doc.mjs -->');
   out.push('');
-  out.push('# Cherry WMS Architecture & 31 State Machines');
+  out.push(`# Cherry WMS Architecture & ${machines.length} State Machines`);
   out.push('');
   out.push(
     `Every workflow status transition in Cherry WMS is enforced at runtime by \`assertTransition()\` in [\`wms-backend/src/common/state-machine.ts\`](../../wms-backend/src/common/state-machine.ts) and mathematically proven free of dangling edges, unreachable states, and livelocks by Z3 SMT in [\`scripts/formal-verify-invariants.py\`](../../scripts/formal-verify-invariants.py).`,

@@ -16,6 +16,7 @@ node packages/print-agent/index.mjs
 # PRINT_AGENT_PORT=19100
 # PRINT_AGENT_TOKEN=your-workstation-secret
 # PRINT_AGENT_ALLOWED_ORIGINS=https://wms.example.com
+# PRINT_AGENT_ALLOWED_PORTS=9100-9109
 ```
 
 Then open **Print Logs & Printer Settings → Printer Settings** in Cherry WMS, select **Cherry Local Print Agent** (or **Auto**), and click **Test Connection**.

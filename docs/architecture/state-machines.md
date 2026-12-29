@@ -2,7 +2,7 @@
 <!-- Source of truth: wms-backend/src/common/state-machine.ts -->
 <!-- Regenerate via: node scripts/gen-state-machines-doc.mjs -->
 
-# Cherry WMS Architecture & 31 State Machines
+# Cherry WMS Architecture & 33 State Machines
 
 Every workflow status transition in Cherry WMS is enforced at runtime by `assertTransition()` in [`wms-backend/src/common/state-machine.ts`](../../wms-backend/src/common/state-machine.ts) and mathematically proven free of dangling edges, unreachable states, and livelocks by Z3 SMT in [`scripts/formal-verify-invariants.py`](../../scripts/formal-verify-invariants.py).
 

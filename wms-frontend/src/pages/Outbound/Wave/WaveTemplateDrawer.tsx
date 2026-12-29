@@ -110,7 +110,7 @@ const WaveTemplateDrawer: React.FC<Props> = ({ open, onClose, warehouses, onWave
     setSaving(true);
     try {
       if (editing) {
-        await request.put(`/waves/templates/${editing.id}`, vals);
+        await request.patch(`/waves/templates/${editing.id}`, vals);
         message.success(tr('Wave template updated', '自动组波模板已更新'));
       } else {
         await request.post('/waves/templates', vals);
@@ -127,7 +127,7 @@ const WaveTemplateDrawer: React.FC<Props> = ({ open, onClose, warehouses, onWave
 
   const handleToggleActive = async (row: WaveTemplateRow, checked: boolean) => {
     try {
-      await request.put(`/waves/templates/${row.id}`, { isActive: checked });
+      await request.patch(`/waves/templates/${row.id}`, { isActive: checked });
       setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, isActive: checked } : r)));
     } catch {
       // handled by interceptor

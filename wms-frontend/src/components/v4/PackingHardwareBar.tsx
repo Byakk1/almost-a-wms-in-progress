@@ -12,7 +12,6 @@ import request from '../../utils/request';
 import { message } from '../../utils/feedback';
 import { useI18n } from '../../i18n';
 import {
-  isWebSerialSupported,
   WebSerialScaleSession,
   type ScaleReading,
 } from '../../utils/webSerialScale';
@@ -65,10 +64,7 @@ const PackingHardwareBar = React.forwardRef<PackingHardwareBarHandle, PackingHar
     onTareResetRef.current = onTareReset;
     onScaleLockChangeRef.current = onScaleLockChange;
 
-    const showSimControls =
-      !isWebSerialSupported() ||
-      import.meta.env.DEV ||
-      (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('sim') === '1');
+    const showSimControls = import.meta.env.DEV;
 
     // WebRTC Camera state
     const videoRef = useRef<HTMLVideoElement | null>(null);

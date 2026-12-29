@@ -26,6 +26,7 @@ const Login: React.FC = () => {
   const setRefreshToken = useAuthStore((state) => state.setRefreshToken);
   const setUserInfo = useAuthStore((state) => state.setUserInfo);
   const setWarehouseId = useAuthStore((state) => state.setWarehouseId);
+  const setMustChangePassword = useAuthStore((state) => state.setMustChangePassword);
   const themeMode = useUiStore((state) => state.themeMode);
   const setThemeMode = useUiStore((state) => state.setThemeMode);
   const { locale, toggleLocale, tr } = useI18n();
@@ -62,8 +63,10 @@ const Login: React.FC = () => {
         id: payload.user?.id ?? '',
         name: payload.user?.name ?? values.username,
         role: nextRole,
+        email: payload.user?.email ?? email,
       });
       setWarehouseId(payload.user?.warehouseId ?? null);
+      setMustChangePassword(Boolean(payload.user?.mustChangePassword));
 
       const defaultHome =
         nextRole === 'CUSTOMER'

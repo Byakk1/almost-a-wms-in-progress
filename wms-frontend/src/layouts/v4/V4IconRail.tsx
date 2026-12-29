@@ -1,4 +1,6 @@
 import React, { useMemo } from 'react';
+import { Dropdown, type MenuProps } from 'antd';
+import { KeyOutlined, LogoutOutlined } from '@ant-design/icons';
 import type { RouteConfig } from '../../router/routes';
 import logoSVG from '../../assets/logo.svg';
 import { useI18n } from '../../i18n';
@@ -13,6 +15,8 @@ export interface V4IconRailProps {
   readonly userName: string;
   readonly onToggleSidebar: () => void;
   readonly onSelectDomain: (domain: RouteConfig) => void;
+  readonly onOpenChangePassword: () => void;
+  readonly onLogout: () => void;
 }
 
 const RAIL_GROUP_ORDER = ['core', 'ops', 'flow', 'sys'] as const;
@@ -26,6 +30,8 @@ export const V4IconRail: React.FC<V4IconRailProps> = ({
   userName,
   onToggleSidebar,
   onSelectDomain,
+  onOpenChangePassword,
+  onLogout,
 }) => {
   const { railLabel, railGroupLabel, routeLabel, tr } = useI18n();
   const branding = useBranding();
@@ -46,6 +52,23 @@ export const V4IconRail: React.FC<V4IconRailProps> = ({
     }
     return groups;
   }, [domains]);
+
+  const profileMenuItems: MenuProps['items'] = [
+    {
+      key: 'change-password',
+      icon: <KeyOutlined />,
+      label: tr('Change Password', '修改密码'),
+      onClick: onOpenChangePassword,
+    },
+    { type: 'divider' },
+    {
+      key: 'logout',
+      icon: <LogoutOutlined />,
+      danger: true,
+      label: tr('Sign Out', '退出登录'),
+      onClick: onLogout,
+    },
+  ];
 
   return (
     <aside
@@ -146,29 +169,37 @@ export const V4IconRail: React.FC<V4IconRailProps> = ({
         ))}
       </nav>
 
-      {/* Bottom Operator Avatar */}
+      {/* Bottom Operator Avatar with Profile Dropdown */}
       <div className="flex flex-col items-center gap-1 pt-2 border-t border-v4-border w-full shrink-0">
-        <div
-          title={userName}
-          className="relative flex h-9 w-9 items-center justify-center rounded-full text-[12px] font-bold"
-          style={{
-            backgroundColor: 'var(--primary-tint)',
-            color: 'var(--primary)',
-          }}
-        >
-          {initials}
-          <span
-            aria-hidden="true"
-            className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full"
-            style={{
-              backgroundColor: 'var(--status-green)',
-              border: '2px solid var(--bg-card)',
-            }}
-          />
-        </div>
-        <span className="max-w-[66px] truncate text-[10px] font-medium text-v4-muted">
-          {userName || 'Admin'}
-        </span>
+        <Dropdown menu={{ items: profileMenuItems }} trigger={['click']} placement="topRight">
+          <button
+            type="button"
+            title={userName}
+            aria-label={tr('Account Menu', '账号菜单')}
+            className="flex flex-col items-center gap-1 rounded-xl border-0 bg-transparent px-1 py-0.5 hover:bg-v4-primary-tint transition-colors cursor-pointer"
+          >
+            <div
+              className="relative flex h-9 w-9 items-center justify-center rounded-full text-[12px] font-bold"
+              style={{
+                backgroundColor: 'var(--primary-tint)',
+                color: 'var(--primary)',
+              }}
+            >
+              {initials}
+              <span
+                aria-hidden="true"
+                className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full"
+                style={{
+                  backgroundColor: 'var(--status-green)',
+                  border: '2px solid var(--bg-card)',
+                }}
+              />
+            </div>
+            <span className="max-w-[66px] truncate text-[10px] font-medium text-v4-muted">
+              {userName || 'Admin'}
+            </span>
+          </button>
+        </Dropdown>
       </div>
     </aside>
   );

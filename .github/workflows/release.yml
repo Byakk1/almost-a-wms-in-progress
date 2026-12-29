@@ -64,15 +64,68 @@ jobs:
           npm test
           npm run build
 
-      - name: Frontend Typecheck & Build
+      - name: Verify Connector SDK Backend Mirror Sync
+        run: node packages/connector-sdk/scripts/sync-to-backend.mjs --check
+
+      - name: Local Print Agent Tests
+        working-directory: packages/print-agent
+        run: npm test
+
+      - name: Frontend Lint, Tests, Typecheck & Build
         working-directory: wms-frontend
         run: |
           npm ci
+          npm run lint
+          npm test
           npm run build
+
+  pg-integration:
+    name: Real PostgreSQL Integration & Concurrency Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: cherry_wms_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wms-backend/package-lock.json
+      - name: Install Backend Dependencies
+        working-directory: wms-backend
+        run: npm ci
+      - name: Prisma Generate
+        working-directory: wms-backend
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+        run: npx prisma generate
+      - name: Bootstrap Clean PostgreSQL & Verify SQL Parity
+        env:
+          DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+        run: node scripts/bootstrap-clean-db.mjs
+      - name: Run Real PG Concurrency & Finance Integration Suite
+        working-directory: wms-backend
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+          DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/cherry_wms_test
+          ALLOW_SAME_TEST_DB: "1"
+        run: npm run test:integration
 
   build-by-arch:
     name: Native Build (${{ matrix.name }} · ${{ matrix.arch }})
-    needs: [verify-release-gates]
+    needs: [verify-release-gates, pg-integration]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

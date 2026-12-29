@@ -3,7 +3,9 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import net from 'node:net';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
-const MAX_BINARY_BYTES = 8 * 1024 * 1024;
+export const MAX_JSON_BYTES = 5 * 1024 * 1024;
+export const MAX_BINARY_BYTES = 8 * 1024 * 1024;
+const MAX_ERROR_SNIPPET_BYTES = 4 * 1024;
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
@@ -194,11 +196,100 @@ export async function assertSafeDnsResolution(hostname: string): Promise<void> {
   }
 }
 
+export async function readResponseBufferWithLimit(
+  res: Response,
+  maxBytes: number,
+  label = 'response',
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.('Response Content-Length exceeds byte limit').catch(() => undefined);
+      throw new Error(`Connector ${label} payload exceeds ${maxBytes} bytes limit (Content-Length: ${declared})`);
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel('Response stream exceeds byte limit').catch(() => undefined);
+          throw new Error(`Connector ${label} payload exceeds ${maxBytes} bytes limit`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Connector ${label} payload exceeds ${maxBytes} bytes limit`);
+    }
+    return buf;
+  }
+
+  if (typeof res.text === 'function') {
+    const buf = Buffer.from(await res.text(), 'utf8');
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Connector ${label} payload exceeds ${maxBytes} bytes limit`);
+    }
+    return buf;
+  }
+
+  return Buffer.alloc(0);
+}
+
+async function readBoundedErrorSnippet(res: Response, maxChars: number): Promise<string> {
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (totalBytes < MAX_ERROR_SNIPPET_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = MAX_ERROR_SNIPPET_BYTES - totalBytes;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        totalBytes += slice.byteLength;
+        if (totalBytes >= MAX_ERROR_SNIPPET_BYTES) {
+          await reader.cancel('Error snippet limit reached').catch(() => undefined);
+          break;
+        }
+      }
+    } catch {
+      // ignore stream read errors on error response
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8').slice(0, maxChars);
+  }
+  try {
+    return (await res.text()).slice(0, maxChars);
+  } catch {
+    return '';
+  }
+}
+
 export async function fetchJsonWithTimeout<T = any>(
   url: string,
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   allowedHostSuffixes?: string[],
+  maxBytes = MAX_JSON_BYTES,
 ): Promise<{ status: number; data: T; headers: Headers }> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
   if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
@@ -212,15 +303,17 @@ export async function fetchJsonWithTimeout<T = any>(
   if (res.status >= 300 && res.status < 400) {
     throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
   }
-  const text = await res.text();
+  if (!res.ok) {
+    const errText = await readBoundedErrorSnippet(res, 240);
+    throw new Error(`HTTP ${res.status} from ${safe.hostname}: ${errText}`);
+  }
+  const buf = await readResponseBufferWithLimit(res, maxBytes, 'JSON');
+  const text = buf.toString('utf8');
   let data: any = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     data = { raw: text };
-  }
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${safe.hostname}: ${text.slice(0, 240)}`);
   }
   return { status: res.status, data, headers: res.headers };
 }
@@ -230,6 +323,7 @@ export async function fetchBinaryWithTimeout(
   init: RequestInit = { method: 'GET' },
   timeoutMs = DEFAULT_TIMEOUT_MS,
   allowedHostSuffixes?: string[],
+  maxBytes = MAX_BINARY_BYTES,
 ): Promise<Buffer> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
   if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
@@ -244,14 +338,10 @@ export async function fetchBinaryWithTimeout(
     throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
   }
   if (!res.ok) {
-    const errText = (await res.text()).slice(0, 200);
+    const errText = await readBoundedErrorSnippet(res, 200);
     throw new Error(`HTTP ${res.status} binary download failed from ${safe.hostname}: ${errText}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.byteLength > MAX_BINARY_BYTES) {
-    throw new Error(`Connector binary payload exceeds ${MAX_BINARY_BYTES} bytes limit`);
-  }
-  return buf;
+  return readResponseBufferWithLimit(res, maxBytes, 'binary');
 }
 
 /**

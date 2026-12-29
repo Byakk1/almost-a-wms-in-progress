@@ -1,4 +1,6 @@
 import React from 'react';
+import { Dropdown, type MenuProps } from 'antd';
+import { KeyOutlined, LogoutOutlined } from '@ant-design/icons';
 import type { ThemeMode, WorkspaceMode } from '../../store/ui';
 import {
   IconChevronDown,
@@ -29,6 +31,9 @@ export interface V4TopBarProps {
   readonly onOpenSearch?: () => void;
   readonly onOpenExports?: () => void;
   readonly onOpenQuickModal: () => void;
+  readonly userName?: string;
+  readonly onOpenChangePassword?: () => void;
+  readonly onLogout?: () => void;
 }
 
 export const V4TopBar: React.FC<V4TopBarProps> = ({
@@ -44,9 +49,37 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
   onOpenSearch,
   onOpenExports,
   onOpenQuickModal,
+  userName,
+  onOpenChangePassword,
+  onLogout,
 }) => {
   const { locale, toggleLocale, tr } = useI18n();
   const hasWarehouseDropdown = Boolean(onSelectWarehouse && warehouses.length > 0);
+  const showCompactProfile = Boolean(userName && onOpenChangePassword && onLogout);
+  const profileInitials = (userName || 'AD')
+    .split(/\s+/)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+  const profileMenuItems: MenuProps['items'] = showCompactProfile
+    ? [
+        {
+          key: 'change-password',
+          icon: <KeyOutlined />,
+          label: tr('Change Password', '修改密码'),
+          onClick: onOpenChangePassword,
+        },
+        { type: 'divider' },
+        {
+          key: 'logout',
+          icon: <LogoutOutlined />,
+          danger: true,
+          label: tr('Sign Out', '退出登录'),
+          onClick: onLogout,
+        },
+      ]
+    : [];
 
   return (
     <header className="flex shrink-0 flex-wrap xl:flex-nowrap items-center justify-between gap-2 px-1 min-h-[40px]">
@@ -205,6 +238,28 @@ export const V4TopBar: React.FC<V4TopBarProps> = ({
           <IconPlus />
           <span>{tr('Quick Order', '快捷作业')}</span>
         </button>
+
+        {showCompactProfile && (
+          <Dropdown menu={{ items: profileMenuItems }} trigger={['click']} placement="bottomRight">
+            <button
+              type="button"
+              title={userName}
+              aria-label={tr('Account Menu', '账号菜单')}
+              className="inline-flex h-[36px] items-center gap-2 rounded-full border border-[var(--card-border)] bg-v4-card px-2.5 text-[11.5px] font-semibold text-v4-ink shadow-[var(--card-shadow)] hover:text-v4-primary transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span
+                className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[10.5px] font-bold"
+                style={{
+                  backgroundColor: 'var(--primary-tint)',
+                  color: 'var(--primary)',
+                }}
+              >
+                {profileInitials}
+              </span>
+              <span className="hidden sm:inline max-w-[96px] truncate">{userName}</span>
+            </button>
+          </Dropdown>
+        )}
       </div>
     </header>
   );

@@ -23,8 +23,10 @@ services:
       OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
       SLOW_REQUEST_MS: ${SLOW_REQUEST_MS:-500}
       EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
     volumes:
       - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
     expose:
       - "3001"
     healthcheck:
@@ -56,8 +58,10 @@ services:
       SNAPSHOT_JOB: ${SNAPSHOT_JOB:-on}
       OPS_ALERT_WEBHOOK_URL: ${OPS_ALERT_WEBHOOK_URL:-}
       EXPORT_STORAGE_DIR: /app/data/exports
+      EVIDENCE_STORAGE_DIR: /app/data/evidence
     volumes:
       - export_data:/app/data/exports
+      - evidence_data:/app/data/evidence
     healthcheck:
       test:
         [
@@ -100,16 +104,81 @@ services:
       - /bin/sh
       - -c
       - |
+        set -eu
+        urldecode() {
+          case "$$1" in
+            *%*)
+              _s="$$1"; _out=""
+              while [ -n "$$_s" ]; do
+                case "$$_s" in
+                  %[0-9A-Fa-f][0-9A-Fa-f]*)
+                    _hex="$${_s#?}"; _hex="$${_hex%"$${_hex#??}"}"
+                    _out="$${_out}$$(printf "\\$$(printf '%03o' "0x$$_hex")")"
+                    _s="$${_s#???}"
+                    ;;
+                  *)
+                    _c="$${_s%"$${_s#?}"}"
+                    _out="$${_out}$${_c}"
+                    _s="$${_s#?}"
+                    ;;
+                esac
+              done
+              printf '%s' "$$_out"
+              ;;
+            *) printf '%s' "$$1" ;;
+          esac
+        }
+        if [ -z "$${PGHOST:-}" ] && [ -n "$${DATABASE_URL:-}" ]; then
+          _rest="$${DATABASE_URL#*://}"
+          _userinfo=""
+          case "$$_rest" in
+            *@*) _userinfo="$${_rest%%@*}"; _hostpath="$${_rest#*@}" ;;
+            *)   _hostpath="$$_rest" ;;
+          esac
+          if [ -n "$$_userinfo" ]; then
+            case "$$_userinfo" in
+              *:*)
+                PGUSER="$$(urldecode "$${_userinfo%%:*}")"
+                PGPASSWORD="$$(urldecode "$${_userinfo#*:}")"
+                export PGUSER PGPASSWORD
+                ;;
+              *)
+                PGUSER="$$(urldecode "$$_userinfo")"
+                export PGUSER
+                ;;
+            esac
+          fi
+          _hostport="$${_hostpath%%/*}"
+          _dbquery="$${_hostpath#*/}"
+          case "$$_hostport" in
+            *:*) export PGHOST="$${_hostport%%:*}"; export PGPORT="$${_hostport#*:}" ;;
+            *)   export PGHOST="$$_hostport" ;;
+          esac
+          _db="$$(urldecode "$${_dbquery%%\?*}")"
+          [ -n "$$_db" ] && export PGDATABASE="$$_db"
+          case "$$_dbquery" in
+            *sslmode=*)
+              _sm="$${_dbquery#*sslmode=}"
+              export PGSSLMODE="$${_sm%%&*}"
+              ;;
+          esac
+          unset _rest _userinfo _hostpath _hostport _dbquery _db _sm
+        fi
         while true; do
           TS=$$(date -u +%Y%m%d-%H%M%S)
           OUT="/backups/wms-$${TS}.dump"
           echo "[db-backup] Starting pg_dump -> $${OUT}"
-          if pg_dump --format=custom --compress=6 "$$DATABASE_URL" -f "$${OUT}"; then
-            sha256sum "$${OUT}" > "$${OUT}.sha256"
-            find /backups -name "wms-*.dump*" -mtime +"$${BACKUP_RETENTION_DAYS:-30}" -delete || true
-            echo "[db-backup] OK $${OUT}"
+          if pg_dump --format=custom --compress=6 --no-owner --no-privileges -f "$${OUT}"; then
+            if pg_restore --list "$${OUT}" | grep -Eq 'TABLE DATA public ("User"|User)([[:space:]]|$$)'; then
+              (cd /backups && sha256sum "$$(basename "$${OUT}")" > "$$(basename "$${OUT}").sha256")
+              find /backups -name "wms-*.dump*" -mtime +"$${BACKUP_RETENTION_DAYS:-30}" -delete || true
+              echo "[db-backup] OK $${OUT}"
+            else
+              echo "[db-backup] FAILED TOC check $${OUT}" >&2
+              rm -f "$${OUT}"
+            fi
           else
-            echo "[db-backup] FAILED $${OUT}" >&2
+            echo "[db-backup] FAILED pg_dump $${OUT}" >&2
             rm -f "$${OUT}"
           fi
           sleep "$${BACKUP_INTERVAL_SEC:-86400}"
@@ -117,4 +186,5 @@ services:
 
 volumes:
   export_data:
+  evidence_data:
   db_backups:

@@ -2,6 +2,11 @@ import axios from 'axios';
 import { message } from './feedback';
 import { useAuthStore } from '../store/auth';
 import { useUiStore } from '../store/ui';
+import { clearCurrentUserPdaCache } from '../pages/PDA/pdaOfflineDb';
+
+function tr(en: string, zh: string): string {
+  return useUiStore.getState().locale === 'en' ? en : zh;
+}
 
 const baseURL = import.meta.env.VITE_API_URL || '/api/v1';
 
@@ -45,8 +50,12 @@ function syncProfileOnForbidden() {
         id: me.id,
         name: me.name ?? store.userInfo?.name ?? '',
         role: me.role ?? store.userInfo?.role ?? 'OPERATOR',
+        email: me.email ?? store.userInfo?.email,
       });
       store.setWarehouseId(me.warehouseId ?? null);
+      if (me.mustChangePassword !== undefined) {
+        store.setMustChangePassword(Boolean(me.mustChangePassword));
+      }
     })
     .catch(() => {
       // Ignore transient/401 errors here; main interceptor handles expiry.
@@ -57,11 +66,13 @@ function syncProfileOnForbidden() {
 }
 
 function redirectToLoginOnce() {
-  useAuthStore.getState().logout();
+  const authState = useAuthStore.getState();
+  void clearCurrentUserPdaCache(authState.userInfo?.id, authState.warehouseId);
+  authState.logout();
   const now = Date.now();
   if (now - lastExpiredToastAt > 2000) {
     lastExpiredToastAt = now;
-    message.error('登录状态已过期，请重新登录');
+    message.error(tr('Session expired, please sign in again.', '登录状态已过期，请重新登录'));
   }
   if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
     window.location.assign('/login');
@@ -88,8 +99,12 @@ async function tryRefreshAccessToken(): Promise<string | null> {
             id: payload.user.id ?? '',
             name: payload.user.name ?? '',
             role: payload.user.role ?? 'OPERATOR',
+            email: payload.user.email ?? store.userInfo?.email,
           });
           store.setWarehouseId(payload.user.warehouseId ?? null);
+          if (payload.user.mustChangePassword !== undefined) {
+            store.setMustChangePassword(Boolean(payload.user.mustChangePassword));
+          }
         }
         return payload.accessToken as string;
       })
@@ -167,6 +182,16 @@ export const serverMessage = (error: any): string | undefined => {
 /** 409: the record changed after this screen loaded it. Close the modal and reload. */
 export const isStaleError = (error: any): boolean => error?.response?.status === 409;
 
+/** 403 PASSWORD_CHANGE_REQUIRED: backend blocks normal APIs until user rotates password. */
+export const isPasswordChangeRequiredError = (error: any): boolean => {
+  if (error?.response?.status !== 403) return false;
+  const data = error?.response?.data;
+  return (
+    data?.code === 'PASSWORD_CHANGE_REQUIRED' ||
+    data?.error?.code === 'PASSWORD_CHANGE_REQUIRED'
+  );
+};
+
 // Response Interceptor
 request.interceptors.response.use(
   (response) => {
@@ -188,7 +213,8 @@ request.interceptors.response.use(
       const isAuthEndpoint =
         reqUrl.includes('/auth/login') ||
         reqUrl.includes('/auth/refresh') ||
-        reqUrl.includes('/auth/logout');
+        reqUrl.includes('/auth/logout') ||
+        reqUrl.includes('/auth/change-password');
 
       if (error.response.status === 401 && !isAuthEndpoint && originalConfig && !originalConfig._retry) {
         originalConfig._retry = true;
@@ -199,6 +225,11 @@ request.interceptors.response.use(
           return request(originalConfig);
         }
         redirectToLoginOnce();
+        return Promise.reject(error);
+      }
+
+      if (isPasswordChangeRequiredError(error)) {
+        useAuthStore.getState().setMustChangePassword(true);
         return Promise.reject(error);
       }
 

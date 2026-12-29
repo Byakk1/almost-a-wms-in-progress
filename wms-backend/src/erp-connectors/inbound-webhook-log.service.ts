@@ -1,6 +1,10 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { assertWarehouseAccess, scopedWarehouseId } from '../common/warehouse-scope';
+import {
+  assertWarehouseAccess,
+  NO_WAREHOUSE_SENTINEL,
+  scopedWarehouseId,
+} from '../common/warehouse-scope';
 
 export type InboundWebhookProvider =
   | 'SHOPIFY'
@@ -108,6 +112,9 @@ export class InboundWebhookLogService {
     const page = Math.max(1, Number(query?.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query?.pageSize) || 50));
     const whScope = scopedWarehouseId();
+    if (whScope === NO_WAREHOUSE_SENTINEL) {
+      return { data: [], pagination: { page, pageSize, total: 0 } };
+    }
     const where: Record<string, unknown> = {
       ...(whScope ? { warehouseId: whScope } : query?.warehouseId ? { warehouseId: query.warehouseId } : {}),
       ...(query?.provider ? { provider: query.provider.trim().toUpperCase() } : {}),
@@ -132,9 +139,7 @@ export class InboundWebhookLogService {
     if (!this.hasTable()) throw new NotFoundException('InboundWebhookLog 不可用');
     const row = await this.prisma.inboundWebhookLog.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('入站 Webhook 日志不存在');
-    if (row.warehouseId) {
-      assertWarehouseAccess(row.warehouseId);
-    }
+    assertWarehouseAccess(row.warehouseId);
     return row;
   }
 }

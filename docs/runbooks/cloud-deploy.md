@@ -119,6 +119,6 @@ bash deploy/deploy.sh down
 ## 5. 上线后待办备忘（按需后续开启）
 
 1. **每日数据库备份（高优先级）**：托管 PostgreSQL 若无托管 PITR，请使用内置备份容器（`docker compose -f docker-compose.prod.yml --profile backup up -d`）或按 [backup-and-restore.md](./backup-and-restore.md) 配置每日 `pg_dump` + 异地同步，并定期在空库执行恢复演练。
-2. **每日仓租快照与缺口告警**：默认 `SNAPSHOT_JOB=on`（由 Postgres `JobLock` 防重），每日 `00:05` 自动拍取日快照、`00:30` 自动执行 `storage.snapshot.audit` 7 天连续性巡检；一旦缺失将自动发布置顶站内告警公告，并推送至 `OPS_ALERT_WEBHOOK_URL`（如已配置）。
+2. **每日仓租快照与缺口告警**：代码与生产编排默认开启 `SNAPSHOT_JOB=on`（由 Postgres `JobLock` 分布式租约防重），每日 `00:05` 自动拍取日快照、`00:30` 自动执行 `storage.snapshot.audit` 7 天连续性巡检；一旦缺失将自动发布置顶站内告警公告，并推送至 `OPS_ALERT_WEBHOOK_URL`（如已配置）。仅当你改用宿主机外部 `cron` / Task Scheduler 运行 `take-storage-snapshot.ts` 时，才需设为 `SNAPSHOT_JOB=off`（详见 [backup-and-restore.md](./backup-and-restore.md)）。
 3. **多区域仓库结构化地址**：确保生产库中所有需要本土自动计税的仓库（如加拿大/澳新示例仓）均采用 `CC/REGION/City` 结构化地址前缀（例如 `CA/ON/Toronto`、`AU/VIC/Melbourne`）。
 4. **版本化 SQL 增量升级（Migration Ledger）**：升级已有生产库时，严禁手工翻查文件名！请先备份数据库，再运行 `node scripts/migrate-sql.mjs status --allow-prod` 检查待执行脚本，随后运行 `node scripts/migrate-sql.mjs up --allow-prod`（由 `_cherry_sql_migrations` 版本表自动追踪已执行的 SQL 与 SHA-256 校验和，确保零遗漏、零重复）；在干净测试库可直接运行 `node scripts/bootstrap-clean-db.mjs`（自动回放全部 `prisma/sql/*.sql`、登记迁移账本并执行 `check-schema-parity.ts` 零漂移校验）。

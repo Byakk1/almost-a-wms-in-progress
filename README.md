@@ -4,8 +4,8 @@
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Stack](https://img.shields.io/badge/Stack-NestJS%2011%20%7C%20React%2019%20%7C%20PostgreSQL%2016-122E8A.svg)](#architecture--api-documentation)
-[![Formal Verification](https://img.shields.io/badge/Z3%20SMT-10%2F10%20Invariants%20%7C%2031%20State%20Machines-E6397C.svg)](docs/architecture/state-machines.md)
-[![OpenAPI 3.0](https://img.shields.io/badge/OpenAPI%203.0-457%20Endpoints-16A34A.svg)](docs/api/openapi.yaml)
+[![Formal Verification](https://img.shields.io/badge/Z3%20SMT-12%2F12%20Invariants%20%7C%2033%20State%20Machines-E6397C.svg)](docs/architecture/state-machines.md)
+[![OpenAPI 3.0](https://img.shields.io/badge/OpenAPI%203.0-488%20Paths-16A34A.svg)](docs/api/openapi.yaml)
 
 Cherry WMS runs both **multi-shipper cross-border 3PL fulfillment centers** (dual `SELL`/`COST` rate cards, prepaid wallet holds, daily storage snapshots, carrier bill clawback, and real customer P&L) and **lean self-operated 1PL warehouses** (progressive module switches that hide billing/FBA complexity with zero data loss).
 
@@ -101,12 +101,12 @@ Open **`http://localhost:8080`** (Swagger UI at `http://127.0.0.1:3001/api/docs`
 
 ## Core Capabilities
 
-- **Immutable Multi-Warehouse Inventory Ledger**: Warehouse-scoped RBAC across 6 roles, scoped `(customerId, sku)` / `(warehouseId, code)` / `(customerId, productId, serialNo)` uniqueness, `FOR UPDATE` concurrent allocation guards, PostgreSQL `CHECK` constraints, append-only `InventoryTransaction` triggers, and **31 Z3-verified state machines**.
+- **Immutable Multi-Warehouse Inventory Ledger**: Warehouse-scoped RBAC across 6 roles, scoped `(customerId, sku)` / `(warehouseId, code)` / `(customerId, productId, serialNo)` uniqueness, `FOR UPDATE` concurrent allocation guards, PostgreSQL `CHECK` constraints, append-only `InventoryTransaction` triggers, and **33 Z3-verified state machines**.
 - **Full Fulfillment, Reverse Flow & VAS**: ASN receiving & discrepancies, directed putaway, empty pick-bin replenishment with atomic `frozenQty` reservation, scheduled timezone-aware wave templates, order interception (with best-effort carrier label void), RMA returns with damage photo evidence, FBA LPN pallets/cartons, and VAS work orders (relabel, kit, refurbish).
 - **Offline PWA PDA 2.0 & Zero-Client Hardware Workbench**: IndexedDB wave cache & `Idempotency-Key` FIFO outbox supporting **offline wave picking, dock receiving, and blind cycle counts** (hiding book qty); browser-native **WebSerial USB scales** (Toledo/Brecknell/Dymo/ASCII + anti-cheat weight lock) and **WebRTC camera** packing photo/10s WebM evidence capture into S3/local storage.
 - **Storefront, ERP & Carrier Connectivity**:
   - **Shopify & WooCommerce**: Bi-directional order persistence with cursor-safe incremental polling, HMAC-SHA256 inbound webhooks, 1:N bundle SKU explosion (`ChannelSkuMapping`), warehouse-isolated inventory push, and automatic fulfillment tracking push on ship.
-  - **OpenERP Gateway & Connector SDK**: Tenant-scoped `ck_cust_*` OpenAPI endpoints (`/api/v1/open/erp/*`, semi-managed platform labels) plus extensible `@cherry-wms/connector-sdk` (`packages/connector-sdk`).
+  - **OpenERP Gateway & Connector SDK**: Tenant-scoped `ck_cust_*` OpenAPI endpoints (`/api/v1/open/erp/*`, semi-managed platform labels) plus extensible `@cherry-wms/connector-sdk` (`packages/connector-sdk`) shipping 8 built-in adapters (**Channels:** Amazon SP-API, TikTok Shop, Temu, WooCommerce; **Carriers:** UniUni, GoFo, Australia Post, Royal Mail) — all 8 SDK adapters are currently **Sandbox-Verified / Experimental** (`liveCredentialVerified: false`; Shopify, Shippo, and EasyPost are native backend adapters in `wms-backend/src/`).
   - **Carriers**: Live **Shippo** & **EasyPost** adapters (AES-256-GCM encrypted tokens), **Multi-Account Auto Rate-Shopping** (hazmat/SLA filtering & margin ranking), BYOA freight exemption, **EasyPost signed tracking webhook** (replay window + deterministic dedup + terminal-state guard + `SHIPPED → SIGNED`), and **Multi-Node Zone Skipping Simulator**.
 - **Rate-Card-Driven 3PL Billing & Finance**: Dual `SELL`/`COST` rate cards, Metric & Imperial (`PER_LB`, `PER_OZ`, `PER_CUFT_DAY`) billing, prepaid wallet & strict pricing hold gates (`ON_HOLD_FUNDS`, `ON_HOLD_PRICING`), unpriced blocker & Finance-only waiver, daily storage snapshots with gap alerting, carrier CSV bill clawback reconciliation, **Customer Contribution P&L**, **LMS Lite** UPH/LPH leaderboard, and self-service **Customer Portal**.
 
@@ -116,8 +116,8 @@ Open **`http://localhost:8080`** (Swagger UI at `http://127.0.0.1:3001/api/docs`
 
 | Resource | Description |
 |---|---|
-| [Architecture & 31 State Machines](docs/architecture/state-machines.md) | Code-generated Order-Inventory-Billing Mermaid flowchart and all 31 Z3-verified `stateDiagram-v2` diagrams (CI drift-checked). |
-| [OpenAPI 3.0 Spec (JSON)](docs/api/openapi.json) / [YAML](docs/api/openapi.yaml) | Static OpenAPI 3.0 export covering all 457 live API endpoints (CI drift-checked). |
+| [Architecture & 33 State Machines](docs/architecture/state-machines.md) | Code-generated Order-Inventory-Billing Mermaid flowchart and all 33 Z3-verified `stateDiagram-v2` diagrams (CI drift-checked). |
+| [OpenAPI 3.0 Spec (JSON)](docs/api/openapi.json) / [YAML](docs/api/openapi.yaml) | Static OpenAPI 3.0 export covering all 488 live API paths (CI drift-checked). |
 | [NAS / Single-VPS Self-Hosting Guide](docs/runbooks/self-hosting-nas-vps.md) | 5-minute production setup, Caddy / Cloudflare Tunnel / Synology reverse proxy, and verified upgrade/rollback runbook. |
 | [Cloud Deployment Guide](docs/runbooks/cloud-deploy.md) | External managed PostgreSQL deployment using `docker-compose.prod.yml`. |
 | [Backup & Restore Runbook](docs/runbooks/backup-and-restore.md) | Logical `pg_dump` / `pg_restore`, TOC validation, and storage snapshot gap monitoring. |
@@ -164,13 +164,14 @@ cd wms-frontend && npm install && npm run dev
 Every push to `main` is verified in GitHub Actions (`.github/workflows/ci.yml`):
 
 ```bash
-node scripts/check-repo-policy.mjs                          # 25/25 architecture, RBAC, i18n & security guards
-node scripts/gen-state-machines-doc.mjs --check             # 31/31 state machine Mermaid doc sync guard
-python scripts/formal-verify-invariants.py                  # 10/10 Z3 SMT mathematical invariant proofs
-cd wms-backend && npm run docs:openapi:check                # 457-path OpenAPI 3.0 JSON/YAML sync guard
-cd wms-backend && npx tsc --noEmit && npm test              # 50 unit & regression suites + fast-check PBT
+node scripts/check-repo-policy.mjs                          # 28/28 architecture, RBAC, i18n & security guards
+node scripts/gen-state-machines-doc.mjs --check             # 33/33 state machine Mermaid doc sync guard
+python scripts/formal-verify-invariants.py                  # 12/12 Z3 SMT mathematical invariant proofs
+node packages/connector-sdk/scripts/sync-to-backend.mjs --check # Connector SDK <-> backend mirror SHA-256 sync guard
+cd wms-backend && npm run docs:openapi:check                # 488-path OpenAPI 3.0 JSON/YAML sync guard
+cd wms-backend && npx tsc --noEmit && npm test              # 59 unit & regression suites (368 tests) + fast-check PBT
 cd wms-backend && npm run test:integration                  # Real PostgreSQL concurrency & billing ledger suite
-cd wms-frontend && npm run build                            # Production React 19 + Vite 7 bundle check
+cd wms-frontend && npm run lint && npm test && npm run build # ESLint, Vitest & React 19 + Vite 7 bundle check
 ```
 
 ## Contributing & License

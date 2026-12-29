@@ -105,7 +105,7 @@ Configure `BACKUP_DIR` / `LOG_DIR` in your environment and point Task Scheduler 
 
 ## Storage daily snapshot monitoring
 
-In production, prefer an external scheduler (`SNAPSHOT_JOB=off`) over the in-process timer.
+In production, `SNAPSHOT_JOB` defaults to **`on`** in code (`scheduled-jobs.service.ts` runs daily snapshots & 7-day gap audits whenever `SNAPSHOT_JOB !== 'off'`) and across the production Compose files (`docker-compose.selfhost.yml`, `docker-compose.prod.yml`, `deploy/docker-compose.cloud.yml`). Multi-replica duplication is prevented automatically by PostgreSQL `JobLock` leases. Set `SNAPSHOT_JOB=off` **only** if you replace the built-in scheduler with an external OS cron / Task Scheduler running `take-storage-snapshot.ts` (as shown above).
 
 Exit codes from `npx ts-node scripts/take-storage-snapshot.ts --check-gaps --days=7`:
 - `0` — today's snapshot is recorded and no days are missing in the lookback window.
