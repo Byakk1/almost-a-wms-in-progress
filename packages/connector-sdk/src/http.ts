@@ -3,6 +3,8 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import type { Readable, Transform } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 export const MAX_JSON_BYTES = 5 * 1024 * 1024;
@@ -408,24 +410,87 @@ function toWebHeaders(rawHeaders: http.IncomingHttpHeaders): Headers {
   return headers;
 }
 
-function incomingMessageToWebStream(res: http.IncomingMessage): ReadableStream<Uint8Array> {
+type SupportedContentEncoding = 'gzip' | 'deflate' | 'br';
+
+function parseSupportedContentEncodings(
+  rawHeader: string | string[] | undefined,
+): SupportedContentEncoding[] | null {
+  if (rawHeader === undefined) return [];
+  const rawList = Array.isArray(rawHeader) ? rawHeader : [rawHeader];
+  const tokens: SupportedContentEncoding[] = [];
+  for (const part of rawList) {
+    for (const piece of part.split(',')) {
+      const token = piece.trim().toLowerCase();
+      if (!token || token === 'identity') continue;
+      if (token === 'gzip' || token === 'x-gzip') {
+        tokens.push('gzip');
+      } else if (token === 'deflate') {
+        tokens.push('deflate');
+      } else if (token === 'br') {
+        tokens.push('br');
+      } else {
+        // Unrecognized encoding token: do not alter stream or strip headers.
+        return null;
+      }
+    }
+  }
+  return tokens.reverse();
+}
+
+function buildDecompressedStream(
+  res: http.IncomingMessage,
+  encodings: readonly SupportedContentEncoding[],
+): { stream: Readable; allStreams: Readable[] } {
+  const transforms: Transform[] = encodings.map((enc) => {
+    if (enc === 'gzip') return createGunzip();
+    if (enc === 'deflate') return createInflate();
+    return createBrotliDecompress();
+  });
+
+  const allStreams: Readable[] = [res, ...transforms];
+  let current: Readable = res;
+  for (const next of transforms) {
+    const upstream = current;
+    upstream.on('error', (err) => {
+      if (!next.destroyed) {
+        next.destroy(err);
+      }
+    });
+    upstream.pipe(next);
+    current = next;
+  }
+
+  return { stream: current, allStreams };
+}
+
+function readableToWebStream(
+  stream: Readable,
+  onCleanup: () => void,
+): ReadableStream<Uint8Array> {
+  let closed = false;
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      res.on('data', (chunk: Buffer | string) => {
+      stream.on('data', (chunk: Buffer | string) => {
+        if (closed) return;
         const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
         controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-          res.pause();
+          stream.pause();
         }
       });
-      res.once('end', () => {
+      stream.once('end', () => {
+        if (closed) return;
+        closed = true;
         try {
           controller.close();
         } catch {
           // stream already closed or errored
         }
       });
-      res.once('error', (err) => {
+      stream.once('error', (err) => {
+        onCleanup();
+        if (closed) return;
+        closed = true;
         try {
           controller.error(err);
         } catch {
@@ -434,10 +499,13 @@ function incomingMessageToWebStream(res: http.IncomingMessage): ReadableStream<U
       });
     },
     pull() {
-      res.resume();
+      if (!closed) {
+        stream.resume();
+      }
     },
     cancel() {
-      res.destroy();
+      closed = true;
+      onCleanup();
     },
   });
 }
@@ -518,10 +586,16 @@ export async function requestWithPinnedIp(
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
+    const method = (init.method ?? 'GET').toUpperCase();
     const req = (isHttps ? https.request : http.request)(reqOptions, (res) => {
       const status = res.statusCode ?? 500;
       const webHeaders = toWebHeaders(res.headers);
-      if (NULL_BODY_STATUSES.has(status) || (status >= 300 && status < 400)) {
+      if (
+        method === 'HEAD' ||
+        NULL_BODY_STATUSES.has(status) ||
+        (status >= 100 && status < 200) ||
+        (status >= 300 && status < 400)
+      ) {
         res.resume();
         settleResolve(
           new Response(null, {
@@ -532,7 +606,31 @@ export async function requestWithPinnedIp(
         );
         return;
       }
-      const stream = incomingMessageToWebStream(res);
+
+      const encodings = parseSupportedContentEncodings(res.headers['content-encoding']);
+      let bodyStream: Readable = res;
+      let allStreams: Readable[] = [res];
+      if (encodings && encodings.length > 0) {
+        const decompressed = buildDecompressedStream(res, encodings);
+        bodyStream = decompressed.stream;
+        allStreams = decompressed.allStreams;
+        webHeaders.delete('content-encoding');
+        webHeaders.delete('content-length');
+      }
+
+      const cleanupAll = () => {
+        for (let i = allStreams.length - 1; i >= 0; i -= 1) {
+          const s = allStreams[i];
+          if (typeof s.destroy === 'function' && !s.destroyed) {
+            s.destroy();
+          }
+        }
+        if (typeof req.destroy === 'function' && !req.destroyed) {
+          req.destroy();
+        }
+      };
+
+      const stream = readableToWebStream(bodyStream, cleanupAll);
       settleResolve(
         new Response(stream, {
           status,
@@ -542,7 +640,7 @@ export async function requestWithPinnedIp(
       );
     });
 
-    req.once('error', settleReject);
+    req.on('error', settleReject);
 
     if (bodyBuf !== null) {
       req.end(bodyBuf);

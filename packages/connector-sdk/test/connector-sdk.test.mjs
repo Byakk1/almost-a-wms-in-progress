@@ -4,6 +4,7 @@ import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { EventEmitter } from 'node:events';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import {
   assertSafeExternalUrl,
   createDefaultConnectorRegistry,
@@ -434,6 +435,139 @@ test('fetchJsonWithTimeout pins validated DNS IP into https.request lookup & SNI
     assert.deepEqual(allResolved, [{ address: '93.184.216.34', family: 4 }]);
   } finally {
     https.request = origHttpsRequest;
+    if (prevSkipDns === undefined) delete process.env.CONNECTOR_SDK_SKIP_DNS;
+    else process.env.CONNECTOR_SDK_SKIP_DNS = prevSkipDns;
+  }
+});
+
+test('fetchJsonWithTimeout and fetchBinaryWithTimeout decompress gzip/br/stacked responses and abort gzip-bombs on decompressed byte limit', async () => {
+  const prevSkipDns = process.env.CONNECTOR_SDK_SKIP_DNS;
+  delete process.env.CONNECTOR_SDK_SKIP_DNS;
+
+  const gzipPayload = gzipSync(
+    Buffer.from(JSON.stringify({ ok: true, marketplace: 'amazon-sp-api', compressed: true }), 'utf8'),
+  );
+  const brPayload = brotliCompressSync(
+    Buffer.from(JSON.stringify({ ok: true, codec: 'br' }), 'utf8'),
+  );
+  const stackedPayload = gzipSync(
+    deflateSync(Buffer.from(JSON.stringify({ ok: true, stacked: true }), 'utf8')),
+  );
+  // ~350 bytes compressed, 256 KB decompressed -> triggers maxBytes=4096 even though wire Content-Length < 4096
+  const gzipBomb = gzipSync(Buffer.alloc(256 * 1024, 0x42));
+  assert.ok(gzipBomb.byteLength < 4096);
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/gzip-json') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(gzipPayload.byteLength),
+      });
+      res.end(gzipPayload);
+      return;
+    }
+    if (req.url === '/v1/br-json') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'br',
+        'Content-Length': String(brPayload.byteLength),
+      });
+      res.end(brPayload);
+      return;
+    }
+    if (req.url === '/v1/stacked-json') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'deflate, gzip',
+        'Content-Length': String(stackedPayload.byteLength),
+      });
+      res.end(stackedPayload);
+      return;
+    }
+    if (req.url === '/v1/gzip-bomb') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(gzipBomb.byteLength),
+      });
+      res.end(gzipBomb);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  // Route pinned https.request calls through the real local http test server while exercising real zlib decompression & cancel()
+  const origHttpsRequest = https.request;
+  https.request = (options, cb) =>
+    http.request(
+      {
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port,
+        path: options.path,
+        method: options.method,
+        headers: options.headers,
+        signal: options.signal,
+      },
+      cb,
+    );
+
+  const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+  try {
+    const gzRes = await fetchJsonWithTimeout(
+      'https://api.uniuni.com/v1/gzip-json',
+      { method: 'GET' },
+      5000,
+      ['uniuni.com'],
+      MAX_JSON_BYTES,
+      { dnsLookupFn: publicDns },
+    );
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers.get('content-encoding'), null);
+    assert.equal(gzRes.headers.get('content-length'), null);
+    assert.deepEqual(gzRes.data, { ok: true, marketplace: 'amazon-sp-api', compressed: true });
+
+    const brRes = await fetchJsonWithTimeout(
+      'https://api.uniuni.com/v1/br-json',
+      { method: 'GET' },
+      5000,
+      ['uniuni.com'],
+      MAX_JSON_BYTES,
+      { dnsLookupFn: publicDns },
+    );
+    assert.equal(brRes.headers.get('content-encoding'), null);
+    assert.deepEqual(brRes.data, { ok: true, codec: 'br' });
+
+    const stackedRes = await fetchJsonWithTimeout(
+      'https://api.uniuni.com/v1/stacked-json',
+      { method: 'GET' },
+      5000,
+      ['uniuni.com'],
+      MAX_JSON_BYTES,
+      { dnsLookupFn: publicDns },
+    );
+    assert.deepEqual(stackedRes.data, { ok: true, stacked: true });
+
+    await assert.rejects(
+      () =>
+        fetchBinaryWithTimeout(
+          'https://api.uniuni.com/v1/gzip-bomb',
+          { method: 'GET' },
+          5000,
+          ['uniuni.com'],
+          4096,
+          { dnsLookupFn: publicDns },
+        ),
+      /binary payload exceeds 4096 bytes limit/i,
+    );
+  } finally {
+    https.request = origHttpsRequest;
+    await new Promise((resolve) => server.close(resolve));
     if (prevSkipDns === undefined) delete process.env.CONNECTOR_SDK_SKIP_DNS;
     else process.env.CONNECTOR_SDK_SKIP_DNS = prevSkipDns;
   }

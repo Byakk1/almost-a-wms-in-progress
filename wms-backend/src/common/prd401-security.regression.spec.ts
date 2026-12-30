@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
@@ -245,6 +246,159 @@ describe('PRD-401 Zero-Trust Security Hardening Regression Suite', () => {
         expect(pinnedAll).toEqual([{ address: '93.184.216.34', family: 4 }]);
       } finally {
         httpsSpy.mockRestore();
+      }
+    });
+
+    it('decompresses gzip/br/stacked responses, strips encoding/length headers, and aborts gzip-bombs exceeding maxBytes', async () => {
+      const gzipJson = gzipSync(
+        Buffer.from(JSON.stringify({ ok: true, vendor: 'shopify', compressed: true }), 'utf8'),
+      );
+      const brotliJson = brotliCompressSync(
+        Buffer.from(JSON.stringify({ ok: true, codec: 'br' }), 'utf8'),
+      );
+      const stackedJson = gzipSync(
+        deflateSync(Buffer.from(JSON.stringify({ ok: true, stacked: true }), 'utf8')),
+      );
+      // ~350 bytes compressed, 256 KB decompressed -> exceeds maxBytes=4096 even though compressed Content-Length < 4096
+      const gzipBomb = gzipSync(Buffer.alloc(256 * 1024, 0x41));
+      expect(gzipBomb.byteLength).toBeLessThan(4096);
+
+      const server = http.createServer((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Encoding': 'gzip',
+            'Content-Length': String(gzipJson.byteLength),
+          });
+          res.end();
+          return;
+        }
+        if (req.url === '/gzip-json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Encoding': 'gzip',
+            'Content-Length': String(gzipJson.byteLength),
+          });
+          res.end(gzipJson);
+          return;
+        }
+        if (req.url === '/br-json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Encoding': 'br',
+            'Content-Length': String(brotliJson.byteLength),
+          });
+          res.end(brotliJson);
+          return;
+        }
+        if (req.url === '/stacked-json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Encoding': 'deflate, gzip',
+            'Content-Length': String(stackedJson.byteLength),
+          });
+          res.end(stackedJson);
+          return;
+        }
+        if (req.url === '/gzip-bomb') {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Encoding': 'gzip',
+            'Content-Length': String(gzipBomb.byteLength),
+          });
+          res.end(gzipBomb);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as { port: number };
+      const origHttpRequest = http.request.bind(http);
+      const httpSpy = jest.spyOn(http, 'request').mockImplementation(((
+        options: http.RequestOptions,
+        cb?: (res: http.IncomingMessage) => void,
+      ) => {
+        // Redirect the validated pinned socket target to our local test server while exercising real node:http + node:zlib
+        return origHttpRequest(
+          {
+            ...options,
+            lookup: (_host, opts, done) => {
+              if (typeof opts === 'function') {
+                (opts as (err: NodeJS.ErrnoException | null, addr: string, fam: number) => void)(
+                  null,
+                  '127.0.0.1',
+                  4,
+                );
+                return;
+              }
+              if (opts && typeof opts === 'object' && opts.all) {
+                (
+                  done as unknown as (
+                    err: NodeJS.ErrnoException | null,
+                    records: Array<{ address: string; family: number }>,
+                  ) => void
+                )(null, [{ address: '127.0.0.1', family: 4 }]);
+                return;
+              }
+              done(null, '127.0.0.1', 4);
+            },
+          },
+          cb,
+        );
+      }) as unknown as typeof http.request);
+
+      const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+      try {
+        // 1. safeExternalFetch decompresses Content-Encoding: gzip JSON & strips encoding/length headers
+        const gzResp = await safeExternalFetch(
+          `http://compressed.partner.example:${port}/gzip-json`,
+          { method: 'GET' },
+          { allowHttp: true, dnsLookupFn: publicDns },
+        );
+        expect(gzResp.status).toBe(200);
+        expect(gzResp.headers.get('content-encoding')).toBeNull();
+        expect(gzResp.headers.get('content-length')).toBeNull();
+        expect(await gzResp.json()).toEqual({ ok: true, vendor: 'shopify', compressed: true });
+
+        // 2. Brotli decompression
+        const brResp = await safeExternalFetch(
+          `http://compressed.partner.example:${port}/br-json`,
+          { method: 'GET' },
+          { allowHttp: true, dnsLookupFn: publicDns },
+        );
+        expect(brResp.headers.get('content-encoding')).toBeNull();
+        expect(await brResp.json()).toEqual({ ok: true, codec: 'br' });
+
+        // 3. Stacked encodings ("deflate, gzip" decoded in reverse order)
+        const stackedResp = await safeExternalFetch(
+          `http://compressed.partner.example:${port}/stacked-json`,
+          { method: 'GET' },
+          { allowHttp: true, dnsLookupFn: publicDns },
+        );
+        expect(await stackedResp.json()).toEqual({ ok: true, stacked: true });
+
+        // 4. HEAD request skips decompression and preserves headers
+        const headResp = await safeExternalFetch(
+          `http://compressed.partner.example:${port}/gzip-json`,
+          { method: 'HEAD' },
+          { allowHttp: true, dnsLookupFn: publicDns },
+        );
+        expect(headResp.status).toBe(200);
+        expect(headResp.headers.get('content-encoding')).toBe('gzip');
+
+        // 5. Gzip-bomb defense: compressed Content-Length < 4096, decompressed 256 KB -> rejected by safeDownloadBuffer
+        await expect(
+          safeDownloadBuffer(`http://compressed.partner.example:${port}/gzip-bomb`, {
+            allowHttp: true,
+            dnsLookupFn: publicDns,
+            maxBytes: 4096,
+          }),
+        ).rejects.toThrow(/EXTERNAL_ASSET_TOO_LARGE/);
+      } finally {
+        httpSpy.mockRestore();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     });
   });
