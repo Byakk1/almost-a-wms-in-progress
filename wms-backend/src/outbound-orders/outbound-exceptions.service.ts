@@ -1,19 +1,16 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { OutboundOrderStatus } from '@prisma/client';
 import { assertTransition, OUTBOUND_TRANSITIONS, statusLabel } from '../common/state-machine';
 import { StaleStateException } from '../common/stale-state.exception';
 import { OperationLogService } from '../common/operation-log.service';
 import { InventoryTransactionService } from '../common/inventory-transaction.service';
 import { dailyPrefix, isUniqueViolation, nextDocNo } from '../common/doc-no';
 import { assertWarehouseAccess, scopedWarehouseId } from '../common/warehouse-scope';
-import { releaseLocationIfEmpty } from '../common/location-status.util';
 import { releaseOrderAllocations } from '../common/return-to-stock.util';
 import { releaseOrderFundsHoldInTx } from '../common/wallet-hold.util';
 import { SerialsService } from '../serials/serials.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { ResolveExceptionDto } from './dto/resolve-exception.dto';
-import type { Actor } from '../users/users.service';
 
 const ORDER_CANCEL_ROLES = ['SUPER_ADMIN', 'WAREHOUSE_ADMIN'];
 

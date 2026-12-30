@@ -1,11 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
 import { computeChargeableWeight, kgToLb, kgToOz } from '../billing-charges/dim-weight';
-import { resolveSnapshotTimezone } from '../storage/storage-types';
 import {
   QTY_SCALED_UNITS,
-  round2,
-  round4,
   VOLUMETRIC_DIVISOR,
   WEIGHT_SCALED_UNITS,
   zonedMidnightToUtc,

@@ -377,9 +377,9 @@ export class CarrierReconciliationService {
             (src.carrierSurchargeCodes ? `（${src.carrierSurchargeCodes.trim()}）` : ''),
         );
       }
-      if (isNegativeMargin) {
+      if (isNegativeMargin && grossMargin !== null) {
         reasons.push(
-          `单票运费倒挂亏本：货主应收 ${customerBilledRevenue} < 承运商实扣 ${carrierTotalCost}（亏损 ${Math.abs(grossMargin!)} ${currency}）`,
+          `单票运费倒挂亏本：货主应收 ${customerBilledRevenue} < 承运商实扣 ${carrierTotalCost}（亏损 ${Math.abs(grossMargin)} ${currency}）`,
         );
       }
       if (isCarrierOverbill) {

@@ -39,7 +39,7 @@ export async function bootstrapWorker() {
   const healthPortRaw = process.env.WORKER_HEALTH_PORT?.trim();
   const healthPort = healthPortRaw ? Number(healthPortRaw) : 0;
   if (Number.isInteger(healthPort) && healthPort > 0 && healthPort <= 65535) {
-    healthServer = http.createServer(async (req, res) => {
+    const handleHealthRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
       const path = (req.url ?? '/').split('?')[0];
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -71,6 +71,15 @@ export async function bootstrapWorker() {
       }
       res.writeHead(404);
       res.end(JSON.stringify({ status: 'not_found' }));
+    };
+    healthServer = http.createServer((req, res) => {
+      void handleHealthRequest(req, res).catch((err) => {
+        logger.error(`Worker health probe error: ${err instanceof Error ? err.message : String(err)}`);
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end(JSON.stringify({ status: 'error' }));
+        }
+      });
     });
     await new Promise<void>((resolve, reject) => {
       healthServer!.once('error', reject);
@@ -85,7 +94,7 @@ export async function bootstrapWorker() {
     shuttingDown = true;
     logger.log(`Received ${signal}; draining Cherry WMS worker cleanly...`);
     if (healthServer) {
-      await new Promise<void>((resolve) => healthServer!.close(() => resolve()));
+      await new Promise<void>((resolve) => healthServer.close(() => resolve()));
     }
     await app.close();
     process.exit(0);
@@ -100,7 +109,6 @@ export async function bootstrapWorker() {
 
 if (require.main === module) {
   void bootstrapWorker().catch((err) => {
-    // eslint-disable-next-line no-console
     console.error('Worker bootstrap failed:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });

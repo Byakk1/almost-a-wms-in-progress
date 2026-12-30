@@ -34,7 +34,6 @@ import {
   RejectReasonDto,
   ReviewCreditAppDto,
   VerifyPaymentNoticeDto,
-  ZoneSchemeEntryDto,
 } from './dto/finance-ops.dto';
 
 type StaffReq = { user?: { sub?: string; role?: string } };
@@ -185,7 +184,7 @@ export class FinanceOpsController {
     @Body() dto: VerifyPaymentNoticeDto,
     @Req() req: StaffReq,
   ) {
-    return ok(await this.receivables.verifyPaymentNotice(id, dto, req.user?.sub));
+    return ok(await this.receivables.verifyPaymentNotice(id, dto, req.user?.sub, req.user?.role));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')
@@ -245,7 +244,7 @@ export class FinanceOpsController {
     @Body() dto: ReviewCreditAppDto,
     @Req() req: StaffReq,
   ) {
-    return ok(await this.receivables.approveCreditApplication(id, dto, req.user?.sub));
+    return ok(await this.receivables.approveCreditApplication(id, dto, req.user?.sub, req.user?.role));
   }
 
   @Roles('SUPER_ADMIN', 'FINANCE')

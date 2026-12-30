@@ -246,7 +246,7 @@ describe('v2.1.1 Security Hardening Regressions (F-03, F-06, F-10)', () => {
     const reflector = new Reflector();
     const rolesGuard = new RolesGuard(reflector);
 
-    function makeContext(handler: Function, role: string) {
+    function makeContext(handler: (...args: any[]) => unknown, role: string) {
       return {
         getHandler: () => handler,
         getClass: () => JobsController,

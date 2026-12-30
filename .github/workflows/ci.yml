@@ -66,6 +66,8 @@ jobs:
         run: npx prisma generate
       - name: TypeScript Check
         run: npx tsc --noEmit
+      - name: Backend ESLint Quality Gate (API-4)
+        run: npm run lint:ci
       - name: Verify Static OpenAPI 3.0 Spec Sync
         run: npm run docs:openapi:check
       - name: Install CJK Font for PDF Export Tests

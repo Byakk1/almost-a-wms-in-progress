@@ -56,13 +56,13 @@ export class ApiKeysService {
       throw new BadRequestException(`API Key 不支持角色 ${dto.role}`);
     }
 
-    let warehouseId: string | null = dto.warehouseId?.trim() || null;
+    const warehouseId: string | null = dto.warehouseId?.trim() || null;
     if (warehouseId) {
       const wh = await this.prisma.warehouse.findUnique({ where: { id: warehouseId } });
       if (!wh) throw new NotFoundException('仓库不存在');
     }
 
-    let customerId: string | null = dto.customerId?.trim() || null;
+    const customerId: string | null = dto.customerId?.trim() || null;
     if (dto.role === 'CUSTOMER') {
       if (!customerId) {
         throw new BadRequestException('签发 CUSTOMER 角色密钥时必须绑定 customerId（归属货主）');

@@ -596,7 +596,7 @@ describe('PRD-405 Live Cross-Border Channel & Regional Carrier Protocol Certific
       $transaction: jest.fn(async (fn) => fn(carrierPrisma)),
     };
     const carrierSvc = new CarriersService(
-      carrierPrisma as any,
+      carrierPrisma,
       { log: jest.fn() } as any,
       { enqueueEvent: shippoEnqueue } as any,
       {} as any,

@@ -60,6 +60,11 @@ export class CreditNotesService {
         include: { customer: { select: { id: true, code: true, name: true } } },
       });
       if (!bill) throw new NotFoundException('关联账单不存在');
+      if (bill.isProvisional) {
+        throw new BadRequestException(
+          `账单 ${bill.billNo} 仍处于暂估状态（isProvisional），请先完成账单定稿（finalize）后再开具贷项通知单`,
+        );
+      }
 
       const billAmount = round2(Number(bill.amount));
       const alreadyCredited = round2(Number((bill as any).creditedAmount ?? 0));
@@ -193,6 +198,11 @@ export class CreditNotesService {
       }
       const bill = await tx.customerBill.findUnique({ where: { id: cn.billId } });
       if (!bill) throw new NotFoundException('关联账单不存在');
+      if (bill.isProvisional) {
+        throw new BadRequestException(
+          `账单 ${bill.billNo} 仍处于暂估状态（isProvisional），禁止冲抵贷项通知单，请先完成账单定稿（finalize）`,
+        );
+      }
 
       const cnAmount = round2(Number(cn.amount));
       const billAmount = round2(Number(bill.amount));
@@ -414,6 +424,11 @@ export class CreditNotesService {
       let creditNoteId: string | null = null;
       let creditNoteNo: string | null = null;
       if (dto.outcome === 'RESOLVED_CREDITED') {
+        if (dispute.bill.isProvisional) {
+          throw new BadRequestException(
+            `账单 ${dispute.bill.billNo} 仍处于暂估状态（isProvisional），请先完成账单定稿（finalize）后再裁定生成贷项通知单`,
+          );
+        }
         if (dto.autoApproveCreditNote && effectiveRole !== 'SUPER_ADMIN') {
           throw new ForbiddenException(
             '职责分离（SoD）拦截：仅超级管理员允许在争议裁定时自动审批贷项通知单，请先生成草稿后由另一名财务复核',

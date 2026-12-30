@@ -18,7 +18,7 @@ export class ErpConnectorsController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'CUSTOMER_SERVICE')
   @Get('sdk/catalog')
-  async listSdkCatalog() {
+  listSdkCatalog() {
     return ok(this.svc.listSdkCatalog());
   }
 

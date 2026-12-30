@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
 import { ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
@@ -8,6 +11,9 @@ import {
   assertSafeExternalUrlWithDns,
   assertValidShopifyDomain,
   isPrivateIp,
+  isPrivateIpv4,
+  isPrivateIpv6,
+  requestWithPinnedIp,
   safeDownloadBuffer,
   safeExternalFetch,
 } from './safe-http.util';
@@ -102,6 +108,143 @@ describe('PRD-401 Zero-Trust Security Hardening Regression Suite', () => {
         ).rejects.toThrow(/EXTERNAL_ASSET_TOO_LARGE/);
       } finally {
         global.fetch = origFetch;
+      }
+    });
+
+    it('blocks NAT64, 6to4, SIIT, deprecated ::127.0.0.1, 198.18/15, Class E, and trailing-dot internal FQDNs', () => {
+      for (const ip of [
+        '0.0.0.1',
+        '192.0.0.1',
+        '192.0.2.1',
+        '198.18.0.1',
+        '198.19.255.254',
+        '198.51.100.1',
+        '203.0.113.1',
+        '240.0.0.1',
+        '255.255.255.255',
+      ]) {
+        expect(isPrivateIpv4(ip)).toBe(true);
+        expect(isPrivateIp(ip)).toBe(true);
+        expect(() => assertSafeExternalUrlSync(`https://${ip}/hook`)).toThrow(/SSRF_BLOCKED/);
+      }
+
+      for (const ip6 of [
+        '::127.0.0.1',
+        '::169.254.169.254',
+        '::ffff:0:127.0.0.1',
+        '::ffff:0:169.254.169.254',
+        '0000:0000:0000:0000:0000:ffff:a9fe:a9fe',
+        '64:ff9b::169.254.169.254',
+        '64:ff9b:1::1',
+        '2002:a9fe:a9fe::',
+        '2002:7f00:0001::',
+        '2001:0000::1',
+        '100::1',
+        '2001:db8::1',
+        'fec0::1',
+        'fe80::1',
+        'fc00::1',
+        'ff02::1',
+      ]) {
+        expect(isPrivateIpv6(ip6)).toBe(true);
+        expect(isPrivateIp(ip6)).toBe(true);
+        expect(() => assertSafeExternalUrlSync(`https://[${ip6}]/hook`)).toThrow(/SSRF_BLOCKED/);
+      }
+
+      expect(isPrivateIp('2606:4700:4700::1111')).toBe(false);
+      expect(isPrivateIp('::ffff:8.8.8.8')).toBe(false);
+      expect(isPrivateIp('::ffff:0:8.8.8.8')).toBe(false);
+
+      for (const fqdn of [
+        'localhost.',
+        'sub.localhost.',
+        'printer.local.',
+        'meta.internal.',
+        '1.0.0.127.in-addr.arpa.',
+        'postgres.',
+      ]) {
+        expect(() => assertSafeExternalUrlSync(`https://${fqdn}/admin`)).toThrow(/SSRF_BLOCKED/);
+      }
+    });
+
+    it('pins validated DNS IP at socket layer (requestWithPinnedIp loopback + safeExternalFetch single-lookup TLS SNI)', async () => {
+      // 1. Real loopback TCP proof: unresolvable .invalid domain connects directly to pinned 127.0.0.1
+      const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, host: req.headers.host }));
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address() as { port: number };
+      try {
+        const resp = await requestWithPinnedIp(
+          new URL(`http://backend-pin-proof.invalid:${addr.port}/ping`),
+          { method: 'GET' },
+          { address: '127.0.0.1', family: 4 },
+          5000,
+        );
+        expect(resp.status).toBe(200);
+        const body = (await resp.json()) as { ok: boolean; host: string };
+        expect(body).toEqual({ ok: true, host: `backend-pin-proof.invalid:${addr.port}` });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+
+      // 2. End-to-end safeExternalFetch proof: dnsLookupFn called strictly once & pinned into https.request lookup + SNI
+      let dnsCalls = 0;
+      let capturedOpts: https.RequestOptions | null = null;
+      const httpsSpy = jest.spyOn(https, 'request').mockImplementation(((
+        options: https.RequestOptions,
+        cb?: (res: http.IncomingMessage) => void,
+      ) => {
+        capturedOpts = options;
+        const req = new EventEmitter() as unknown as http.ClientRequest;
+        req.end = (() => {
+          const res = new EventEmitter() as unknown as http.IncomingMessage;
+          res.statusCode = 200;
+          res.statusMessage = 'OK';
+          res.headers = { 'content-type': 'application/json' };
+          res.pause = () => res;
+          res.resume = () => res;
+          res.destroy = () => res;
+          cb?.(res);
+          queueMicrotask(() => {
+            res.emit('data', Buffer.from(JSON.stringify({ verified: true }), 'utf8'));
+            res.emit('end');
+          });
+          return req;
+        }) as unknown as http.ClientRequest['end'];
+        return req;
+      }) as unknown as typeof https.request);
+
+      try {
+        const resp = await safeExternalFetch(
+          'https://hooks.partner.example./event',
+          { method: 'POST', body: JSON.stringify({ id: 1 }) },
+          {
+            allowedHostSuffixes: ['partner.example'],
+            dnsLookupFn: async () => {
+              dnsCalls += 1;
+              return dnsCalls === 1
+                ? [{ address: '93.184.216.34', family: 4 }]
+                : [{ address: '169.254.169.254', family: 4 }];
+            },
+          },
+        );
+        expect(resp.status).toBe(200);
+        expect(await resp.json()).toEqual({ verified: true });
+        expect(dnsCalls).toBe(1);
+        expect(capturedOpts).not.toBeNull();
+        expect((capturedOpts as unknown as https.RequestOptions).servername).toBe('hooks.partner.example');
+
+        const lookupFn = (capturedOpts as unknown as https.RequestOptions).lookup!;
+        const pinnedAll = await new Promise<unknown>((resolve, reject) => {
+          lookupFn('hooks.partner.example', { all: true }, (err, records) =>
+            err ? reject(err) : resolve(records),
+          );
+        });
+        expect(pinnedAll).toEqual([{ address: '93.184.216.34', family: 4 }]);
+      } finally {
+        httpsSpy.mockRestore();
       }
     });
   });
@@ -351,7 +494,7 @@ describe('PRD-401 Zero-Trust Security Hardening Regression Suite', () => {
 
       const auth = new AuthService(jwt, prisma, { log: jest.fn() } as any);
       const loginRes = await auth.login('ops@example.com', 'ValidPass123!');
-      const decoded = jwt.decode(loginRes.accessToken) as { exp: number; iat: number };
+      const decoded: { exp: number; iat: number } = jwt.decode(loginRes.accessToken);
       expect(decoded.exp - decoded.iat).toBe(15 * 60);
 
       // Rotate refresh token once

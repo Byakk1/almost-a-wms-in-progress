@@ -62,11 +62,13 @@ export class InventoryTransactionService {
   /**
    * Record multiple inventory changes in bulk (e.g. receiving multiple SKUs).
    */
-  async recordMany(items: CreateInventoryTxDto[], tx?: any) {
+  recordMany(items: CreateInventoryTxDto[], tx?: any) {
     const db = tx || this.prisma;
-    return db.inventoryTransaction.createMany({
-      data: items.map((item) => ({ ...item, ...resolveOperator(item) })),
-    });
+    return Promise.resolve(
+      db.inventoryTransaction.createMany({
+        data: items.map((item) => ({ ...item, ...resolveOperator(item) })),
+      }),
+    );
   }
 
   /**

@@ -1510,7 +1510,7 @@ export class ErpConnectorsService {
     const targetExternalEntries = [...byExternal.entries()].filter(([, rows]) =>
       changedProductIds === null
         ? true
-        : rows.some((r) => changedProductIds!.has(r.productId)),
+        : rows.some((r) => changedProductIds.has(r.productId)),
     );
     if (targetExternalEntries.length === 0) {
       return {
@@ -1847,7 +1847,7 @@ export class ErpConnectorsService {
       opts?.previewOnly !== undefined
         ? Boolean(opts.previewOnly)
         : opts?.persist !== undefined
-          ? !Boolean(opts.persist)
+          ? !opts.persist
           : !defaultPersist;
 
     try {

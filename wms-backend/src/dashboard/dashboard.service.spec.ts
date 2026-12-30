@@ -60,9 +60,18 @@ describe('DashboardService.trend() mode-aware topBreakdown (V4.6)', () => {
   });
 
   it('stats() returns pendingInbound/pendingPick/pendingPutaway and honors ?warehouseId= only for unscoped HQ roles', async () => {
-    const recCount = jest.fn(async (_args?: any) => 4);
-    const outCount = jest.fn(async (_args?: any) => 3);
-    const putCount = jest.fn(async (_args?: any) => 2);
+    const recCount = jest.fn(async (...args: any[]) => {
+      void args;
+      return 4;
+    });
+    const outCount = jest.fn(async (...args: any[]) => {
+      void args;
+      return 3;
+    });
+    const putCount = jest.fn(async (...args: any[]) => {
+      void args;
+      return 2;
+    });
     const prisma: any = {
       receivingOrder: {
         aggregate: jest.fn(async () => ({ _sum: { actualQuantity: 10 } })),

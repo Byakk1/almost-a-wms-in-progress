@@ -298,9 +298,10 @@ export async function writeTabularExport(params: {
   const writer = new StreamingXlsxWriter(params.targetFilePath);
   try {
     const sheet = writer.addSheet(params.sheetName, params.columns);
-    await params.produceRows(async (row) => {
+    await params.produceRows((row) => {
       sheet.writeRow(row);
       rowCount += 1;
+      return Promise.resolve();
     });
     sheet.commit();
     const sizeBytes = await writer.finish();

@@ -131,7 +131,7 @@ describe('ReceivablesService (Phase 4 unit)', () => {
         calls += 1;
         if (calls === 1) {
           latest = docNo;
-          throw { code: 'P2002' };
+          throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
         }
         return docNo;
       },
