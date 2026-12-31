@@ -266,10 +266,22 @@ describe('Billing Timezone, ManualCharge Tax & IdempotencyInterceptor Regression
 
       // Fire 2 overlapping concurrent requests while handler takes 30ms
       const slowHandler = jest.fn(() => of({ picked: true }).pipe(delay(30)));
+      const resInFlight = mkRes();
       const p1 = lastValueFrom(interceptor.intercept(makeCtx(req, mkRes()), { handle: slowHandler }));
-      const p2 = lastValueFrom(interceptor.intercept(makeCtx(req, mkRes()), { handle: slowHandler }));
+      const p2 = lastValueFrom(interceptor.intercept(makeCtx(req, resInFlight), { handle: slowHandler }));
 
-      await expect(p2).rejects.toThrow(ConflictException);
+      let caughtInFlight: unknown = null;
+      try {
+        await p2;
+      } catch (err) {
+        caughtInFlight = err;
+      }
+      expect(caughtInFlight).toBeInstanceOf(ConflictException);
+      expect((caughtInFlight as ConflictException).getResponse()).toEqual({
+        message: '相同 Idempotency-Key 的请求正在处理中，请稍后重试',
+        code: 'IDEMPOTENCY_IN_FLIGHT',
+      });
+      expect(resInFlight.setHeader).toHaveBeenCalledWith('Retry-After', '5');
       const firstResult = await p1;
       expect(firstResult).toEqual({ picked: true });
       expect(slowHandler).toHaveBeenCalledTimes(1);
@@ -295,6 +307,74 @@ describe('Billing Timezone, ManualCharge Tax & IdempotencyInterceptor Regression
       );
       expect(recovered).toEqual({ recovered: true });
       expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    });
+
+    it('emits IDEMPOTENCY_IN_FLIGHT + Retry-After: 5 on both acquireInFlightLock race paths (concurrent delete retry & expired reclaim contention)', async () => {
+      const p2002 = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+      const mkRes = () => ({ statusCode: 200, setHeader: jest.fn(), status: jest.fn() });
+      const req = {
+        method: 'POST',
+        originalUrl: '/api/v1/outbound-orders/ord-2/pick',
+        headers: { 'idempotency-key': 'pda-race-key-001' },
+        user: { sub: 'op-1' },
+        body: { sku: 'SKU-B', qty: 1 },
+      };
+
+      // Site 2: P2002 -> findUnique returns null (concurrent delete) -> retry create throws
+      const prismaConcurrentDelete: any = {
+        idempotencyRecord: {
+          create: jest.fn().mockRejectedValue(p2002),
+          findUnique: jest.fn().mockResolvedValue(null),
+        },
+      };
+      const resSite2 = mkRes();
+      let errSite2: unknown = null;
+      try {
+        await lastValueFrom(
+          new IdempotencyInterceptor(prismaConcurrentDelete).intercept(makeCtx(req, resSite2), {
+            handle: () => of({ ok: true }),
+          }),
+        );
+      } catch (err) {
+        errSite2 = err;
+      }
+      expect(errSite2).toBeInstanceOf(ConflictException);
+      expect((errSite2 as ConflictException).getResponse()).toEqual({
+        message: '相同 Idempotency-Key 的请求正在处理中，请稍后重试',
+        code: 'IDEMPOTENCY_IN_FLIGHT',
+      });
+      expect(resSite2.setHeader).toHaveBeenCalledWith('Retry-After', '5');
+
+      // Site 3: P2002 -> findUnique returns expired row -> updateMany loses reclaim race (count: 0)
+      const prismaReclaimRace: any = {
+        idempotencyRecord: {
+          create: jest.fn().mockRejectedValue(p2002),
+          findUnique: jest.fn().mockResolvedValue({
+            requestHash: 'old',
+            statusCode: 102,
+            responseBody: '__IN_FLIGHT__',
+            expiresAt: new Date(Date.now() - 10_000),
+          }),
+          updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        },
+      };
+      const resSite3 = mkRes();
+      let errSite3: unknown = null;
+      try {
+        await lastValueFrom(
+          new IdempotencyInterceptor(prismaReclaimRace).intercept(makeCtx(req, resSite3), {
+            handle: () => of({ ok: true }),
+          }),
+        );
+      } catch (err) {
+        errSite3 = err;
+      }
+      expect(errSite3).toBeInstanceOf(ConflictException);
+      expect((errSite3 as ConflictException).getResponse()).toEqual({
+        message: '相同 Idempotency-Key 的请求正在处理中，请稍后重试',
+        code: 'IDEMPOTENCY_IN_FLIGHT',
+      });
+      expect(resSite3.setHeader).toHaveBeenCalledWith('Retry-After', '5');
     });
   });
 

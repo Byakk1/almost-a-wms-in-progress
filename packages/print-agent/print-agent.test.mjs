@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import net from 'node:net';
 import {
   createPrintAgentServer,
   isAllowedLanIp,
   isAllowedLanPrinterHost,
   isAllowedTcpPort,
+  isLoopbackOrigin,
   isValidAgentToken,
   parseAllowedPorts,
   parseTcpEndpoint,
+  sendToOsSpooler,
+  validateOsPrinterName,
   WINDOWS_PDF_NOT_SUPPORTED_CODE,
 } from './index.mjs';
 
@@ -322,6 +326,273 @@ test('Windows OS spooler fails fast with HTTP 422 WINDOWS_PDF_NOT_SUPPORTED for 
       });
       assert.equal(zplRes.status, 200);
       assert.equal(spoolerCalled, true);
+    },
+  );
+});
+
+function rawHttpPost(baseUrl, pathName, headers, bodyChunks, { endImmediately = true } = {}) {
+  const u = new URL(pathName, baseUrl);
+  return new Promise((resolve, reject) => {
+    let gotResponse = false;
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname,
+        method: 'POST',
+        headers,
+      },
+      (res) => {
+        gotResponse = true;
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (!req.destroyed) req.destroy();
+          resolve({ status: res.statusCode, headers: res.headers, raw, json: JSON.parse(raw) });
+        });
+      },
+    );
+    req.on('error', (err) => {
+      if (gotResponse && (err.code === 'ECONNRESET' || err.code === 'EPIPE')) return;
+      reject(err);
+    });
+
+    let idx = 0;
+    const pump = () => {
+      if (req.destroyed || gotResponse) return;
+      if (idx >= bodyChunks.length) {
+        if (endImmediately && !req.destroyed) req.end();
+        return;
+      }
+      const ok = req.write(bodyChunks[idx]);
+      idx += 1;
+      if (ok) setImmediate(pump);
+      else req.once('drain', pump);
+    };
+    pump();
+  });
+}
+
+test('isLoopbackOrigin strictly matches loopback origins and non-loopback POST /print fails closed with 401 before body read', async () => {
+  assert.equal(isLoopbackOrigin('http://localhost:5173'), true);
+  assert.equal(isLoopbackOrigin('https://127.0.0.1:8443'), true);
+  assert.equal(isLoopbackOrigin('http://[::1]:5173'), true);
+  assert.equal(isLoopbackOrigin('http://192.168.1.50:8080'), false);
+  assert.equal(isLoopbackOrigin('https://wms.lan'), false);
+  assert.equal(isLoopbackOrigin('http://localhost.:5173'), false);
+  assert.equal(isLoopbackOrigin('ftp://localhost:21'), false);
+  assert.equal(isLoopbackOrigin(''), false);
+
+  const sent = [];
+  // Unset token: non-loopback LAN and .lan origins must fail closed with 401 BEFORE reading body
+  await withServer(
+    {
+      token: '',
+      sendRawTcp: async (host, port, buf) => {
+        sent.push({ host, port, bytes: buf.length });
+        return { bytesWritten: buf.length };
+      },
+    },
+    async (baseUrl) => {
+      for (const lanOrigin of ['http://192.168.1.50:8080', 'https://wms.lan']) {
+        // Malformed JSON body must still return 401 (proving auth ran BEFORE readJsonBody)
+        const malformedRes = await fetch(`${baseUrl}/print`, {
+          method: 'POST',
+          headers: { Origin: lanOrigin, 'Content-Type': 'application/json' },
+          body: '{not-valid-json',
+        });
+        assert.equal(malformedRes.status, 401, `${lanOrigin} malformed body must get 401`);
+        const malformedJson = await malformedRes.json();
+        assert.equal(malformedJson.ok, false);
+        assert.match(malformedJson.error, /PRINT_AGENT_TOKEN is required for non-loopback origins/);
+
+        // Oversized >10 MB body must also return 401 (NOT 413), proving auth ran BEFORE body read
+        const hugeRes = await rawHttpPost(
+          baseUrl,
+          '/print',
+          {
+            Origin: lanOrigin,
+            'Content-Type': 'application/json',
+            'Content-Length': String(11 * 1024 * 1024),
+          },
+          [Buffer.alloc(64 * 1024, 0x41)],
+          { endImmediately: false },
+        );
+        assert.equal(hugeRes.status, 401, `${lanOrigin} oversized body must get 401 before body read`);
+        assert.equal(hugeRes.json.ok, false);
+      }
+
+      // Loopback origin continues zero-config operation when PRINT_AGENT_TOKEN is unset
+      const loopbackRes = await fetch(`${baseUrl}/print`, {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format: 'ZPL', payload: '^XA^XZ', endpoint: '192.168.1.50:9100' }),
+      });
+      assert.equal(loopbackRes.status, 200);
+      assert.equal(sent.length, 1);
+    },
+  );
+
+  // Configured token: non-loopback origin succeeds with valid token and fails closed 401 before body read otherwise
+  await withServer(
+    {
+      token: 'lan-secret-token',
+      sendRawTcp: async (_host, _port, buf) => ({ bytesWritten: buf.length }),
+    },
+    async (baseUrl) => {
+      const okLan = await fetch(`${baseUrl}/print`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://192.168.1.50:8080',
+          'Content-Type': 'application/json',
+          'X-Print-Agent-Token': 'lan-secret-token',
+        },
+        body: JSON.stringify({ format: 'ZPL', payload: '^XA^XZ', endpoint: '192.168.1.50:9100' }),
+      });
+      assert.equal(okLan.status, 200);
+
+      for (const hdrs of [
+        { Origin: 'http://192.168.1.50:8080', 'Content-Type': 'application/json' },
+        { Origin: 'https://wms.lan', 'Content-Type': 'application/json', 'X-Print-Agent-Token': 'wrong-token' },
+      ]) {
+        // Malformed body must still receive 401 (not 400), proving token check precedes readJsonBody
+        const res = await fetch(`${baseUrl}/print`, {
+          method: 'POST',
+          headers: hdrs,
+          body: '{broken-json',
+        });
+        assert.equal(res.status, 401);
+        const json = await res.json();
+        assert.equal(json.ok, false);
+      }
+    },
+  );
+});
+
+test('sendToOsSpooler rejects UNC paths, slashes, leading hyphens, and control/NUL chars with 400 while preserving legitimate printer names', async () => {
+  const rejected = [
+    '',
+    '   ',
+    'a'.repeat(129),
+    '\\\\169.254.169.254\\share',
+    '//server/p',
+    'foo\\bar',
+    'foo/bar',
+    '-o',
+    '-dEvil',
+    'Zebra\x00Null',
+    'Zebra\nNewline',
+    'Zebra\rCR',
+    'Zebra\tTab',
+    'Zebra\x1bEsc',
+    'Zebra\x7fDel',
+  ];
+
+  for (const badName of rejected) {
+    assert.throws(
+      () => validateOsPrinterName(badName),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `validateOsPrinterName should reject ${JSON.stringify(badName)}`,
+    );
+    await assert.rejects(
+      () => sendToOsSpooler(badName, Buffer.from('^XA^XZ'), 'ZPL', 'linux', async () => ({})),
+      (err) => err instanceof Error && err.statusCode === 400,
+      `sendToOsSpooler should reject ${JSON.stringify(badName)} with statusCode 400`,
+    );
+  }
+
+  // Legitimate printer names with spaces, parentheses, Unicode/Chinese, and internal hyphens must pass
+  const execCalls = [];
+  const fakeExecFile = async (bin, args) => {
+    execCalls.push({ bin, args });
+    return { stdout: '', stderr: '' };
+  };
+  for (const goodName of ['Zebra ZD421 (Packing-1)', '佳博热敏打印机-2号', 'Brother QL-800']) {
+    assert.equal(validateOsPrinterName(goodName), goodName);
+    const res = await sendToOsSpooler(goodName, Buffer.from('^XA^XZ'), 'ZPL', 'linux', fakeExecFile);
+    assert.equal(res.bytesWritten, 6);
+  }
+  assert.equal(execCalls.length, 3);
+  assert.equal(execCalls[0].args[1], 'Zebra ZD421 (Packing-1)');
+  assert.equal(execCalls[1].args[1], '佳博热敏打印机-2号');
+  assert.equal(execCalls[2].args[1], 'Brother QL-800');
+
+  // Also verify HTTP POST /print rejects UNC/slash/flag printerName with HTTP 400
+  await withServer(
+    {
+      platform: 'win32',
+      sendToOsSpooler: async () => {
+        throw new Error('should never invoke spooler for invalid printerName');
+      },
+    },
+    async (baseUrl) => {
+      for (const badName of ['\\\\169.254.169.254\\share', '//server/p', 'foo\\bar', '-o']) {
+        const res = await fetch(`${baseUrl}/print`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ format: 'ZPL', payload: '^XA^XZ', printerName: badName }),
+        });
+        assert.equal(res.status, 400, `HTTP /print must return 400 for ${badName}`);
+        const json = await res.json();
+        assert.equal(json.ok, false);
+      }
+    },
+  );
+});
+
+test('Oversized >10 MB payload returns clean HTTP 413 JSON for both Content-Length and chunked streaming requests', async () => {
+  await withServer(
+    {
+      sendRawTcp: async (_host, _port, buf) => ({ bytesWritten: buf.length }),
+    },
+    async (baseUrl) => {
+      const oversizeBytes = Math.floor(10.5 * 1024 * 1024);
+      const chunkSize = 256 * 1024;
+      const chunkBuf = Buffer.alloc(chunkSize, 0x41);
+      const chunkCount = Math.ceil(oversizeBytes / chunkSize);
+      const chunks = Array.from({ length: chunkCount }, () => chunkBuf);
+      const exactLen = chunkCount * chunkSize;
+
+      // 1) With explicit Content-Length (> 10 MB): immediate 413 JSON flush
+      const resWithLength = await rawHttpPost(
+        baseUrl,
+        '/print',
+        {
+          'Content-Type': 'application/json',
+          'Content-Length': String(exactLen),
+        },
+        [chunkBuf],
+        { endImmediately: false },
+      );
+      assert.equal(resWithLength.status, 413);
+      assert.equal(resWithLength.json.ok, false);
+      assert.match(resWithLength.json.error, /Payload too large/i);
+
+      // 2) Full 10.5 MB payload via standard fetch() (with Content-Length): clean 413 JSON flush
+      const fetchBigRes = await fetch(`${baseUrl}/print`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: 'A'.repeat(oversizeBytes),
+      });
+      assert.equal(fetchBigRes.status, 413);
+      const fetchBigJson = await fetchBigRes.json();
+      assert.equal(fetchBigJson.ok, false);
+      assert.match(fetchBigJson.error, /Payload too large/i);
+
+      // 3) Chunked transfer encoding (no Content-Length, streaming > 10.5 MB): clean 413 JSON flush (no ECONNRESET)
+      const resChunked = await rawHttpPost(
+        baseUrl,
+        '/print',
+        {
+          'Content-Type': 'application/json',
+          'Transfer-Encoding': 'chunked',
+        },
+        chunks,
+      );
+      assert.equal(resChunked.status, 413);
+      assert.equal(resChunked.json.ok, false);
+      assert.match(resChunked.json.error, /Payload too large/i);
     },
   );
 });

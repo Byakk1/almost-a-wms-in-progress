@@ -1,0 +1,28 @@
+# Root Docker build context exclusions for multi-directory builds (e.g. wms-backend/Dockerfile.bootstrap).
+# Keeps wms-backend/ and scripts/ included while preventing VCS history, secrets, dependencies,
+# build artifacts, backups, and unrelated packages from entering the Docker build context.
+
+.git
+.gitignore
+.github
+.stitch
+.env
+.env.*
+!**/.env.example
+
+**/node_modules
+**/dist
+**/build
+**/coverage
+
+*.log
+*.dump
+*.sql.gz
+*.xlsx
+*.csv
+
+backups
+docs
+wms-frontend
+packages
+deploy

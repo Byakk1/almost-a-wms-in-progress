@@ -31,9 +31,8 @@ services:
 
   init-db:
     build:
-      context: ./wms-backend
-      dockerfile: Dockerfile
-      target: bootstrap
+      context: .
+      dockerfile: ./wms-backend/Dockerfile.bootstrap
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,8 +41,6 @@ services:
       SKIP_SEED: ${SKIP_SEED:-false}
       DATABASE_URL: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
       DATABASE_URL_TEST: postgresql://${POSTGRES_USER:-cherry}:${POSTGRES_PASSWORD:-cherry_local_dev}@postgres:5432/${POSTGRES_DB:-cherry_wms}
-    volumes:
-      - ./scripts:/workspace-scripts:ro
     command: ["node", "/workspace-scripts/bootstrap-clean-db.mjs", "--allow-prod", "--with-demo"]
     restart: "no"
 
@@ -85,7 +82,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3001/api/v1/health?mode=live').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          "fetch('http://127.0.0.1:3001/api/v1/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
         ]
       interval: 15s
       timeout: 5s

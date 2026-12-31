@@ -1,7 +1,7 @@
-// P0-4: FIFO Idempotent Offline Replay Engine for PDA Outbox Queue.
+// P0-4 + P1-2: FIFO Idempotent Offline Replay Engine for PDA Outbox Queue.
 // - Sends client UUIDv4 as `Idempotency-Key` so retries never double-deduct stock.
-// - Pauses on network / 5xx outages and resumes automatically on reconnect.
-// - Isolates 400 / 404 / 409 / 422 business conflicts to CONFLICT without blocking remaining items.
+// - Treats transient 409 IDEMPOTENCY_IN_FLIGHT (and network/5xx) as retryable PENDING pauses.
+// - Isolates 400 / 403 / 404 / permanent 409 / 422 conflicts to CONFLICT without blocking remaining items.
 
 import request, { serverMessage } from '../../utils/request';
 import {
@@ -20,10 +20,43 @@ export interface PdaSyncSummary {
   pausedByNetwork: boolean;
 }
 
+const OUTBOX_REQUEST_TIMEOUT_MS = 20_000;
+
 let inFlightFlush: Promise<PdaSyncSummary> | null = null;
 
+export function isTransientInFlightConflict(err: any): boolean {
+  const status: number | undefined = err?.response?.status;
+  if (status !== 409) return false;
+
+  const data = err?.response?.data;
+  if (
+    data?.code === 'IDEMPOTENCY_IN_FLIGHT' ||
+    data?.error?.code === 'IDEMPOTENCY_IN_FLIGHT'
+  ) {
+    return true;
+  }
+
+  const headers = err?.response?.headers;
+  const retryAfter =
+    typeof headers?.get === 'function'
+      ? headers.get('retry-after')
+      : headers?.['retry-after'] ?? headers?.['Retry-After'];
+  if (retryAfter) {
+    return true;
+  }
+
+  const msg = serverMessage(err) || '';
+  return /正在处理中|in progress/i.test(msg);
+}
+
 function isBusinessConflictStatus(status?: number): boolean {
-  return status === 400 || status === 404 || status === 409 || status === 422;
+  return (
+    status === 400 ||
+    status === 403 ||
+    status === 404 ||
+    status === 409 ||
+    status === 422
+  );
 }
 
 export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
@@ -46,13 +79,29 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
           url: item.url,
           data: item.payload,
           headers: { 'Idempotency-Key': item.id },
-          timeout: 8000,
+          timeout: OUTBOX_REQUEST_TIMEOUT_MS,
           silentError: true,
         } as any);
         await deleteOutboxItem(item.id);
         syncedCount += 1;
       } catch (err: any) {
         const status: number | undefined = err?.response?.status;
+
+        // Transient in-flight idempotency 409: pause FIFO queue and keep PENDING
+        // so an earlier slow request completing on the server is never misclassified
+        // as a permanent CONFLICT or rolled back locally via dismissConflictAction().
+        if (isTransientInFlightConflict(err)) {
+          const updated: PdaOutboxItem = {
+            ...item,
+            attempts: item.attempts + 1,
+            httpStatus: 409,
+            lastError: serverMessage(err) || err?.message || 'Request in progress on server',
+          };
+          await updateOutboxItem(updated);
+          pausedByNetwork = true;
+          break;
+        }
+
         if (isBusinessConflictStatus(status)) {
           const updated: PdaOutboxItem = {
             ...item,
@@ -66,7 +115,7 @@ export async function flushPdaOutbox(): Promise<PdaSyncSummary> {
           continue;
         }
 
-        // Network drop / timeout / 5xx: preserve PENDING with original Idempotency-Key
+        // Network drop / timeout / 401 refresh / 5xx: preserve PENDING with original Idempotency-Key
         const updated: PdaOutboxItem = {
           ...item,
           attempts: item.attempts + 1,

@@ -50,7 +50,10 @@ describe('Release Pipeline: Multi-Arch GHCR Workflow & Prebuilt Self-Host Stack'
     const services = doc.services ?? {};
 
     expect(services['init-db']?.image).toContain('cherry-wms-bootstrap:${CHERRY_WMS_TAG:-latest}');
-    expect(services['init-db']?.build?.target).toBe('bootstrap');
+    expect(services['init-db']?.build?.context).toBe('.');
+    expect(services['init-db']?.build?.dockerfile).toBe('./wms-backend/Dockerfile.bootstrap');
+    expect(services['init-db']?.build?.target).toBeUndefined();
+    expect(services['init-db']?.volumes).toBeUndefined();
 
     expect(services.backend?.image).toContain('cherry-wms-backend:${CHERRY_WMS_TAG:-latest}');
     expect(services.backend?.build?.target).toBe('runner');

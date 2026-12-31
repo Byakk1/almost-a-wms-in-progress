@@ -148,17 +148,17 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
           - name: bootstrap
-            context: ./wms-backend
-            file: ./wms-backend/Dockerfile
-            target: bootstrap
+            context: .
+            file: ./wms-backend/Dockerfile.bootstrap
+            target: ''
             description: 'Cherry WMS clean-DB bootstrapper and SQL migration ledger runner'
             arch: amd64
             platform: linux/amd64
             runner: ubuntu-latest
           - name: bootstrap
-            context: ./wms-backend
-            file: ./wms-backend/Dockerfile
-            target: bootstrap
+            context: .
+            file: ./wms-backend/Dockerfile.bootstrap
+            target: ''
             description: 'Cherry WMS clean-DB bootstrapper and SQL migration ledger runner'
             arch: arm64
             platform: linux/arm64

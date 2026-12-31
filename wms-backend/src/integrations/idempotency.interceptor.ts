@@ -16,6 +16,15 @@ const TTL_MS = 24 * 60 * 60 * 1000;
 const IN_FLIGHT_LOCK_TTL_MS = 60 * 1000;
 const IN_FLIGHT_STATUS_CODE = 102;
 const IN_FLIGHT_SENTINEL = '__IN_FLIGHT__';
+const IN_FLIGHT_CONFLICT_CODE = 'IDEMPOTENCY_IN_FLIGHT';
+const IN_FLIGHT_CONFLICT_MESSAGE = '相同 Idempotency-Key 的请求正在处理中，请稍后重试';
+const IN_FLIGHT_RETRY_AFTER_SEC = '5';
+
+interface MinimalHttpResponse {
+  statusCode?: number;
+  setHeader?: (name: string, value: string) => unknown;
+  status?: (code: number) => unknown;
+}
 
 /**
  * P2-02 (hardened): Global `Idempotency-Key` interceptor for write endpoints (POST/PUT/PATCH).
@@ -39,19 +48,27 @@ export class IdempotencyInterceptor implements NestInterceptor {
     );
   }
 
+  private throwInFlightConflict(res: MinimalHttpResponse): never {
+    res.setHeader?.('Retry-After', IN_FLIGHT_RETRY_AFTER_SEC);
+    throw new ConflictException({
+      message: IN_FLIGHT_CONFLICT_MESSAGE,
+      code: IN_FLIGHT_CONFLICT_CODE,
+    });
+  }
+
   private replayOrReject(
     existing: { requestHash: string; statusCode: number; responseBody: string },
     requestHash: string,
-    res: any,
+    res: MinimalHttpResponse,
   ): Observable<unknown> {
     if (existing.requestHash !== requestHash) {
       throw new ConflictException('相同的 Idempotency-Key 不能用于不同的请求体');
     }
     if (this.isInFlight(existing)) {
-      throw new ConflictException('相同 Idempotency-Key 的请求正在处理中，请稍后重试');
+      this.throwInFlightConflict(res);
     }
-    res.setHeader('X-Idempotent-Replay', 'true');
-    res.status(existing.statusCode);
+    res.setHeader?.('X-Idempotent-Replay', 'true');
+    res.status?.(existing.statusCode);
     try {
       return of(JSON.parse(existing.responseBody));
     } catch {
@@ -59,12 +76,16 @@ export class IdempotencyInterceptor implements NestInterceptor {
     }
   }
 
-  private async acquireInFlightLock(key: {
-    idempotencyKey: string;
-    actorScope: string;
-    method: string;
-    path: string;
-  }, requestHash: string): Promise<
+  private async acquireInFlightLock(
+    key: {
+      idempotencyKey: string;
+      actorScope: string;
+      method: string;
+      path: string;
+    },
+    requestHash: string,
+    res: MinimalHttpResponse,
+  ): Promise<
     | { acquired: true }
     | { acquired: false; existing: { requestHash: string; statusCode: number; responseBody: string } }
   > {
@@ -109,7 +130,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
           });
           return { acquired: true };
         } catch {
-          throw new ConflictException('相同 Idempotency-Key 的请求正在处理中，请稍后重试');
+          this.throwInFlightConflict(res);
         }
       }
 
@@ -131,7 +152,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
           if ((reclaimed?.count ?? 0) === 1) {
             return { acquired: true };
           }
-          throw new ConflictException('相同 Idempotency-Key 的请求正在处理中，请稍后重试');
+          this.throwInFlightConflict(res);
         }
         return { acquired: true };
       }
@@ -173,7 +194,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     if (context.getType() !== 'http') return next.handle();
     const http = context.switchToHttp();
     const req = http.getRequest();
-    const res = http.getResponse();
+    const res = http.getResponse<MinimalHttpResponse>();
 
     if (!MUTATING_METHODS.has(req.method)) return next.handle();
     const rawKey = req.headers?.['idempotency-key'];
@@ -188,7 +209,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
       .update(JSON.stringify(req.body ?? null))
       .digest('hex');
 
-    return from(this.acquireInFlightLock(compositeKey, requestHash)).pipe(
+    return from(this.acquireInFlightLock(compositeKey, requestHash, res)).pipe(
       switchMap((lock) => {
         if (!lock.acquired) {
           return this.replayOrReject(lock.existing, requestHash, res);

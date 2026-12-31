@@ -241,39 +241,65 @@ export class FbaOrdersService {
           ],
         });
 
+        const MAX_LOT_RETRIES = 3;
         for (const inv of candidates) {
           if (remaining <= 0) break;
-          const take = Math.min(remaining, inv.availableQty);
-          const reserved = await tx.inventory.updateMany({
-            where: { id: inv.id, availableQty: { gte: take } },
-            data: { availableQty: { decrement: take }, frozenQty: { increment: take } },
-          });
-          if (reserved.count === 0) continue;
 
-          const createdAlloc = await tx.fbaOrderAllocation.create({
-            data: { fbaOrderItemId: item.id, inventoryId: inv.id, qty: take },
-          });
-          await this.invTx.record(
-            {
-              warehouseId: inv.warehouseId,
-              customerId: inv.customerId,
-              inventoryId: inv.id,
-              productId: inv.productId,
-              locationId: inv.locationId,
-              batchNo: inv.batchNo ?? undefined,
-              type: 'FREEZE',
-              qtyBefore: inv.availableQty,
-              qtyChange: -take,
-              qtyAfter: inv.availableQty - take,
-              refType: 'FBA_ORDER',
-              refId: order.id,
-              refNo: order.orderNo,
-              sourceKey: createdAlloc?.id ? `FBA_ALLOC:${createdAlloc.id}` : undefined,
-              reason: `FBA 订单预占库存 ${order.orderNo}`,
-            },
-            tx,
-          );
-          remaining -= take;
+          // Z3 I4c: Retry partial-take on the same lot if a concurrent allocation shrunk
+          // availableQty between read and CAS (prevents spurious out-of-stock errors
+          // when remaining lot stock + later lots still satisfy requiredQty).
+          let attemptAvailable = inv.availableQty;
+          for (
+            let attempt = 0;
+            attempt < MAX_LOT_RETRIES && remaining > 0 && attemptAvailable > 0;
+            attempt++
+          ) {
+            const take = Math.min(remaining, attemptAvailable);
+            const reserved = await tx.inventory.updateMany({
+              where: { id: inv.id, availableQty: { gte: take } },
+              data: { availableQty: { decrement: take }, frozenQty: { increment: take } },
+            });
+            if (reserved.count === 0) {
+              const fresh = await tx.inventory.findUnique({
+                where: { id: inv.id },
+                select: { availableQty: true },
+              });
+              attemptAvailable = fresh?.availableQty ?? 0;
+              continue;
+            }
+
+            const postInv =
+              typeof tx.inventory.findUniqueOrThrow === 'function'
+                ? await tx.inventory.findUniqueOrThrow({ where: { id: inv.id } })
+                : await tx.inventory.findUnique({ where: { id: inv.id } });
+            const postAvailable = postInv?.availableQty ?? attemptAvailable - take;
+
+            const createdAlloc = await tx.fbaOrderAllocation.create({
+              data: { fbaOrderItemId: item.id, inventoryId: inv.id, qty: take },
+            });
+            await this.invTx.record(
+              {
+                warehouseId: inv.warehouseId,
+                customerId: inv.customerId,
+                inventoryId: inv.id,
+                productId: inv.productId,
+                locationId: inv.locationId,
+                batchNo: inv.batchNo ?? undefined,
+                type: 'FREEZE',
+                qtyBefore: postAvailable + take,
+                qtyChange: -take,
+                qtyAfter: postAvailable,
+                refType: 'FBA_ORDER',
+                refId: order.id,
+                refNo: order.orderNo,
+                sourceKey: createdAlloc?.id ? `FBA_ALLOC:${createdAlloc.id}` : undefined,
+                reason: `FBA 订单预占库存 ${order.orderNo}`,
+              },
+              tx,
+            );
+            remaining -= take;
+            break;
+          }
         }
 
         if (remaining > 0) {
