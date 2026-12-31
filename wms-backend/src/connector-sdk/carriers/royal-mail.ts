@@ -69,7 +69,7 @@ export class RoyalMailCarrierConnector implements CarrierConnector {
     return { ok: true, mode: 'LIVE', latencyMs: Date.now() - t0, message: 'Connected to Royal Mail Click & Drop API' };
   }
 
-  async rateShop(config: CarrierAuthConfig, req: SdkRateQuoteRequest): Promise<SdkRateQuote[]> {
+  rateShop(config: CarrierAuthConfig, req: SdkRateQuoteRequest): Promise<SdkRateQuote[]> {
     const kg = totalParcelWeightKg(req.parcels);
     const sandbox = isSandboxMode(config.apiKey, config.sandbox);
     const seed = deterministicToken(`rm:${sandbox ? 'sb' : 'live'}:${req.orderNo}:${req.to.zip}`, 8);
@@ -77,7 +77,7 @@ export class RoyalMailCarrierConnector implements CarrierConnector {
     const tracked24 = roundMoney(tracked48 * 1.28);
     const rateSource = sandbox ? 'SANDBOX' : 'CONTRACT_ESTIMATE';
 
-    return [
+    return Promise.resolve([
       {
         rateId: `rm_t48_${seed}`,
         shipmentId: `rm_shp_${seed}`,
@@ -102,7 +102,7 @@ export class RoyalMailCarrierConnector implements CarrierConnector {
         adapter: 'ROYAL_MAIL',
         rateSource,
       },
-    ];
+    ]);
   }
 
   async buyLabel(config: CarrierAuthConfig, req: SdkBuyLabelRequest): Promise<SdkPurchasedLabel> {

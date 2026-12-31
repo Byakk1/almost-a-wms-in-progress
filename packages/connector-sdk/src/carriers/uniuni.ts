@@ -186,7 +186,7 @@ export class UniUniCarrierConnector implements CarrierConnector {
       trackingNo: String(data?.trackingNo),
       externalShipmentId: String(data?.shipmentId ?? data?.id),
       externalRateId: data?.rateId ? String(data.rateId) : req.rateId,
-      labelFormat: (data?.labelFormat === 'ZPL' ? 'ZPL' : 'PDF') as 'PDF' | 'ZPL',
+      labelFormat: data?.labelFormat === 'ZPL' ? 'ZPL' : 'PDF',
       labelPayloadBase64: String(data?.labelBase64 ?? ''),
       carrierQuotedCost: data?.cost != null ? roundMoney(Number(data.cost)) : null,
       costCurrency: data?.currency ? String(data.currency) : 'USD',

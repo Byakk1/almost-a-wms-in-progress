@@ -701,4 +701,245 @@ describe('PRD-407 Commercial 3PL Finance & Billing 2.0 Regressions', () => {
       );
     });
   });
+
+  // ─── 8. P0 Financial Hardening (DP-7 / Z3 I12): Provisional Bill Guard & Receivables SoD ──
+
+  describe('P0 Financial Hardening: Provisional-bill CreditNote guard & ReceivablesService SoD', () => {
+    it('rejects createCreditNote, applyCreditNote, and resolveBillDispute(RESOLVED_CREDITED) when bill.isProvisional === true', async () => {
+      const provisionalBill: any = {
+        id: 'bill-prov-1',
+        billNo: 'BILL-202612-PROV1',
+        customerId: 'cust-1',
+        amount: 1000,
+        paidAmount: 0,
+        creditedAmount: 0,
+        currency: 'CAD',
+        status: 'unpaid',
+        isProvisional: true,
+        customer: { id: 'cust-1', code: 'C1', name: 'Acme' },
+      };
+      const approvedCnOnProv: any = {
+        id: 'cn-prov-1',
+        creditNoteNo: 'CN-261230-0001',
+        billId: provisionalBill.id,
+        customerId: provisionalBill.customerId,
+        status: 'APPROVED',
+        amount: 500,
+        currency: 'CAD',
+        reason: 'Pre-existing CN on provisional bill',
+      };
+      const openDisputeOnProv: any = {
+        id: 'dsp-prov-1',
+        disputeNo: 'DSP-261230-0001',
+        billId: provisionalBill.id,
+        customerId: provisionalBill.customerId,
+        status: 'UNDER_REVIEW',
+        disputedAmount: 500,
+        currency: 'CAD',
+        reason: 'Provisional dispute',
+        bill: provisionalBill,
+      };
+
+      const tx: any = {
+        $executeRaw: jest.fn().mockResolvedValue(1),
+        customerBill: {
+          findUnique: jest.fn().mockResolvedValue(provisionalBill),
+          update: jest.fn(),
+        },
+        creditNote: {
+          findFirst: jest.fn().mockResolvedValue(null),
+          findUnique: jest.fn().mockResolvedValue(approvedCnOnProv),
+          create: jest.fn(),
+          updateMany: jest.fn(),
+        },
+        billDispute: {
+          findUnique: jest.fn().mockResolvedValue(openDisputeOnProv),
+          updateMany: jest.fn(),
+        },
+        customer: { update: jest.fn() },
+        customerTransaction: { create: jest.fn() },
+      };
+      tx.$transaction = jest.fn(async (fn: any) => fn(tx));
+
+      const svc = new CreditNotesService(tx, { log: jest.fn() } as any);
+
+      // 1. createCreditNote rejects provisional bill
+      await expect(
+        svc.createCreditNote({ billId: provisionalBill.id, amount: 500, reason: 'Adjust provisional' }, 'fin-a'),
+      ).rejects.toThrow(BadRequestException);
+      expect(tx.creditNote.create).not.toHaveBeenCalled();
+
+      // 2. applyCreditNote rejects provisional bill (defense-in-depth)
+      await expect(svc.applyCreditNote(approvedCnOnProv.id, 'fin-b')).rejects.toThrow(BadRequestException);
+      expect(tx.creditNote.updateMany).not.toHaveBeenCalled();
+      expect(tx.customer.update).not.toHaveBeenCalled();
+
+      // 3. resolveBillDispute(RESOLVED_CREDITED) rejects provisional bill
+      await expect(
+        svc.resolveBillDispute(
+          openDisputeOnProv.id,
+          { outcome: 'RESOLVED_CREDITED', approvedCreditAmount: 500 },
+          'fin-b',
+          'FINANCE',
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(tx.creditNote.create).not.toHaveBeenCalled();
+      expect(tx.billDispute.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('ReceivablesService.verifyPaymentNotice() enforces SoD (blocks FINANCE self-verify, audits SUPER_ADMIN override, allows 2nd FINANCE, allows submitter self-reject)', async () => {
+      const buildNoticeHarness = () => {
+        const notice: any = {
+          id: 'pn-sod-1',
+          noticeNo: 'PAY-261230-0001',
+          customerId: 'c1',
+          billId: null,
+          remitCurrency: 'CAD',
+          remitAmount: 500,
+          exchangeRate: 1,
+          creditedCurrency: 'CAD',
+          creditedAmount: 500,
+          settleBill: false,
+          status: 'PENDING',
+          submittedBy: 'fin-a',
+          customer: { id: 'c1', code: 'C1', name: 'Acme', balance: -500 },
+          bill: null,
+        };
+        let balance = -500;
+        const opLog = { log: jest.fn() };
+        const tx: any = {
+          $executeRaw: jest.fn().mockResolvedValue(1),
+          paymentNotice: {
+            findUnique: jest.fn(async () => ({ ...notice })),
+            findUniqueOrThrow: jest.fn(async () => ({ ...notice })),
+            updateMany: jest.fn(async ({ where, data }: any) => {
+              if (notice.status !== where.status) return { count: 0 };
+              Object.assign(notice, data);
+              return { count: 1 };
+            }),
+          },
+          customer: {
+            update: jest.fn(async ({ data }: any) => {
+              balance += data.balance.increment;
+              return { id: 'c1', balance };
+            }),
+          },
+          customerTransaction: { create: jest.fn().mockResolvedValue({}) },
+        };
+        tx.$transaction = jest.fn(async (fn: any) => fn(tx));
+        return { svc: new ReceivablesService(tx, opLog as any), tx, opLog, notice, getBalance: () => balance };
+      };
+
+      // (a) Non-SUPER_ADMIN FINANCE self-verification blocked (403)
+      const h1 = buildNoticeHarness();
+      await expect(h1.svc.verifyPaymentNotice('pn-sod-1', {}, 'fin-a', 'FINANCE')).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(h1.notice.status).toBe('PENDING');
+      expect(h1.getBalance()).toBe(-500);
+
+      // (b) SUPER_ADMIN self-override succeeds and logs sodOverride: true inside tx
+      const h2 = buildNoticeHarness();
+      const saRes = await h2.svc.verifyPaymentNotice('pn-sod-1', {}, 'fin-a', 'SUPER_ADMIN');
+      expect(saRes.status).toBe('VERIFIED');
+      expect(h2.getBalance()).toBe(0);
+      expect(h2.opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entityType: 'PaymentNotice',
+          action: 'VERIFY',
+          afterData: expect.objectContaining({ sodOverride: true }),
+          description: expect.stringContaining('SUPER_ADMIN SoD'),
+          operatorId: 'fin-a',
+        }),
+        h2.tx,
+      );
+
+      // (c) Second distinct FINANCE user verifies cleanly without sodOverride
+      const h3 = buildNoticeHarness();
+      const fin2Res = await h3.svc.verifyPaymentNotice('pn-sod-1', {}, 'fin-b', 'FINANCE');
+      expect(fin2Res.status).toBe('VERIFIED');
+      expect(h3.getBalance()).toBe(0);
+      const loggedAfter = (h3.opLog.log.mock.calls[0][0] as { afterData: Record<string, unknown> }).afterData;
+      expect(loggedAfter.sodOverride).toBeUndefined();
+
+      // (d) Submitter self-rejection allowed (withdraw mistake)
+      const h4 = buildNoticeHarness();
+      const rejRes = await h4.svc.rejectPaymentNotice('pn-sod-1', 'Entered wrong amount', 'fin-a');
+      expect(rejRes.status).toBe('REJECTED');
+    });
+
+    it('ReceivablesService.approveCreditApplication() enforces SoD (blocks FINANCE self-approve, audits SUPER_ADMIN override, allows 2nd FINANCE, allows submitter self-reject)', async () => {
+      const buildCreditHarness = () => {
+        const app: any = {
+          id: 'ca-sod-1',
+          applicationNo: 'CR-261230-0001',
+          customerId: 'c1',
+          currentLimit: 1000,
+          requestedLimit: 50000,
+          reason: 'Peak season',
+          status: 'PENDING',
+          submittedBy: 'fin-a',
+          customer: { id: 'c1', code: 'C1', name: 'Acme', creditLimit: 1000, balance: 0 },
+        };
+        let creditLimit = 1000;
+        const opLog = { log: jest.fn() };
+        const tx: any = {
+          creditLimitApplication: {
+            findUnique: jest.fn(async () => ({ ...app })),
+            findUniqueOrThrow: jest.fn(async () => ({ ...app })),
+            updateMany: jest.fn(async ({ where, data }: any) => {
+              if (app.status !== where.status) return { count: 0 };
+              Object.assign(app, data);
+              return { count: 1 };
+            }),
+          },
+          customer: {
+            update: jest.fn(async ({ data }: any) => {
+              creditLimit = Number(data.creditLimit);
+              return { id: 'c1', creditLimit };
+            }),
+          },
+        };
+        tx.$transaction = jest.fn(async (fn: any) => fn(tx));
+        return { svc: new ReceivablesService(tx, opLog as any), tx, opLog, app, getLimit: () => creditLimit };
+      };
+
+      // (a) Non-SUPER_ADMIN FINANCE self-approval blocked (403)
+      const h1 = buildCreditHarness();
+      await expect(
+        h1.svc.approveCreditApplication('ca-sod-1', { reviewNote: 'self' }, 'fin-a', 'FINANCE'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(h1.app.status).toBe('PENDING');
+      expect(h1.getLimit()).toBe(1000);
+
+      // (b) SUPER_ADMIN self-override succeeds and logs sodOverride: true inside tx
+      const h2 = buildCreditHarness();
+      const saRes = await h2.svc.approveCreditApplication('ca-sod-1', { reviewNote: 'override' }, 'fin-a', 'SUPER_ADMIN');
+      expect(saRes.status).toBe('APPROVED');
+      expect(h2.getLimit()).toBe(50000);
+      expect(h2.opLog.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entityType: 'CreditLimitApplication',
+          action: 'APPROVE',
+          afterData: expect.objectContaining({ creditLimit: 50000, sodOverride: true }),
+          description: expect.stringContaining('SUPER_ADMIN SoD'),
+          operatorId: 'fin-a',
+        }),
+        h2.tx,
+      );
+
+      // (c) Second distinct FINANCE user approves cleanly without sodOverride
+      const h3 = buildCreditHarness();
+      const fin2Res = await h3.svc.approveCreditApplication('ca-sod-1', { reviewNote: 'ok' }, 'fin-b', 'FINANCE');
+      expect(fin2Res.status).toBe('APPROVED');
+      expect(h3.getLimit()).toBe(50000);
+      const loggedAfter = (h3.opLog.log.mock.calls[0][0] as { afterData: Record<string, unknown> }).afterData;
+      expect(loggedAfter.sodOverride).toBeUndefined();
+
+      // (d) Submitter self-rejection allowed (withdraw mistake)
+      const h4 = buildCreditHarness();
+      const rejRes = await h4.svc.rejectCreditApplication('ca-sod-1', 'Withdrawn', 'fin-a');
+      expect(rejRes.status).toBe('REJECTED');
+    });
+  });
 });

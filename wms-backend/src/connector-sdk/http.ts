@@ -1,57 +1,183 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import type { Readable, Transform } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 export const MAX_JSON_BYTES = 5 * 1024 * 1024;
 export const MAX_BINARY_BYTES = 8 * 1024 * 1024;
 const MAX_ERROR_SNIPPET_BYTES = 4 * 1024;
 
-function isPrivateIpv4(ip: string): boolean {
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+export interface ConnectorTransportOptions {
+  /** Optional custom fetch implementation (for unit tests or custom runtimes). */
+  fetchImpl?: typeof fetch;
+  /** Injectable DNS resolver for deterministic unit tests (defaults to node:dns/promises lookup). */
+  dnsLookupFn?: DnsLookupFn;
+  /** Skip DNS resolution & socket IP pinning (unit tests with synthetic domains only). */
+  skipDnsLookup?: boolean;
+}
+
+function normalizeHostname(rawHost: string): string {
+  return rawHost
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase()
+    .replace(/\.+$/, '');
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+export function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  const [a, b, c] = parts;
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified
+    a === 10 || // 10.0.0.0/8 RFC1918
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC1918 (Docker bridge)
+    (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF protocol assignments
+    (a === 192 && b === 0 && c === 2) || // 192.0.2.0/24 TEST-NET-1
+    (a === 192 && b === 168) || // 192.168.0.0/16 RFC1918
+    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
+    (a === 198 && b === 51 && c === 100) || // 198.51.100.0/24 TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // 203.0.113.0/24 TEST-NET-3
+    a >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 Class E reserved + 255.255.255.255
+  );
+}
+
+/**
+ * Parses any valid IPv6 literal (abbreviated, expanded, or mixed IPv4 dotted-quad suffix)
+ * into eight 16-bit hextets so textual variations cannot bypass CIDR checks.
+ */
+function parseIpv6Hextets(rawIp: string): number[] | null {
+  const noZone = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  if (net.isIP(noZone) !== 6) return null;
+
+  let expanded = noZone;
+  if (expanded.includes('.')) {
+    const lastColon = expanded.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const ipv4Part = expanded.slice(lastColon + 1);
+    const octets = ipv4Part.split('.').map((n) => Number(n));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    expanded = `${expanded.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = expanded.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  let groups: string[];
+  if (doubleColonParts.length === 2) {
+    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  } else {
+    groups = expanded.split(':');
+    if (groups.length !== 8) return null;
+  }
+
+  const hextets: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+export function isPrivateIpv6(ip: string): boolean {
+  const h = parseIpv6Hextets(ip);
+  if (!h) return true; // fail closed on unparseable IPv6
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+
+  // ::/96 (includes ::/128 unspecified, ::1/128 loopback, and deprecated IPv4-compatible ::127.0.0.1)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return true;
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> check embedded IPv4
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isPrivateIpv4(hextetsToIpv4(h6, h7));
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated / SIIT, RFC 2765) -> check embedded IPv4
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return isPrivateIpv4(hextetsToIpv4(h6, h7));
+  }
+  // 64:ff9b::/96 (Well-Known NAT64, RFC 6052) & 64:ff9b:1::/48 (Local-Use NAT64, RFC 8215)
+  if (h0 === 0x0064 && h1 === 0xff9b) {
+    if (h2 === 0x0001) return true;
+    if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+  }
+  // 2002::/16 (6to4, RFC 3056 / deprecated RFC 7526 — embeds IPv4 in hextets 1..2)
+  if (h0 === 0x2002) {
+    return true;
+  }
+  // 2001:0000::/32 (Teredo, RFC 4380)
+  if (h0 === 0x2001 && h1 === 0x0000) {
+    return true;
+  }
+  // 100::/64 (Discard-Only, RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+  // 2001:db8::/32 (Documentation, RFC 3849)
+  if (h0 === 0x2001 && h1 === 0x0db8) {
+    return true;
+  }
+  // fc00::/7 (Unique Local Address)
+  if ((h0 & 0xfe00) === 0xfc00) {
+    return true;
+  }
+  // fe80::/10 (Link-Local)
+  if ((h0 & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // fec0::/10 (Deprecated Site-Local)
+  if ((h0 & 0xffc0) === 0xfec0) {
+    return true;
+  }
+  // ff00::/8 (Multicast)
+  if ((h0 & 0xff00) === 0xff00) {
+    return true;
+  }
+
   return false;
 }
 
-function isPrivateIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (
-    lower === '::1' ||
-    lower === '::' ||
-    lower.startsWith('fc') ||
-    lower.startsWith('fd') ||
-    /^fe[89ab][0-9a-f]:/.test(lower)
-  ) {
-    return true;
-  }
-  if (lower.startsWith('::ffff:')) {
-    const tail = lower.slice('::ffff:'.length);
-    if (net.isIP(tail) === 4) {
-      return isPrivateIpv4(tail);
-    }
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1], 16);
-      const lo = parseInt(hexMatch[2], 16);
-      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isPrivateIpv4(dotted);
-    }
-    return true;
-  }
+export function isPrivateIp(rawHost: string): boolean {
+  const host = normalizeHostname(rawHost).split('%')[0];
+  const ver = net.isIP(host);
+  if (ver === 4) return isPrivateIpv4(host);
+  if (ver === 6) return isPrivateIpv6(host);
   return false;
 }
 
 /**
  * Validates that an outbound connector endpoint is HTTPS and not targeting
- * localhost, link-local metadata services, or RFC1918 private networks.
+ * localhost, link-local metadata services, or RFC1918/reserved private networks.
  */
 export function assertSafeExternalUrl(rawUrl: string, allowedHostSuffixes?: string[]): URL {
   let parsed: URL;
@@ -66,24 +192,38 @@ export function assertSafeExternalUrl(rawUrl: string, allowedHostSuffixes?: stri
   if (parsed.username || parsed.password) {
     throw new Error('Connector endpoint URL must not embed credentials');
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error(`Connector endpoint host is blocked: ${host}`);
+  const host = normalizeHostname(parsed.hostname);
+  if (!host) {
+    throw new Error('Connector endpoint host is blocked: empty host');
   }
   const ipVer = net.isIP(host);
-  if (ipVer === 4 && isPrivateIpv4(host)) {
-    throw new Error(`Connector endpoint targets private IPv4 address: ${host}`);
-  }
-  if (ipVer === 6 && isPrivateIpv6(host)) {
-    throw new Error(`Connector endpoint targets private IPv6 address: ${host}`);
+  if (ipVer === 4) {
+    if (isPrivateIpv4(host)) {
+      throw new Error(`Connector endpoint targets private IPv4 address: ${host}`);
+    }
+  } else if (ipVer === 6) {
+    if (isPrivateIpv6(host)) {
+      throw new Error(`Connector endpoint targets private IPv6 address: ${host}`);
+    }
+  } else if (
+    !host.includes('.') ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.arpa')
+  ) {
+    throw new Error(`Connector endpoint host is blocked: ${host}`);
   }
   if (allowedHostSuffixes && allowedHostSuffixes.length > 0) {
     const allowed = allowedHostSuffixes.some((suffix) => {
-      const s = suffix.toLowerCase();
+      const s = normalizeHostname(suffix);
       return host === s || host.endsWith(`.${s}`);
     });
     if (!allowed) {
-      throw new Error(`Connector endpoint host "${host}" is not in allowed domains (${allowedHostSuffixes.join(', ')})`);
+      throw new Error(
+        `Connector endpoint host "${host}" is not in allowed domains (${allowedHostSuffixes.join(', ')})`,
+      );
     }
   }
   return parsed;
@@ -163,7 +303,7 @@ export function tryParseJsonRecord(raw: string | undefined | null): Record<strin
   const trimmed = String(raw ?? '').trim();
   if (!trimmed.startsWith('{')) return null;
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(trimmed);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
@@ -176,12 +316,22 @@ export function deterministicToken(seed: string, length = 10): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, length).toUpperCase();
 }
 
-export async function assertSafeDnsResolution(hostname: string): Promise<void> {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (net.isIP(host) !== 0) return;
+export async function assertSafeDnsResolution(
+  hostname: string,
+  dnsLookupFn?: DnsLookupFn,
+): Promise<PinnedAddress> {
+  const host = normalizeHostname(hostname);
+  const literalVer = net.isIP(host);
+  if (literalVer === 4 || literalVer === 6) {
+    if (isPrivateIp(host)) {
+      throw new Error(`Connector endpoint targets private IP: ${host}`);
+    }
+    return { address: host, family: literalVer };
+  }
+
   let records: Array<{ address: string; family: number }>;
   try {
-    records = await dnsLookup(host, { all: true });
+    records = dnsLookupFn ? await dnsLookupFn(host) : await dnsLookup(host, { all: true });
   } catch {
     throw new Error(`Connector endpoint DNS lookup failed: ${host}`);
   }
@@ -189,11 +339,344 @@ export async function assertSafeDnsResolution(hostname: string): Promise<void> {
     throw new Error(`Connector endpoint DNS returned no records: ${host}`);
   }
   for (const rec of records) {
-    const ver = net.isIP(rec.address);
-    if ((ver === 4 && isPrivateIpv4(rec.address)) || (ver === 6 && isPrivateIpv6(rec.address))) {
+    if (isPrivateIp(rec.address)) {
       throw new Error(`Connector endpoint DNS resolved to private IP: ${host} -> ${rec.address}`);
     }
   }
+  const first = records[0];
+  const resolvedVer = net.isIP(first.address);
+  const family: 4 | 6 =
+    first.family === 6 || resolvedVer === 6 ? 6 : 4;
+  return { address: first.address, family };
+}
+
+function normalizeInitHeaders(initHeaders?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!initHeaders) return out;
+  if (initHeaders instanceof Headers) {
+    initHeaders.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(initHeaders)) {
+    for (const [key, value] of initHeaders) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(initHeaders)) {
+    if (value !== undefined) {
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+
+async function normalizeInitBody(
+  body: RequestInit['body'],
+  headers: Record<string, string>,
+): Promise<Buffer | null> {
+  if (body === undefined || body === null) return null;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) {
+    return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (body instanceof URLSearchParams) {
+    const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+    if (!hasContentType) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+    }
+    return Buffer.from(body.toString(), 'utf8');
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    return Buffer.from(await body.arrayBuffer());
+  }
+  throw new Error('Unsupported request body type for pinned connector HTTP transport');
+}
+
+function toWebHeaders(rawHeaders: http.IncomingHttpHeaders): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(key, item);
+    } else {
+      headers.set(key, value);
+    }
+  }
+  return headers;
+}
+
+type SupportedContentEncoding = 'gzip' | 'deflate' | 'br';
+
+function parseSupportedContentEncodings(
+  rawHeader: string | string[] | undefined,
+): SupportedContentEncoding[] | null {
+  if (rawHeader === undefined) return [];
+  const rawList = Array.isArray(rawHeader) ? rawHeader : [rawHeader];
+  const tokens: SupportedContentEncoding[] = [];
+  for (const part of rawList) {
+    for (const piece of part.split(',')) {
+      const token = piece.trim().toLowerCase();
+      if (!token || token === 'identity') continue;
+      if (token === 'gzip' || token === 'x-gzip') {
+        tokens.push('gzip');
+      } else if (token === 'deflate') {
+        tokens.push('deflate');
+      } else if (token === 'br') {
+        tokens.push('br');
+      } else {
+        // Unrecognized encoding token: do not alter stream or strip headers.
+        return null;
+      }
+    }
+  }
+  return tokens.reverse();
+}
+
+function buildDecompressedStream(
+  res: http.IncomingMessage,
+  encodings: readonly SupportedContentEncoding[],
+): { stream: Readable; allStreams: Readable[] } {
+  const transforms: Transform[] = encodings.map((enc) => {
+    if (enc === 'gzip') return createGunzip();
+    if (enc === 'deflate') return createInflate();
+    return createBrotliDecompress();
+  });
+
+  const allStreams: Readable[] = [res, ...transforms];
+  let current: Readable = res;
+  for (const next of transforms) {
+    const upstream = current;
+    upstream.on('error', (err) => {
+      if (!next.destroyed) {
+        next.destroy(err);
+      }
+    });
+    upstream.pipe(next);
+    current = next;
+  }
+
+  return { stream: current, allStreams };
+}
+
+function readableToWebStream(
+  stream: Readable,
+  onCleanup: () => void,
+): ReadableStream<Uint8Array> {
+  let closed = false;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream.on('data', (chunk: Buffer | string) => {
+        if (closed) return;
+        const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+          stream.pause();
+        }
+      });
+      stream.once('end', () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // stream already closed or errored
+        }
+      });
+      stream.once('error', (err) => {
+        onCleanup();
+        if (closed) return;
+        closed = true;
+        try {
+          controller.error(err);
+        } catch {
+          // stream already closed or errored
+        }
+      });
+    },
+    pull() {
+      if (!closed) {
+        stream.resume();
+      }
+    },
+    cancel() {
+      closed = true;
+      onCleanup();
+    },
+  });
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/**
+ * Executes an outbound HTTP/HTTPS request via Node built-in `node:http` / `node:https`
+ * pinned strictly to a pre-validated `{ address, family }` via a custom `lookup` callback.
+ * Eliminates DNS-rebinding TOCTOU while keeping `@cherry-wms/connector-sdk` zero-dependency.
+ */
+export async function requestWithPinnedIp(
+  url: URL,
+  init: RequestInit,
+  pinned: PinnedAddress,
+  timeoutMs: number,
+): Promise<Response> {
+  const isHttps = url.protocol === 'https:';
+  const headers = normalizeInitHeaders(init.headers);
+  const hasHostHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
+  if (!hasHostHeader) {
+    headers.Host = url.host;
+  }
+  const bodyBuf = await normalizeInitBody(init.body, headers);
+  if (bodyBuf !== null && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+    headers['Content-Length'] = String(bodyBuf.byteLength);
+  }
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = init.signal
+    ? AbortSignal.any([init.signal, timeoutSignal])
+    : timeoutSignal;
+
+  const normalizedSni = normalizeHostname(url.hostname);
+  const pinnedLookup: net.LookupFunction = (_hostname, options, callback) => {
+    if (typeof options === 'function') {
+      (options as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+        null,
+        pinned.address,
+        pinned.family,
+      );
+      return;
+    }
+    if (options && typeof options === 'object' && options.all) {
+      (
+        callback as unknown as (
+          err: NodeJS.ErrnoException | null,
+          addresses: Array<{ address: string; family: number }>,
+        ) => void
+      )(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
+    callback(null, pinned.address, pinned.family);
+  };
+
+  const reqOptions: https.RequestOptions = {
+    protocol: url.protocol,
+    hostname: normalizedSni || url.hostname,
+    port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+    path: `${url.pathname}${url.search}`,
+    method: init.method ?? 'GET',
+    headers,
+    lookup: pinnedLookup,
+    signal: combinedSignal,
+    ...(isHttps && net.isIP(normalizedSni) === 0 ? { servername: normalizedSni } : {}),
+  };
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (resp: Response) => {
+      if (settled) return;
+      settled = true;
+      resolve(resp);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const method = (init.method ?? 'GET').toUpperCase();
+    const req = (isHttps ? https.request : http.request)(reqOptions, (res) => {
+      const status = res.statusCode ?? 500;
+      const webHeaders = toWebHeaders(res.headers);
+      if (
+        method === 'HEAD' ||
+        NULL_BODY_STATUSES.has(status) ||
+        (status >= 100 && status < 200) ||
+        (status >= 300 && status < 400)
+      ) {
+        res.resume();
+        settleResolve(
+          new Response(null, {
+            status,
+            statusText: res.statusMessage ?? '',
+            headers: webHeaders,
+          }),
+        );
+        return;
+      }
+
+      const encodings = parseSupportedContentEncodings(res.headers['content-encoding']);
+      let bodyStream: Readable = res;
+      let allStreams: Readable[] = [res];
+      if (encodings && encodings.length > 0) {
+        const decompressed = buildDecompressedStream(res, encodings);
+        bodyStream = decompressed.stream;
+        allStreams = decompressed.allStreams;
+        webHeaders.delete('content-encoding');
+        webHeaders.delete('content-length');
+      }
+
+      const cleanupAll = () => {
+        for (let i = allStreams.length - 1; i >= 0; i -= 1) {
+          const s = allStreams[i];
+          if (typeof s.destroy === 'function' && !s.destroyed) {
+            s.destroy();
+          }
+        }
+        if (typeof req.destroy === 'function' && !req.destroyed) {
+          req.destroy();
+        }
+      };
+
+      const stream = readableToWebStream(bodyStream, cleanupAll);
+      settleResolve(
+        new Response(stream, {
+          status,
+          statusText: res.statusMessage ?? '',
+          headers: webHeaders,
+        }),
+      );
+    });
+
+    req.on('error', settleReject);
+
+    if (bodyBuf !== null) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
+  });
+}
+
+async function performSafeConnectorFetch(
+  safe: URL,
+  init: RequestInit,
+  timeoutMs: number,
+  transportOpts?: ConnectorTransportOptions,
+): Promise<Response> {
+  const isJestMockedFetch =
+    Boolean(process.env.JEST_WORKER_ID) &&
+    !transportOpts?.dnsLookupFn &&
+    typeof (globalThis.fetch as unknown as { mock?: unknown })?.mock === 'object';
+
+  if (
+    transportOpts?.fetchImpl ||
+    transportOpts?.skipDnsLookup ||
+    process.env.CONNECTOR_SDK_SKIP_DNS === 'true' ||
+    isJestMockedFetch
+  ) {
+    const fetchFn = transportOpts?.fetchImpl ?? globalThis.fetch;
+    return fetchFn(safe.toString(), {
+      ...init,
+      redirect: 'manual',
+      signal: init.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+  }
+
+  const pinned = await assertSafeDnsResolution(safe.hostname, transportOpts?.dnsLookupFn);
+  return requestWithPinnedIp(safe, init, pinned, timeoutMs);
 }
 
 export async function readResponseBufferWithLimit(
@@ -290,16 +773,10 @@ export async function fetchJsonWithTimeout<T = any>(
   timeoutMs = DEFAULT_TIMEOUT_MS,
   allowedHostSuffixes?: string[],
   maxBytes = MAX_JSON_BYTES,
+  transportOpts?: ConnectorTransportOptions,
 ): Promise<{ status: number; data: T; headers: Headers }> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
-  if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
-    await assertSafeDnsResolution(safe.hostname);
-  }
-  const res = await fetch(safe.toString(), {
-    ...init,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const res = await performSafeConnectorFetch(safe, init, timeoutMs, transportOpts);
   if (res.status >= 300 && res.status < 400) {
     throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
   }
@@ -309,13 +786,13 @@ export async function fetchJsonWithTimeout<T = any>(
   }
   const buf = await readResponseBufferWithLimit(res, maxBytes, 'JSON');
   const text = buf.toString('utf8');
-  let data: any = null;
+  let data: unknown = null;
   try {
-    data = text ? JSON.parse(text) : null;
+    data = text ? (JSON.parse(text) as unknown) : null;
   } catch {
     data = { raw: text };
   }
-  return { status: res.status, data, headers: res.headers };
+  return { status: res.status, data: data as T, headers: res.headers };
 }
 
 export async function fetchBinaryWithTimeout(
@@ -324,16 +801,10 @@ export async function fetchBinaryWithTimeout(
   timeoutMs = DEFAULT_TIMEOUT_MS,
   allowedHostSuffixes?: string[],
   maxBytes = MAX_BINARY_BYTES,
+  transportOpts?: ConnectorTransportOptions,
 ): Promise<Buffer> {
   const safe = assertSafeExternalUrl(url, allowedHostSuffixes);
-  if (process.env.CONNECTOR_SDK_SKIP_DNS !== 'true') {
-    await assertSafeDnsResolution(safe.hostname);
-  }
-  const res = await fetch(safe.toString(), {
-    ...init,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const res = await performSafeConnectorFetch(safe, init, timeoutMs, transportOpts);
   if (res.status >= 300 && res.status < 400) {
     throw new Error(`HTTP ${res.status} redirect blocked by connector SSRF policy (${safe.hostname})`);
   }

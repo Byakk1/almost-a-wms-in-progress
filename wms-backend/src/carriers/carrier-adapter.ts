@@ -201,7 +201,7 @@ export class SandboxCarrierAdapter implements CarrierAdapterV2 {
   readonly name = 'SANDBOX_LOCAL';
   readonly adapterType: CarrierAdapterType = 'SANDBOX';
 
-  async rateShop(req: RateShopRequest): Promise<CarrierRateQuote[]> {
+  rateShop(req: RateShopRequest): Promise<CarrierRateQuote[]> {
     const totalKg = sumParcelWeightKg(req.parcels);
     const isIntl =
       req.from.country.trim().toUpperCase() !== req.to.country.trim().toUpperCase();
@@ -232,19 +232,21 @@ export class SandboxCarrierAdapter implements CarrierAdapterV2 {
         : baseCandidates;
     const list = filtered.length > 0 ? filtered : baseCandidates;
 
-    return list
-      .map((c) => ({
-        rateId: `sb_rate_${digest}_${c.serviceLevel.toLowerCase()}`,
-        shipmentId: `sb_shp_${digest}`,
-        carrier: c.carrier,
-        serviceLevel: c.serviceLevel,
-        serviceName: c.serviceName,
-        amount: round2((c.base + c.perKg * totalKg) * intlFactor),
-        currency,
-        estimatedDays: isIntl ? c.days + 3 : c.days,
-        adapter: this.name,
-      }))
-      .sort((a, b) => a.amount - b.amount);
+    return Promise.resolve(
+      list
+        .map((c) => ({
+          rateId: `sb_rate_${digest}_${c.serviceLevel.toLowerCase()}`,
+          shipmentId: `sb_shp_${digest}`,
+          carrier: c.carrier,
+          serviceLevel: c.serviceLevel,
+          serviceName: c.serviceName,
+          amount: round2((c.base + c.perKg * totalKg) * intlFactor),
+          currency,
+          estimatedDays: isIntl ? c.days + 3 : c.days,
+          adapter: this.name,
+        }))
+        .sort((a, b) => a.amount - b.amount),
+    );
   }
 
   async buyLabel(req: BuyLabelRequest): Promise<PurchasedLabelResult> {
@@ -295,16 +297,16 @@ export class SandboxCarrierAdapter implements CarrierAdapterV2 {
     };
   }
 
-  async voidLabel(req: VoidLabelRequest): Promise<VoidLabelResult> {
+  voidLabel(req: VoidLabelRequest): Promise<VoidLabelResult> {
     if (!req.externalShipmentId?.trim()) {
-      throw new Error('Missing externalShipmentId for sandbox void');
+      return Promise.reject(new Error('Missing externalShipmentId for sandbox void'));
     }
-    return {
+    return Promise.resolve({
       status: 'REFUNDED',
       refunded: true,
       externalRefundId: `sb_ref_${req.externalShipmentId.slice(-8)}`,
       message: 'Sandbox label voided and refunded',
-    };
+    });
   }
 
   async createLabel(req: LabelRequest): Promise<LabelResult> {

@@ -74,6 +74,7 @@ export class OpenErpController {
     @Param('refOrId') refOrId: string,
     @Body() _body?: ErpCancelOrderDto,
   ) {
+    void _body;
     return ok(await this.svc.erpCancelOrder(req.user.customerId, refOrId));
   }
 

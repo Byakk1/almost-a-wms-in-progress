@@ -79,7 +79,13 @@ export function redactString(input: string): string {
 export function sanitizePathForLog(rawUrl: unknown): string {
   const s = typeof rawUrl === 'string' ? rawUrl : '/';
   const withoutQuery = s.split('?')[0] || '/';
-  const cleaned = withoutQuery.replace(/[\r\n\t\x00-\x1f\x7f]/g, '');
+  let cleaned = '';
+  for (let i = 0; i < withoutQuery.length; i += 1) {
+    const code = withoutQuery.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      cleaned += withoutQuery[i];
+    }
+  }
   return redactString(cleaned).slice(0, 200);
 }
 

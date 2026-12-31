@@ -848,7 +848,7 @@ export class RateCardsService {
     }
     const head = {
       rateCardId: card.id, rateCardName: card.name, cardRole: card.cardRole ?? 'SELL',
-      unitSystem: (card.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC') as 'METRIC' | 'IMPERIAL',
+      unitSystem: card.unitSystem === 'IMPERIAL' ? 'IMPERIAL' : 'METRIC',
       dimDivisor: card.dimDivisor ?? (card.unitSystem === 'IMPERIAL' ? 139 : 5000),
       dimExemptionRatio:
         card.dimExemptionRatio !== null && card.dimExemptionRatio !== undefined

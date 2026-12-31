@@ -220,6 +220,7 @@ export class ProductsService {
     this.validateBusinessRules(body);
 
     const { battery, customerName: _customerName, ...productData } = body;
+    void _customerName;
 
     let row;
     try {
@@ -319,6 +320,7 @@ export class ProductsService {
     this.validateBusinessRules(merged);
 
     const { battery, customerName: _customerName, ...fields } = body;
+    void _customerName;
 
     const data: any = {};
     for (const [key, val] of Object.entries(fields)) {

@@ -300,7 +300,9 @@ export class StorageSnapshotService {
         .then((r) => { if (r.taken) this.logger.log(`库存快照 ${r.snapshotDate}：${r.rowCount} 行`); })
         .catch((e) => this.logger.error(`库存快照失败：${e?.message ?? e}`));
     void tick();
-    this.timer = setInterval(tick, 60 * 60 * 1000);
+    this.timer = setInterval(() => {
+      void tick();
+    }, 60 * 60 * 1000);
     this.timer.unref();
   }
 }

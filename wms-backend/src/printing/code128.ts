@@ -188,7 +188,7 @@ function collectPdfBuffer(build: (doc: PDFKit.PDFDocument) => void, docOptions: 
       build(doc);
       doc.end();
     } catch (err) {
-      reject(err);
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }

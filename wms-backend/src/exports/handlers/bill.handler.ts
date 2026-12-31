@@ -345,7 +345,7 @@ export class BillExportHandler implements ExportHandler {
       ? `bill-${single.billNo}-${single.period}.${ext}`
       : `bills-export.${ext}`;
 
-    const overrideLocale = (payload.filters as Record<string, unknown> | undefined)?.locale;
+    const overrideLocale = payload.filters?.locale;
 
     if (format === 'PDF') {
       if (bills.length > MAX_PDF_BILLS) {

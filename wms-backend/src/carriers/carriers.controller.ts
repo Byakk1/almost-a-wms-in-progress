@@ -23,7 +23,7 @@ export class CarriersController {
 
   @Roles('SUPER_ADMIN', 'WAREHOUSE_ADMIN', 'OPERATOR', 'FINANCE')
   @Get('sdk/catalog')
-  async listSdkCatalog() {
+  listSdkCatalog() {
     return ok(this.svc.listSdkCarrierCatalog());
   }
 

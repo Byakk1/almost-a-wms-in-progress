@@ -82,4 +82,5 @@ pnpm-debug.log*
 
 # ── Verification artefacts (screenshots, brainstorm scratch) — reproducible, not source ──
 /.superpowers/
+/.stitch/
 wms-frontend/scripts/shots/

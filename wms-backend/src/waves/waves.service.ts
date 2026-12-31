@@ -1270,7 +1270,7 @@ export class WavesService {
       }
 
       const allReady = batch.slots.every((s) =>
-        s.id === targetSlot!.id ? slotReady : s.sortedQty >= s.requiredQty,
+        s.id === targetSlot.id ? slotReady : s.sortedQty >= s.requiredQty,
       );
 
       if (allReady) {

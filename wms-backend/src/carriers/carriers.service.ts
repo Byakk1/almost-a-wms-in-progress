@@ -1651,7 +1651,7 @@ export class CarriersService {
       }
 
       const freshOrder = await tx.outboundOrder.findUnique({
-        where: { id: order!.id },
+        where: { id: order.id },
         select: { id: true, orderNo: true, status: true, warehouseId: true, customerId: true },
       });
       if (!freshOrder) return { duplicate: false, ignored: false };
@@ -1988,7 +1988,7 @@ export class CarriersService {
 
     const txOutcome = await this.prisma.$transaction(async (tx) => {
       const freshOrder = await tx.outboundOrder.findUnique({
-        where: { id: order!.id },
+        where: { id: order.id },
         select: { id: true, orderNo: true, status: true, warehouseId: true, customerId: true },
       });
       if (!freshOrder) return { ignored: false };

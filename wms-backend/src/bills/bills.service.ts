@@ -25,15 +25,11 @@ import {
 import {
   BILLABLE_OUTBOUND,
   BILLABLE_RECEIVING,
-  type ChargeDetailDraft,
   type Computed,
-  LABEL,
-  type Line,
   type LineKind,
   localPeriodOf,
   parsePeakSeasonMonths,
   round2,
-  round4,
   type UnpricedEventDetail,
 } from './bills.constants';
 import { BillsQuoteHelper } from './bills-quote.helper';
@@ -98,7 +94,7 @@ export class BillsService {
 
     const currency = (customer.billingCurrency || 'CAD').toUpperCase();
     const c = await this.compute(customerId, period, actuals, confirmations, undefined, currency);
-    const { from, to } = this.window(period);
+    const { to } = this.window(period);
     const details = c.chargeDetails ?? [];
 
     // The whole transaction is retried on a billNo collision: retrying inside it

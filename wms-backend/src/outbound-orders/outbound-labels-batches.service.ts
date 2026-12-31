@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
-import { dailyPrefix, nextDocNo } from '../common/doc-no';
+import { dailyPrefix } from '../common/doc-no';
 import { approxBase64Bytes, MAX_LABEL_BYTES, sanitizeBase64Payload } from '../common/base64.util';
 import { assertWarehouseAccess, scopedWarehouseId } from '../common/warehouse-scope';
 import { ShipOutboundDto } from './dto/ship-outbound.dto';

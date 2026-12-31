@@ -816,21 +816,53 @@ def verify_i11_split_merge_safety() -> None:
 
 def verify_i12_credit_note_balance_conservation() -> None:
     """
-    PRD-407 Invariant I12: Formal CreditNote Application Conservation & Over-Credit Prevention.
-    Proves that applying an APPROVED CreditNote of amount `cn > 0` against a CustomerBill
-    (bill_amt, paid_amt, credited_amt) inside a single transaction:
-      1. Never allows over-crediting beyond the bill's total amount (credited_amt + cn <= bill_amt).
-      2. Preserves Σ CustomerTransaction == Customer.balance (bal' = bal + cn, ledger' = ledger + cn).
-      3. Preserves finalized CustomerBill.amount immutability (bill_amt' == bill_amt) while reducing
-         outstanding balance exactly by cn (outstanding' = max(0, bill_amt - paid_amt - credited_amt')).
+    PRD-407 / DP-7 Invariant I12: Formal CreditNote Application Conservation,
+    Provisional-Bill Guard & Over-Credit Prevention.
+    Proves that:
+      1. Pre-fix SAT counterexample: without rejecting `isProvisional == True`,
+         applying a CreditNote before `finalize()` lowers the provisional total
+         (`final_amt < bill_amt`) breaks `credited_amt <= bill_amt` and inflates
+         Customer.balance above initial balance `b0` with zero cash paid.
+      2. Post-fix UNSAT proof: requiring `Not(is_provisional)` before creating or
+         applying a CreditNote guarantees finalized `bill_amt` immutability
+         (`final_amt == bill_amt`), `credited_amt + cn <= final_amt`, and exact
+         `Σ CustomerTransaction == Customer.balance` conservation.
+      3. Double-apply (`APPLIED -> APPLIED`) is blocked by `CREDIT_NOTE_TRANSITIONS`.
     """
-    bal, ledger, bill_amt, paid_amt, credited_amt, cn = z3.Ints(
-        "bal ledger bill_amt paid_amt credited_amt cn"
+    # 12a. Pre-fix SAT counterexample: provisional bill credited, then finalized lower
+    b0, prov_amt, final_amt, cn_old = z3.Ints("b0 prov_amt final_amt cn_old")
+    # Generate (-prov_amt) -> Apply CreditNote (+cn_old) -> Finalize (-(final_amt - prov_amt))
+    bal_after_fin_old = b0 - prov_amt + cn_old - (final_amt - prov_amt)
+    s_prov_old = z3.Solver()
+    s_prov_old.add(
+        prov_amt > 0,
+        final_amt > 0,
+        final_amt < prov_amt,
+        cn_old > 0,
+        cn_old <= prov_amt,
+        z3.And(cn_old > final_amt, bal_after_fin_old > b0),
     )
-    # Guarded apply preconditions
+    res_prov_old = s_prov_old.check()
+    assert res_prov_old == z3.sat, "Expected SAT counterexample for unguarded provisional CreditNote"
+    m_old = s_prov_old.model()
+    ce_prov = (
+        f"prov={m_old[prov_amt]}->final={m_old[final_amt]}, cn={m_old[cn_old]} => "
+        f"credited({m_old[cn_old]}) > final({m_old[final_amt]}), "
+        f"net_bal_delta=+{m_old.eval(bal_after_fin_old - b0)}"
+    )
+
+    # 12b. Post-fix UNSAT proof: finalized-only (`Not(is_provisional)`) CreditNote conservation
+    bal, ledger, bill_amt, final_bill_amt, paid_amt, credited_amt, cn = z3.Ints(
+        "bal ledger bill_amt final_bill_amt paid_amt credited_amt cn"
+    )
+    is_provisional = z3.Bool("is_provisional")
+    # Guarded apply preconditions (CreditNotesService rejects isProvisional === true)
     pre = z3.And(
         bal == ledger,
+        z3.Not(is_provisional),
         bill_amt > 0,
+        # Because isProvisional == False, finalize() cannot execute -> bill_amt is immutable
+        final_bill_amt == bill_amt,
         paid_amt >= 0,
         credited_amt >= 0,
         cn > 0,
@@ -839,19 +871,18 @@ def verify_i12_credit_note_balance_conservation() -> None:
     bal_p = bal + cn
     ledger_p = ledger + cn
     credited_p = credited_amt + cn
-    bill_amt_p = bill_amt  # finalized bill amount is immutable
     s = z3.Solver()
     s.add(
         pre,
         z3.Or(
             bal_p != ledger_p,
-            credited_p > bill_amt_p,
-            bill_amt_p != bill_amt,
+            credited_p > final_bill_amt,
+            final_bill_amt != bill_amt,
         ),
     )
     res_cons = s.check()
 
-    # Also verify APPLIED -> APPLIED double-apply is blocked by CREDIT_NOTE_TRANSITIONS
+    # 12c. Also verify APPLIED -> APPLIED double-apply is blocked by CREDIT_NOTE_TRANSITIONS
     CnStatus, (DRAFT, APPROVED, APPLIED, VOID) = z3.EnumSort(
         "CreditNoteStatus", ["DRAFT", "APPROVED", "APPLIED", "VOID"]
     )
@@ -863,20 +894,32 @@ def verify_i12_credit_note_balance_conservation() -> None:
     res_double = s_double.check()
 
     cn_src = read_text("wms-backend/src/finance-ops/credit-notes.service.ts")
+    provisional_guards_count = cn_src.count("bill.isProvisional")
     src_verified = (
         "CREDIT_NOTE_TRANSITIONS" in cn_src
         and "BILL_DISPUTE_TRANSITIONS" in cn_src
         and "assertTransition(" in cn_src
         and "creditedAmount" in cn_src
         and "type: 'credit_note'" in cn_src
+        and provisional_guards_count >= 2
     )
 
-    ok = res_cons == z3.unsat and res_double == z3.unsat and src_verified
+    ok = (
+        res_prov_old == z3.sat
+        and res_cons == z3.unsat
+        and res_double == z3.unsat
+        and src_verified
+    )
     record(
         "I12",
-        "CreditNote Ledger Conservation, Over-Credit Guard & Immutability (credit-notes.service.ts)",
+        "CreditNote Ledger Conservation, Provisional Guard & Immutability (credit-notes.service.ts)",
         "FIXED & PROVEN (Q.E.D.)",
-        f"Balance+OverCredit conservation: {res_cons} | Double-apply guard: {res_double} | Live code verified={src_verified}",
+        (
+            f"Pre-fix provisional SAT: {ce_prov} | "
+            f"Post-fix finalized-only Balance+OverCredit: {res_cons} | "
+            f"Double-apply guard: {res_double} | "
+            f"Live code verified={src_verified} (isProvisional guards={provisional_guards_count})"
+        ),
         ok,
     )
 

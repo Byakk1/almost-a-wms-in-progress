@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RateCardsService } from '../rate-cards/rate-cards.service';
@@ -12,7 +12,6 @@ import {
   TaxRateDef,
 } from '../billing-charges/charge-calculator';
 import { ActualDto, ConfirmationCode } from './dto/bill.dto';
-import { resolveSnapshotTimezone } from '../storage/storage-types';
 import {
   evaluateSurchargeRule,
   extractOrderDimensionsCm,
@@ -30,7 +29,6 @@ import {
   type Computed,
   LABEL,
   type Line,
-  type LineKind,
   localPeriodOf,
   round2,
   round4,
@@ -1067,7 +1065,7 @@ export class BillsChargeEngineService {
         parcelCount: dims.parcelCount,
         totalPieces: po.totalPieces,
       };
-      await fold({
+      fold({
         freight: po.freight,
         freightCard: po.freightCard,
         handling: po.handling,
@@ -1281,7 +1279,7 @@ export class BillsChargeEngineService {
       }
 
       const rxDest = parseWarehouseAddress(r.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: inboundFeeType, amount: convIn.amount, card: q.card },
         extraBaseLines: extraInboundLines,
@@ -1346,7 +1344,7 @@ export class BillsChargeEngineService {
       const convRet = convertCurrency(q.amount, q.currency, `退货回仓处理费 ${ret.returnNo}`);
 
       const retDest = parseWarehouseAddress(ret.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: 'RETURN_RECEIVE', amount: convRet.amount, card: q.card },
         eventActuals: [],
@@ -1377,7 +1375,7 @@ export class BillsChargeEngineService {
       const convPkg = convertCurrency(rawAmt, pkg.currency, `包材耗材 ${pkg.orderNo ?? pkg.id}`);
       const amount = convPkg.amount;
       const pkgDest = parseWarehouseAddress(pkg.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: 'PACKAGING_MATERIAL', amount, card: '包材实耗单价' },
         eventActuals: [],
@@ -1414,7 +1412,7 @@ export class BillsChargeEngineService {
       const convFba = convertCurrency(rawAmt, fc.currency, `FBA增值费 ${fc.refNo}`);
       const amount = convFba.amount;
       const fcDest = parseWarehouseAddress(fc.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: 'FBA_VAS_FEE', amount, card: 'FBA增值/手工价目' },
         eventActuals: [],
@@ -1454,7 +1452,7 @@ export class BillsChargeEngineService {
         if (rawAmt <= 0) continue;
         const convVas = convertCurrency(rawAmt, vas.currency, `VAS增值工单 ${vas.vasNo}`);
         const amount = convVas.amount;
-        await fold({
+        fold({
           freight: null,
           handling: { feeType: 'VAS_WORK_ORDER_FEE', amount, card: `VAS增值工单 (${vas.vasType})` },
           eventActuals: [],
@@ -1504,7 +1502,7 @@ export class BillsChargeEngineService {
         if (!mcDest.countryCode || !mcDest.jurisdiction) {
           bump(`应税手工费 ${mc.chargeNo ?? mc.id} 缺少仓库结构化地址，无法自动计税，需人工核定`);
         }
-        await fold({
+        fold({
           freight: null,
           handling: { feeType: mcFeeType, amount, card: mcCardLabel },
           eventActuals: [],
@@ -1603,7 +1601,7 @@ export class BillsChargeEngineService {
       }
       const convTr = convertCurrency(tq.amount, tq.currency, `中转操作费 ${t.orderNo}`);
       const trDest = parseWarehouseAddress(t.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: 'TRANSIT_HANDLING', amount: convTr.amount, card: tq.card },
         eventActuals: [],
@@ -1665,7 +1663,7 @@ export class BillsChargeEngineService {
       }
       const convPu = convertCurrency(pq.amount, pq.currency, `上门揽收费 ${p.pickupNo}`);
       const puDest = parseWarehouseAddress(p.warehouse?.address);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: 'PICKUP_FEE', amount: convPu.amount, card: pq.card },
         eventActuals: [],
@@ -1710,7 +1708,7 @@ export class BillsChargeEngineService {
     for (const g of storage.groups) {
       const convSt = convertCurrency(g.amount, g.currency, `仓储费 ${g.warehouseCode ?? g.warehouseId}`);
       const stDest = parseWarehouseAddress(g.warehouseAddress);
-      await fold({
+      fold({
         freight: null,
         handling: { feeType: g.feeType, amount: convSt.amount, card: g.card },
         eventActuals: [],
@@ -1771,7 +1769,7 @@ export class BillsChargeEngineService {
           null;
         const minDest = parseWarehouseAddress(primaryWhAddress);
         if (minDest.countryCode && minDest.jurisdiction) {
-          await fold({
+          fold({
             freight: null,
             handling: { feeType: 'MIN_MONTHLY_SHORTFALL', amount: shortfall, card: '合同月最低消费保底' },
             eventActuals: [],

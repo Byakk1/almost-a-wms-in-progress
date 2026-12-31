@@ -354,7 +354,7 @@ describe('Sprint 1 Integrity Regression Suite (S1-T1 .. S1-T4)', () => {
       const txSvc = new InventoryTransactionService({
         inventoryTransaction: {
           create: jest.fn(async () => {
-            throw { code: 'P2002' };
+            throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
           }),
         },
       } as any);

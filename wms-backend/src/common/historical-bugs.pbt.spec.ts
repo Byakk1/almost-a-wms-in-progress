@@ -549,9 +549,12 @@ describe('fix(75831f7): UsersService refuses self-demotion & last-active-admin d
   it('always blocks self role-change and demoting the last active SUPER_ADMIN', async () => {
     await fc.assert(
       fc.asyncProperty(
-        fc.constantFrom('WAREHOUSE_ADMIN', 'OPERATOR', 'FINANCE', 'CUSTOMER_SERVICE') as fc.Arbitrary<
-          'WAREHOUSE_ADMIN' | 'OPERATOR' | 'FINANCE' | 'CUSTOMER_SERVICE'
-        >,
+        fc.constantFrom<'WAREHOUSE_ADMIN' | 'OPERATOR' | 'FINANCE' | 'CUSTOMER_SERVICE'>(
+          'WAREHOUSE_ADMIN',
+          'OPERATOR',
+          'FINANCE',
+          'CUSTOMER_SERVICE',
+        ),
         fc.integer({ min: 0, max: 3 }),
         async (targetRole, otherAdmins) => {
           const targetUser = {

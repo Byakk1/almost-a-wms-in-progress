@@ -1,11 +1,13 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { OperationLogService } from '../common/operation-log.service';
+import { currentActor } from '../common/actor-context';
 import {
   assertTransition,
   BILL_TRANSITIONS,
@@ -134,13 +136,30 @@ export class ReceivablesService {
     return created;
   }
 
-  async verifyPaymentNotice(id: string, dto: VerifyPaymentNoticeDto, operatorId?: string) {
+  async verifyPaymentNotice(
+    id: string,
+    dto: VerifyPaymentNoticeDto,
+    operatorId?: string,
+    operatorRole?: string,
+  ) {
     const notice = await this.prisma.paymentNotice.findUnique({
       where: { id },
       include: { customer: true, bill: true },
     });
     if (!notice) throw new NotFoundException('收款通知不存在');
     assertTransition(notice.status, 'VERIFIED', PAYMENT_NOTICE_TRANSITIONS, '收款通知');
+
+    // Practical SoD (DP-7): prevent self-verification by non-SUPER_ADMIN; audit SUPER_ADMIN override explicitly.
+    const effectiveRole = operatorRole ?? currentActor()?.role;
+    let sodOverride = false;
+    if (notice.submittedBy && operatorId && notice.submittedBy === operatorId) {
+      if (effectiveRole !== 'SUPER_ADMIN') {
+        throw new ForbiddenException(
+          '职责分离（SoD）拦截：非超级管理员禁止核销自己提交的收款通知，请由另一名财务复核',
+        );
+      }
+      sodOverride = true;
+    }
 
     const fxRate = dto.exchangeRate ?? Number(notice.exchangeRate);
     const creditedAmount = round2(Number(notice.remitAmount) * fxRate);
@@ -261,8 +280,10 @@ export class ReceivablesService {
             fxNo: fxRecord?.exchangeNo ?? null,
             billSettled,
             billSettlementStatus,
+            ...(sodOverride ? { sodOverride: true } : {}),
           },
-          description: `审核通过收款通知 ${notice.noticeNo}，入账 ${creditedAmount} ${notice.creditedCurrency}${billSettlementStatus === 'paid' ? ' 并结清关联账单' : billSettlementStatus === 'partially_paid' ? ' 并部分核销关联账单' : ''}`,
+          description: `审核通过收款通知 ${notice.noticeNo}，入账 ${creditedAmount} ${notice.creditedCurrency}${billSettlementStatus === 'paid' ? ' 并结清关联账单' : billSettlementStatus === 'partially_paid' ? ' 并部分核销关联账单' : ''}${sodOverride ? '（SUPER_ADMIN SoD 特批自审）' : ''}`,
+          operatorId,
         },
         tx,
       );
@@ -546,13 +567,30 @@ export class ReceivablesService {
     return created;
   }
 
-  async approveCreditApplication(id: string, dto: ReviewCreditAppDto, operatorId?: string) {
+  async approveCreditApplication(
+    id: string,
+    dto: ReviewCreditAppDto,
+    operatorId?: string,
+    operatorRole?: string,
+  ) {
     const app = await this.prisma.creditLimitApplication.findUnique({
       where: { id },
       include: { customer: true },
     });
     if (!app) throw new NotFoundException('额度申请不存在');
     assertTransition(app.status, 'APPROVED', CREDIT_APP_TRANSITIONS, '额度申请');
+
+    // Practical SoD (DP-7): prevent self-approval by non-SUPER_ADMIN; audit SUPER_ADMIN override explicitly.
+    const effectiveRole = operatorRole ?? currentActor()?.role;
+    let sodOverride = false;
+    if (app.submittedBy && operatorId && app.submittedBy === operatorId) {
+      if (effectiveRole !== 'SUPER_ADMIN') {
+        throw new ForbiddenException(
+          '职责分离（SoD）拦截：非超级管理员禁止审批自己提交的信用额度申请，请由另一名财务复核',
+        );
+      }
+      sodOverride = true;
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const claimed = await tx.creditLimitApplication.updateMany({
@@ -577,8 +615,12 @@ export class ReceivablesService {
           entityId: id,
           action: 'APPROVE',
           beforeData: { creditLimit: Number(app.customer.creditLimit) },
-          afterData: { creditLimit: Number(app.requestedLimit) },
-          description: `批准客户 ${app.customer.name} 信用额度申请 ${app.applicationNo}：${Number(app.customer.creditLimit)} -> ${Number(app.requestedLimit)}`,
+          afterData: {
+            creditLimit: Number(app.requestedLimit),
+            ...(sodOverride ? { sodOverride: true } : {}),
+          },
+          description: `批准客户 ${app.customer.name} 信用额度申请 ${app.applicationNo}：${Number(app.customer.creditLimit)} -> ${Number(app.requestedLimit)}${sodOverride ? '（SUPER_ADMIN SoD 特批自审）' : ''}`,
+          operatorId,
         },
         tx,
       );

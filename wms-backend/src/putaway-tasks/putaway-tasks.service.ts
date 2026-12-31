@@ -112,15 +112,15 @@ export class PutawayTasksService {
                 invs
                   .filter((inv) => inv.location)
                   .map((inv) => ({
-                    locationId: inv.location!.id,
-                    locationCode: inv.location!.code,
+                    locationId: inv.location.id,
+                    locationCode: inv.location.code,
                     warehouseId: inv.warehouseId,
-                    zone: inv.location!.zone,
+                    zone: inv.location.zone,
                     customerId: inv.customerId,
                     productId: inv.productId,
                     batchNo: inv.batchNo ?? null,
                     currentQty: inv.totalQty,
-                    maxQty: inv.location!.maxQty ?? null,
+                    maxQty: inv.location.maxQty ?? null,
                   })),
               )
           : Promise.resolve([]),

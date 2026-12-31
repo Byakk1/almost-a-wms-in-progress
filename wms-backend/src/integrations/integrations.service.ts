@@ -126,19 +126,21 @@ export class IntegrationsService {
     return { deleted: true, id };
   }
 
-  async enqueueEvent(dto: EnqueueOutboxDto, tx?: any) {
+  enqueueEvent(dto: EnqueueOutboxDto, tx?: any) {
     const db = tx || this.prisma;
-    return db.outboxEvent.create({
-      data: {
-        eventType: dto.eventType,
-        entityType: dto.entityType,
-        entityId: dto.entityId,
-        warehouseId: dto.warehouseId ?? null,
-        customerId: dto.customerId ?? null,
-        payload: JSON.stringify(dto.payload ?? {}),
-        status: 'PENDING',
-      },
-    });
+    return Promise.resolve(
+      db.outboxEvent.create({
+        data: {
+          eventType: dto.eventType,
+          entityType: dto.entityType,
+          entityId: dto.entityId,
+          warehouseId: dto.warehouseId ?? null,
+          customerId: dto.customerId ?? null,
+          payload: JSON.stringify(dto.payload ?? {}),
+          status: 'PENDING',
+        },
+      }),
+    );
   }
 
   async listOutbox(query: { page?: number; pageSize?: number; status?: string; customerId?: string }) {

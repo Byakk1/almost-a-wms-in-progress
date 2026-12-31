@@ -32,7 +32,6 @@ import {
   resolveExportTimezone,
   type ExportFileFormat,
   type ExportJobPayload,
-  type ExportVisibility,
   type ResolvedExportContext,
 } from './export.types';
 import {
@@ -455,7 +454,7 @@ export class ExportsService {
         data: {
           jobNo,
           jobCategory: 'EXPORT',
-          visibility: ctx.visibility as ExportVisibility,
+          visibility: ctx.visibility,
           actorRole: ctx.actorRole,
           warehouseId: ctx.warehouseId,
           customerId: ctx.customerId,

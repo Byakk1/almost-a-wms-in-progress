@@ -131,7 +131,7 @@ describe('Phase 2 Commercial Moat Regressions (PRD-310 / PRD-311 / PRD-312)', ()
       }
       expect(res.recommended?.isRecommended).toBe(true);
       expect(res.recommended?.estimatedSellPrice).toBeCloseTo(
-        Math.round((res.recommended!.landedCost * 1.2 + Number.EPSILON) * 100) / 100,
+        Math.round((res.recommended.landedCost * 1.2 + Number.EPSILON) * 100) / 100,
         2,
       );
       expect(res.purchasedLabel?.trackingNo).toBeTruthy();
