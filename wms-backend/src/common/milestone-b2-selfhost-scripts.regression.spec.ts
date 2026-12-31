@@ -223,7 +223,7 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       expect(dryRes.stdout).toContain('[DRY-RUN]');
       expect(dryRes.stdout).toContain('pg_dump');
       expect(dryRes.stdout).toContain('migrate-sql.mjs up --allow-prod');
-      expect(dryRes.stdout).toContain('/api/v1/health?mode=live');
+      expect(dryRes.stdout).toContain('/api/v1/health/ready');
     });
 
     it('[P1-1, P1-2, P2-1, P2-2] redacts DB URL passwords, uses --exit-on-error, respects LAN WMS_BIND_HOST, and round-trips escaped env values', () => {
@@ -291,8 +291,8 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       expect(res.redacted).toContain('postgresql://cherry:***@db.internal:5432/cherry_wms');
 
       // [P1-2] LAN bind host preserved for health probe, while 0.0.0.0 maps to 127.0.0.1
-      expect(res.lanHealth).toBe('http://192.168.1.50:9080/api/v1/health?mode=live');
-      expect(res.wildcardHealth).toBe('http://127.0.0.1:9080/api/v1/health?mode=live');
+      expect(res.lanHealth).toBe('http://192.168.1.50:9080/api/v1/health/ready');
+      expect(res.wildcardHealth).toBe('http://127.0.0.1:9080/api/v1/health/ready');
 
       // [P1-2] Both direct and compose pg_restore invocations enforce --exit-on-error
       const safeUpgradeSrc = fs.readFileSync(safeUpgradeScript, 'utf8');
@@ -318,6 +318,11 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
           startComposeBase: string[];
           steps: string[];
         };
+        rollbackDefaultNoManifest: {
+          servicesToStart: string[];
+          needsWorkerProfile: boolean;
+          startComposeBase: string[];
+        };
         rollbackManifestWorker: {
           servicesToStart: string[];
           needsWorkerProfile: boolean;
@@ -340,6 +345,7 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
 
         const rbOpts = parseUpgradeArgs(['node', 'safe-upgrade.mjs', 'rollback', '--backup', '/tmp/test.dump', '--dry-run']);
         const rollbackApiNoManifest = buildRollbackPlan(rbOpts, apiPlan, null);
+        const rollbackDefaultNoManifest = buildRollbackPlan(rbOpts, defaultPlan, null);
         const rollbackManifestWorker = buildRollbackPlan(rbOpts, defaultPlan, {
           images: {
             backend: { imageRef: 'ghcr.io/byakk1/cherry-wms-backend:2.0.0', imageId: 'sha256:111' },
@@ -355,6 +361,7 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
             steps: apiPlan.steps,
           },
           rollbackApiNoManifest,
+          rollbackDefaultNoManifest,
           rollbackManifestWorker,
           defaultPlan: {
             workerProfileEnabled: defaultPlan.workerProfileEnabled,
@@ -375,11 +382,15 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       expect(res.apiPlan.steps.some((s) => s.includes('--profile worker pull') && s.includes('worker'))).toBe(true);
       expect(res.apiPlan.steps.some((s) => s.includes('--profile worker up -d') && s.includes('worker'))).toBe(true);
 
-      // Rollback under WORKER_MODE=api includes worker + --profile worker even without manifest
+      // Rollback under WORKER_MODE=api includes frontend + worker + --profile worker even without manifest
       expect(res.rollbackApiNoManifest.needsWorkerProfile).toBe(true);
-      expect(res.rollbackApiNoManifest.servicesToStart).toEqual(['backend', 'worker']);
+      expect(res.rollbackApiNoManifest.servicesToStart).toEqual(['backend', 'frontend', 'worker']);
       expect(res.rollbackApiNoManifest.startComposeBase).toContain('--profile');
       expect(res.rollbackApiNoManifest.steps.some((s) => s.includes('--profile worker'))).toBe(true);
+
+      // Default single-container rollback without manifest still restarts both backend and frontend
+      expect(res.rollbackDefaultNoManifest.needsWorkerProfile).toBe(false);
+      expect(res.rollbackDefaultNoManifest.servicesToStart).toEqual(['backend', 'frontend']);
 
       // Rollback with worker in manifest activates --profile worker even if env WORKER_MODE=all
       expect(res.rollbackManifestWorker.needsWorkerProfile).toBe(true);
@@ -475,6 +486,55 @@ describe('Milestone B · Commit 2: NAS / VPS Self-Hosting Toolkit (SKIP_SEED, in
       expect(compose).toContain('evidence_data:/app/data/evidence');
       expect(compose).not.toContain('cherry_local_dev');
       expect(compose).not.toContain('minioadmin');
+      expect(compose).not.toContain('./scripts:/workspace-scripts:ro');
+      expect(compose).toContain('context: .');
+      expect(compose).toContain('dockerfile: ./wms-backend/Dockerfile.bootstrap');
+      expect(compose).toContain('/api/v1/health/ready');
+      expect(compose).not.toContain('/api/v1/health/live');
+    });
+
+    it('bundles repo-root scripts in Dockerfile.bootstrap, guards root .dockerignore, wires release.yml bootstrap context, and unifies /api/v1/health/ready probes', () => {
+      const bootstrapDockerfile = fs.readFileSync(
+        path.join(REPO_ROOT, 'wms-backend', 'Dockerfile.bootstrap'),
+        'utf8',
+      );
+      expect(bootstrapDockerfile).toContain('COPY scripts /workspace-scripts');
+      expect(bootstrapDockerfile).toContain('ENV WMS_BACKEND_DIR=/app');
+      expect(bootstrapDockerfile).toContain('RUN npx prisma generate');
+
+      const dockerignoreLines = fs
+        .readFileSync(path.join(REPO_ROOT, '.dockerignore'), 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'));
+      for (const required of ['.git', '**/node_modules', '**/dist', '**/coverage', '.stitch', '.env', '.env.*']) {
+        expect(dockerignoreLines).toContain(required);
+      }
+      expect(dockerignoreLines).not.toContain('wms-backend');
+      expect(dockerignoreLines).not.toContain('scripts');
+
+      const releaseYml = fs.readFileSync(
+        path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'),
+        'utf8',
+      );
+      const bootstrapMatches = releaseYml.match(/name:\s*bootstrap[\s\S]*?file:\s*\.\/wms-backend\/Dockerfile\.bootstrap/g) ?? [];
+      expect(bootstrapMatches).toHaveLength(2);
+      for (const block of bootstrapMatches) {
+        expect(block).toContain('context: .');
+      }
+
+      for (const relPath of [
+        'wms-backend/Dockerfile',
+        'docker-compose.selfhost.yml',
+        'docker-compose.prod.yml',
+        'docker-compose.yml',
+        'deploy/docker-compose.cloud.yml',
+      ]) {
+        const content = fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+        expect(content).toContain('/api/v1/health/ready');
+        expect(content).not.toContain('/api/v1/health?mode=live');
+        expect(content).not.toContain('/api/v1/health/live');
+      }
     });
   });
 });

@@ -283,7 +283,7 @@ export function buildUpgradePlan(opts, envVars = {}) {
       : rawBindHost.includes(':') && !rawBindHost.startsWith('[')
         ? `[${rawBindHost}]`
         : rawBindHost;
-  const healthUrl = opts.healthUrl || `http://${probeHost}:${httpPort}/api/v1/health?mode=live`;
+  const healthUrl = opts.healthUrl || `http://${probeHost}:${httpPort}/api/v1/health/ready`;
 
   const composeBase = ['compose', '--env-file', opts.envFile, '-f', opts.composeFile];
   const workerProfileEnabled = String(envVars.WORKER_MODE || '').trim().toLowerCase() === 'api';
@@ -835,8 +835,8 @@ export function buildRollbackPlan(opts, plan, manifest = null) {
   const servicesToStart = imageTargets.length
     ? imageTargets.map((t) => t.service)
     : plan.workerProfileEnabled
-      ? ['backend', 'worker']
-      : ['backend'];
+      ? ['backend', 'frontend', 'worker']
+      : ['backend', 'frontend'];
   if (plan.workerProfileEnabled && !servicesToStart.includes('worker')) {
     servicesToStart.push('worker');
   }

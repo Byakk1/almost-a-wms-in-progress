@@ -265,7 +265,18 @@ def verify_i4_inventory_conservation() -> None:
     rep_src = read_text("wms-backend/src/replenishment/replenishment.service.ts")
     rep_fixed = "availableQty: { gte: qty }, totalQty: { gte: qty }" in rep_src
     out_src = read_text("wms-backend/src/outbound-orders/outbound-orders.service.ts")
-    out_fixed = ("MAX_LOT_RETRIES" in out_src) and ("attemptAvailable = fresh?.availableQty ?? 0" in out_src)
+    out_fixed = (
+        ("MAX_LOT_RETRIES" in out_src)
+        and ("attemptAvailable = fresh?.availableQty ?? 0" in out_src)
+        and ("qtyBefore: postInv.availableQty + take" in out_src)
+    )
+    fba_src = read_text("wms-backend/src/fba/fba-orders.service.ts")
+    fba_fixed = (
+        ("MAX_LOT_RETRIES" in fba_src)
+        and ("attemptAvailable = fresh?.availableQty ?? 0" in fba_src)
+        and ("qtyBefore: postAvailable + take" in fba_src)
+        and ("qtyAfter: postAvailable" in fba_src)
+    )
 
     ok = (
         res_rep_old == z3.sat
@@ -275,16 +286,17 @@ def verify_i4_inventory_conservation() -> None:
         and res_race_new == z3.unsat
         and rep_fixed
         and out_fixed
+        and fba_fixed
     )
     record(
         "I4",
-        "Inventory Conservation & Outbound Partial-Take Retry (replenishment + outbound)",
+        "Inventory Conservation & Outbound/FBA Partial-Take Retry (replenishment + outbound + fba)",
         "FIXED & PROVEN (Q.E.D.)",
         (
             f"Replenish pre-fix SAT: avail={m_rep[avail]}, total={m_rep[total]}, qty={m_rep[qty]} | "
             f"8-transition induction UNSAT={inductive_ok}, Transfer UNSAT={res_xfer == z3.unsat}, rep_fixed={rep_fixed} | "
-            f"Outbound race pre-fix SAT: lot1_read={m_race[lot1_read]}->now={m_race[lot1_now]}, lot2={m_race[lot2_now]}, req={m_race[req]} -> "
-            f"Post-fix retry Z3: {res_race_new} (out_fixed={out_fixed})"
+            f"Outbound/FBA race pre-fix SAT: lot1_read={m_race[lot1_read]}->now={m_race[lot1_now]}, lot2={m_race[lot2_now]}, req={m_race[req]} -> "
+            f"Post-fix retry Z3: {res_race_new} (out_fixed={out_fixed}, fba_fixed={fba_fixed})"
         ),
         ok,
     )

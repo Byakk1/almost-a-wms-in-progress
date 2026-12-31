@@ -1,16 +1,57 @@
-// P0-4 + F-07: Zero-dependency native PWA Service Worker for Cherry WMS PDA offline shell.
+// P0-4 + F-07 + P1-2: Zero-dependency native PWA Service Worker for Cherry WMS PDA offline shell.
 // - Never caches /api/* traffic (handled directly by IndexedDB offline outbox queue).
-// - Navigation requests and /manifest.webmanifest use Network-First with cache fallback.
+// - Navigation requests, /manifest.webmanifest, and /pda-precache.json use Network-First with cache fallback.
+// - Precaches entry + V4AppLayout + /pda chunks listed in /pda-precache.json at install time and protects them from eviction.
 // - Hashed Vite static assets (/assets/*) use bounded Cache-First for instant offline boot.
 
-const SHELL_CACHE = 'cherry-wms-shell-v2';
-const CORE_SHELL_URLS = ['/', '/index.html', '/manifest.webmanifest', '/vite.svg'];
+const SHELL_CACHE = 'cherry-wms-shell-v3';
+const PDA_PRECACHE_MANIFEST = '/pda-precache.json';
+const CORE_SHELL_URLS = ['/', '/index.html', '/pda', '/manifest.webmanifest', '/vite.svg'];
 const MAX_CACHE_ENTRIES = 120;
+
+let inMemoryPrecachePaths = new Set();
+
+async function getProtectedPaths(cache) {
+  const protectedPaths = new Set([...CORE_SHELL_URLS, PDA_PRECACHE_MANIFEST, ...inMemoryPrecachePaths]);
+  try {
+    const manifestResp = await cache.match(PDA_PRECACHE_MANIFEST);
+    if (manifestResp) {
+      const parsed = await manifestResp.json();
+      if (Array.isArray(parsed?.assets)) {
+        for (const assetUrl of parsed.assets) {
+          if (typeof assetUrl === 'string' && assetUrl.startsWith('/assets/')) {
+            protectedPaths.add(assetUrl);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore malformed or absent precache manifest
+  }
+  return protectedPaths;
+}
+
+async function precachePdaManifest(cache) {
+  try {
+    const resp = await fetch(PDA_PRECACHE_MANIFEST, { cache: 'no-store' });
+    if (!resp.ok) return;
+    const copy = resp.clone();
+    const parsed = await resp.json();
+    await cache.put(PDA_PRECACHE_MANIFEST, copy);
+    const list = Array.isArray(parsed?.assets)
+      ? parsed.assets.filter((u) => typeof u === 'string' && u.startsWith('/assets/'))
+      : [];
+    inMemoryPrecachePaths = new Set(list);
+    await Promise.allSettled(list.map((assetUrl) => cache.add(assetUrl)));
+  } catch {
+    // Non-fatal in Vite dev mode or offline install where /pda-precache.json is absent
+  }
+}
 
 async function trimCacheEntries(cache) {
   const keys = await cache.keys();
   if (keys.length <= MAX_CACHE_ENTRIES) return;
-  const protectedPaths = new Set(CORE_SHELL_URLS);
+  const protectedPaths = await getProtectedPaths(cache);
   let excess = keys.length - MAX_CACHE_ENTRIES;
   for (const request of keys) {
     if (excess <= 0) break;
@@ -29,7 +70,10 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(CORE_SHELL_URLS).catch(() => undefined))
+      .then(async (cache) => {
+        await cache.addAll(CORE_SHELL_URLS).catch(() => undefined);
+        await precachePdaManifest(cache);
+      })
       .then(() => self.skipWaiting()),
   );
 });
@@ -71,18 +115,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // PWA manifest: Network-First with cache fallback so branding/icon updates roll out promptly
-  if (url.pathname === '/manifest.webmanifest') {
+  // PWA manifest & PDA precache manifest: Network-First with cache fallback
+  if (url.pathname === '/manifest.webmanifest' || url.pathname === PDA_PRECACHE_MANIFEST) {
     event.respondWith(
       fetch(req)
         .then((resp) => {
           if (resp.ok) {
             const copy = resp.clone();
-            caches.open(SHELL_CACHE).then((c) => c.put('/manifest.webmanifest', copy));
+            caches.open(SHELL_CACHE).then((c) => c.put(url.pathname, copy));
           }
           return resp;
         })
-        .catch(() => caches.match('/manifest.webmanifest')),
+        .catch(() => caches.match(url.pathname)),
     );
     return;
   }

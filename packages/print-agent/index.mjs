@@ -8,10 +8,11 @@
  * - Binds strictly to 127.0.0.1 (never exposed to LAN/WAN).
  * - Validates CORS Origin against localhost/127.0.0.1 or explicit PRINT_AGENT_ALLOWED_ORIGINS.
  * - Scopes Access-Control-Allow-Private-Network strictly to allowed origins.
- * - Optional shared secret via PRINT_AGENT_TOKEN (`X-Print-Agent-Token`) compared via crypto.timingSafeEqual.
+ * - Enforces PRINT_AGENT_TOKEN (`X-Print-Agent-Token`, crypto.timingSafeEqual) before body reads;
+ *   non-loopback origins fail closed with 401 when PRINT_AGENT_TOKEN is unset.
  * - Raw TCP target hosts are DNS-verified to private RFC1918 / loopback / IPv6-ULA LAN IPs only (prevents SSRF).
  * - Raw TCP target ports are restricted to 9100-9109 by default (configurable via PRINT_AGENT_ALLOWED_PORTS).
- * - OS spooler uses execFile argument arrays only (zero shell interpolation) and fails fast on Windows PDF.
+ * - OS spooler validates printerName strictly (blocks UNC/path/flag/control chars), uses execFile argument arrays only (zero shell interpolation), and fails fast on Windows PDF.
  */
 import crypto from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -255,11 +256,45 @@ export function sendRawTcp(host, port, buffer, timeoutMs = TCP_TIMEOUT_MS) {
   });
 }
 
-export async function sendToOsSpooler(printerName, buffer, format = 'ZPL', platform = process.platform) {
-  const safeName = String(printerName ?? '').trim();
-  if (!safeName || safeName.length > 128 || /[\r\n\0]/.test(safeName)) {
-    throw new Error('Invalid printerName for OS spooler');
+export function validateOsPrinterName(printerName) {
+  if (typeof printerName !== 'string') {
+    throw Object.assign(new Error('Invalid printerName for OS spooler'), { statusCode: 400 });
   }
+  // Reject any ASCII control characters (including NUL, CR, LF, TAB) or DEL before trimming.
+  if (/[\x00-\x1f\x7f]/.test(printerName)) {
+    throw Object.assign(new Error('Invalid printerName: control characters are not allowed'), {
+      statusCode: 400,
+    });
+  }
+  const safeName = printerName.trim();
+  if (!safeName || safeName.length > 128) {
+    throw Object.assign(new Error('Invalid printerName: must be 1-128 characters'), {
+      statusCode: 400,
+    });
+  }
+  if (
+    safeName.startsWith('\\\\') ||
+    safeName.startsWith('//') ||
+    safeName.startsWith('-') ||
+    safeName.includes('\\') ||
+    safeName.includes('/')
+  ) {
+    throw Object.assign(
+      new Error('Invalid printerName: UNC paths, path separators, and leading hyphens are not allowed'),
+      { statusCode: 400 },
+    );
+  }
+  return safeName;
+}
+
+export async function sendToOsSpooler(
+  printerName,
+  buffer,
+  format = 'ZPL',
+  platform = process.platform,
+  execFileFn = execFileAsync,
+) {
+  const safeName = validateOsPrinterName(printerName);
   const normalizedFormat = String(format ?? 'ZPL').toUpperCase();
   if (platform === 'win32' && normalizedFormat === 'PDF') {
     throw Object.assign(new Error(WINDOWS_PDF_NOT_SUPPORTED_ERROR), {
@@ -272,11 +307,10 @@ export async function sendToOsSpooler(printerName, buffer, format = 'ZPL', platf
   await fs.writeFile(tmpFile, buffer);
   try {
     if (platform === 'win32') {
-      // Raw send via Windows print spooler or copy to UNC/printer share if configured
-      await execFileAsync('print', [`/D:${safeName}`, tmpFile], { timeout: 10_000 });
+      await execFileFn('print', [`/D:${safeName}`, tmpFile], { timeout: 10_000 });
     } else {
       const args = normalizedFormat === 'PDF' ? ['-d', safeName, tmpFile] : ['-d', safeName, '-o', 'raw', tmpFile];
-      await execFileAsync('lp', args, { timeout: 10_000 });
+      await execFileFn('lp', args, { timeout: 10_000 });
     }
     return { bytesWritten: buffer.length };
   } finally {
@@ -284,13 +318,25 @@ export async function sendToOsSpooler(printerName, buffer, format = 'ZPL', platf
   }
 }
 
-function isOriginAllowed(origin, extraAllowed) {
-  if (!origin) return true; // non-browser curl / health probe
-  if (extraAllowed.has('*') || extraAllowed.has(origin)) return true;
+export function isLoopbackOrigin(origin) {
+  if (!origin || typeof origin !== 'string') return false;
   try {
     const u = new URL(origin);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    if (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]') return true;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function isOriginAllowed(origin, extraAllowed) {
+  if (!origin) return true; // non-browser curl / health probe
+  if (extraAllowed.has('*') || extraAllowed.has(origin)) return true;
+  if (isLoopbackOrigin(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     // Allow private LAN warehouse servers (e.g. NAS http://192.168.1.50:8080)
     return isAllowedLanPrinterHost(u.hostname);
   } catch {
@@ -300,18 +346,40 @@ function isOriginAllowed(origin, extraAllowed) {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers['content-length'];
+    const declaredLength =
+      contentLengthHeader !== undefined ? Number(contentLengthHeader) : NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+      req.resume();
+      reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
+      return;
+    }
+
     const chunks = [];
     let total = 0;
+    let settled = false;
+    let tooLarge = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     req.on('data', (chunk) => {
+      if (tooLarge) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        fail(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled || tooLarge) return;
+      settled = true;
       try {
         const raw = Buffer.concat(chunks).toString('utf8').trim();
         resolve(raw ? JSON.parse(raw) : {});
@@ -319,7 +387,7 @@ function readJsonBody(req) {
         reject(Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 }));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => fail(err));
   });
 }
 
@@ -368,6 +436,34 @@ export function createPrintAgentServer(options = {}) {
       res.end(JSON.stringify(body));
     };
 
+    const sendJsonAndClose = (status, body) => {
+      const payload = JSON.stringify(body);
+      const finish = () => {
+        if (res.writableEnded) return;
+        res.writeHead(status, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(payload, () => {
+          if (!req.destroyed) req.destroy();
+        });
+      };
+      if (req.complete) {
+        finish();
+        return;
+      }
+      // Drain unread request bytes (zero buffering) briefly so clients like fetch()/browsers
+      // finish flushing without hitting TCP RST before reading the 401/413 JSON response.
+      req.resume();
+      const timer = setTimeout(finish, 200);
+      timer.unref();
+      req.once('end', () => {
+        clearTimeout(timer);
+        finish();
+      });
+      req.once('error', () => {
+        clearTimeout(timer);
+        finish();
+      });
+    };
+
     if (req.method === 'GET' && req.url === '/health') {
       sendJson(200, {
         ok: true,
@@ -381,10 +477,24 @@ export function createPrintAgentServer(options = {}) {
       return;
     }
 
+    // Enforce non-loopback origin fail-closed 401 and token auth STRICTLY BEFORE readJsonBody(req).
+    if (origin && !isLoopbackOrigin(origin) && !token) {
+      req.resume();
+      sendJsonAndClose(401, {
+        ok: false,
+        error: 'PRINT_AGENT_TOKEN is required for non-loopback origins',
+      });
+      return;
+    }
+
     if (token) {
       const provided = String(req.headers['x-print-agent-token'] ?? '');
       if (!isValidAgentToken(provided, token)) {
-        sendJson(401, { ok: false, error: 'Unauthorized: missing or invalid X-Print-Agent-Token' });
+        req.resume();
+        sendJsonAndClose(401, {
+          ok: false,
+          error: 'Unauthorized: missing or invalid X-Print-Agent-Token',
+        });
         return;
       }
     }
@@ -407,7 +517,7 @@ export function createPrintAgentServer(options = {}) {
 
         const requestedMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
         const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
-        const printerName = typeof body.printerName === 'string' ? body.printerName.trim() : '';
+        const hasPrinterName = typeof body.printerName === 'string' && body.printerName.length > 0;
 
         if (endpoint && requestedMode !== 'spooler') {
           const parsed = parseTcpEndpoint(endpoint);
@@ -440,7 +550,8 @@ export function createPrintAgentServer(options = {}) {
           return;
         }
 
-        if (printerName) {
+        if (hasPrinterName) {
+          const safePrinterName = validateOsPrinterName(body.printerName);
           if (platform === 'win32' && format === 'PDF') {
             sendJson(422, {
               ok: false,
@@ -449,11 +560,11 @@ export function createPrintAgentServer(options = {}) {
             });
             return;
           }
-          const result = await spoolerSender(printerName, buffer, format);
+          const result = await spoolerSender(safePrinterName, buffer, format);
           sendJson(200, {
             ok: true,
             mode: 'OS_SPOOLER',
-            target: printerName,
+            target: safePrinterName,
             bytesWritten: result.bytesWritten,
           });
           return;
@@ -467,7 +578,11 @@ export function createPrintAgentServer(options = {}) {
           ...(err?.code ? { code: err.code } : {}),
           error: err instanceof Error ? err.message : String(err),
         };
-        sendJson(status, body);
+        if (status === 413) {
+          sendJsonAndClose(413, body);
+        } else {
+          sendJson(status, body);
+        }
       }
       return;
     }
